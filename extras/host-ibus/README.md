@@ -36,9 +36,7 @@ make -j6 -C bus ibus-daemon \
 不匹配时执行系统守护进程。用户级 IBus service 覆盖只替换可执行文件，保留原参数和重启规则。
 系统 `/usr/bin/ibus-daemon` 未修改，此修复不包含在企微 DEB 中。
 
-结构化证据位于 `/home/sai/work/.wecom-build/r7/ibus-*-results.json`、
-`ibus-local-deployment.json` 和相关构建日志。
-真实企微 PID 690911 未因 IBus 替换而重启，之后中文候选和“测试”上屏通过，测试文字已清除。
+本机验证中，企业微信在无重启替换 IBus 守护进程后中文候选与上屏正常。
 
 ## XIM 生命周期
 

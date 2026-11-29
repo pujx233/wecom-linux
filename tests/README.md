@@ -30,7 +30,7 @@ python3 tests/run-suite.py \
 
 | 测试组 | 覆盖内容 |
 | --- | --- |
-| `launcher`、`launcher-clean` | 启动顺序、环境变量隔离、忙碌判定、服务/注册表失败、CEF 开关及新旧 IME 互斥 |
+| `launcher`、`launcher-clean`、`ibus-supervision` | 启动顺序、环境变量隔离、忙碌判定、服务/注册表失败、CEF 开关、新旧 IME 互斥及私有 IBus 进程识别与超时回收 |
 | `upgrade` | 首次启动、运行中延后升级、退出清后台后更新、同版本不重复复制、26 个 PE 同步与缺失补齐 |
 | `prefix-settings` | 100%/200% 自动 DPI、手工 120 DPI、恢复自动、字体渲染与 locale 往返 |
 | `cef-image-cache`、`pe-image-cache` | 32/64 位只读节缓存、并发与冲突重定位、COW、卸载回收及 `ENOSPC` 空间不足回退 |

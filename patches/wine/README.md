@@ -1,8 +1,8 @@
 # Wine 11.20 补丁说明
 
-本目录维护企业微信私有 Wine 11.20 运行库的构建脚本与累计补丁（当前对应 `5.0.13.8035-8~rc11`，GDI ABI 112，wineserver 协议 964）。
+本目录维护企业微信私有 Wine 11.20 运行库的构建脚本与累计补丁（当前对应 `5.0.13.8035-8~rc12`，GDI ABI 112，wineserver 协议 964）。
 
-- 正式构建仅应用累计补丁 `wine-11.20-x11-popups.patch`（87 个文件段，零 fuzz、零偏移）。
+- 正式构建仅应用累计补丁 `wine-11.20-x11-popups.patch`（88 个文件段，零 fuzz、零偏移）。
 - `server-signed-dpi.patch` 与 `win32u-dpi-message.patch` 为已并入累计补丁的独立补丁文件，供上游提交审阅。
 - 详细机制与设计权衡见 [设计说明](../../docs/design-notes.md)，组件指纹见 [release.json](../../packaging/release.json)，验证摘要见 [validation.json](../../packaging/validation.json)。
 
