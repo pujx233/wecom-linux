@@ -42,7 +42,12 @@ def main():
     add('display-dpi', 'display-dpi.py')
     add('initial-thread-dpi', 'run-initial-thread-dpi.py', ['--runtime', wine, '--output', output / 'initial-thread-dpi'])
     add('dpi-message', 'run-dpi-message.py', ['--runtime', wine, '--output', output / 'dpi-message'])
+    add('dynamic-display-dpi', 'frame-composition/run-dynamic-display-dpi.py',
+        ['--runtime', wine, '--output', output / 'dynamic-display-dpi'])
+    add('selection-contracts', 'run-selection-contracts.py',
+        ['--runtime', wine, '--output', output / 'selection-contracts'])
     add('launcher-clean', 'launcher-startup.py', ['--files', files, '--clean-env'])
+    add('ibus-supervision', 'ibus-supervision.py', ['--script', files / 'template/wecom-compat/scripts/ibus-xim.py'])
     version = (files / 'application-version').read_text().split()[0]
     cef_arguments = ['--runtime', wine, '--output', output / 'cef-image-cache', '--cef-dir',
                      files / 'template/drive_c/Program Files (x86)/WXWork' / version / 'compatible_web']
@@ -54,6 +59,7 @@ def main():
     add('native-size', 'frame-composition/run-native-size.py', ['--source', source, '--out', output / 'native-size'])
     add('frame-compositor', 'frame-composition/run-frame-compositor.py',
         ['--source', source, '--runtime', wine, '--output', output / 'frame-compositor'])
+    add('frame-resize-input', 'frame-composition/run-frame-resize-input.py', prepare=True)
     add('surface-commit', 'frame-composition/run-surface-commit-routing.py',
         ['--source', source, '--runtime', wine, '--output', output / 'surface-commit'])
     add('surface-transition', 'run-surface-transition.py',
