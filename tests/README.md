@@ -1,6 +1,7 @@
 # 回归测试
 
-本目录提供私有显示会话和空白 Wine prefix 下的隔离自动化回归套件（共 116 组，启用 `--camera` 时含摄像头枚举）。实机操作清单见 [REAL-CLIENT.md](REAL-CLIENT.md)，设计背景见 [设计说明](../docs/design-notes.md)。
+本目录提供私有显示会话和空白 Wine prefix 下的隔离回归。默认运行 116 组测试，启用 `--camera` 后运行 117 组。
+实机操作清单见 [REAL-CLIENT.md](REAL-CLIENT.md)，设计背景见 [设计说明](../docs/design-notes.md)。
 
 ## 运行环境
 

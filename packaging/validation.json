@@ -72,8 +72,8 @@
     }
   },
   "real_client": {
-    "status": "signed_in_targeted_staging_tests",
-    "report": "rc12-meeting-review.json",
+    "status": "signed_in_installed_deb_targeted",
+    "report": "rc12-installed-baseline-20261130.json",
     "quick_meeting_200_to_100_percent": {
       "default_tracking_disabled": "joined",
       "experimental_tracking_enabled": "joined",
@@ -116,8 +116,9 @@
           1994
         ]
       ],
-      "result": "painted viewport at each scale, native placement and size are still affected"
-    }
+      "result": "full viewport and controls after settling, window grows at 200 percent"
+    },
+    "archive_sha256": "ddab69636a81872fe89a072f3b0ca1c812297b07965b4cd7ff8c2a1a1d864224"
   },
   "known_issues": [
     "Wayland 屏幕共享黑屏（需接入 ScreenCast Portal / PipeWire 采集后端）",
@@ -126,7 +127,7 @@
     "双屏 200% 下显式跨屏或横跨双屏全屏受原版 Mutter 索引问题限制",
     "托盘“更多操作”菜单可能居中；#4 GPU 故障与 #12 拖动抖动尚未稳定复现",
     "实验性动态 DPI 跟踪下，已开的会议窗会在桌面切换缩放时出现裁切。125% 与混合缩放下新会仍可能使用 192 DPI。",
-    "8035 实机四角拖动与聊天转搜索的组合提交在当前轮未通过，待同条件旧包对照。",
+    "聊天框中有未提交的拼音时，切到搜索框可能误提交组合文本。",
     "图片 OCR 可识别并复制全文，当前轮的局部选字复制未取得预期文本。"
   ]
 }
