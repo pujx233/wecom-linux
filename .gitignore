@@ -14,9 +14,6 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# The small, source-included Windows helpers are intentional.
+# The standalone launcher uses this prebuilt Windows helper.
 *.exe
-ubuntu/gnome-rootfix/runtime/
-!/scripts/set-status-font.exe
-!/scripts/titlebar-managed.exe
-!/scripts/gnome-popup-fix.exe
+!/runtime/compat/titlebar-managed.exe

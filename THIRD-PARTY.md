@@ -11,12 +11,12 @@ Wine 11.20 由 Wine 项目维护，按 LGPL-2.1-or-later 使用；本次 Wine �
 包内私有 libX11 基于 Ubuntu `2:1.8.13-1ubuntu0.1`，保留发行版的九项补丁，
 另修复 XIM 同步请求中的回调滞留。只供该 Wine 运行库加载，不替换系统 libX11。
 许可见 `licenses/libX11-COPYING`，精确源码随 DEB 提供。
-构建及源码校验见 `ubuntu/xlib-im-fix`。
+构建及源码校验见 `patches/xlib`。
 
 安装、启动、输入法、字体和窗口助手以 tbsangel/archlinux-wine-wecom-setup 的
 f0ad4711049476bb2d87b40acaff53ca5ee58124 为基础，保留来源；没有为未明确授权的上游文件追加新许可。
 
-CEF / Chromium / V8 属于各自上游和第三方版权所有者。ubuntu/patch-cef-x86.py 对固定厂商 x86 CEF
+CEF / Chromium / V8 属于各自上游和第三方版权所有者。patches/cef/patch-cef-x86.py 对固定厂商 x86 CEF
 回补 V8 保护值检查及 Chromium 光标坐标修订，输出 DLL 的原厂签名失效。WXWork.exe 未修改。
 补丁来源：
 
@@ -27,7 +27,7 @@ CEF / Chromium / V8 属于各自上游和第三方版权所有者。ubuntu/patch
 
 ## xwayland-satellite 补丁
 
-`ubuntu/xwayland-satellite-fonts` 提供基于上游 v0.8.3
+`extras/xwayland-satellite-fonts` 提供基于上游 v0.8.3
 （b83eab900644e4c7c77982ce3d44cb490f0c5e1d）的可选字体回退源码补丁。
 上游采用 MPL-2.0，许可证随该目录提供。企业微信安装包不分发或替换系统的桥接器二进制。
 
