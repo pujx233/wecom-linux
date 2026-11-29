@@ -55,9 +55,9 @@
     "libX11.so.6": "4707fc0965ab25e91167d77707656a25ac6661127e9cf500a86dfb7545db7db1"
   },
   "isolated_regression": {
-    "groups": 116,
-    "passed": 116,
-    "report": "rc12-regression.json",
+    "groups": 117,
+    "passed": 117,
+    "report": "rc12-main-regression-20261130.json",
     "native_dialogs": 84,
     "dynamic_desktop_dpi": {
       "architectures": [
@@ -69,10 +69,22 @@
         "resource_first"
       ],
       "nested_system_aware_child_input": "passed"
+    },
+    "first_round_passed": 115,
+    "serial_retry_passed": [
+      "dynamic-display-dpi",
+      "workspace-state-64"
+    ],
+    "camera": {
+      "architectures": [
+        32,
+        64
+      ],
+      "device_and_format_enumeration": "passed"
     }
   },
   "real_client": {
-    "status": "signed_in_installed_deb_targeted",
+    "status": "signed_in_installed_deb_baseline",
     "report": "rc12-installed-baseline-20261130.json",
     "quick_meeting_200_to_100_percent": {
       "default_tracking_disabled": "joined",
@@ -118,16 +130,38 @@
       ],
       "result": "full viewport and controls after settling, window grows at 200 percent"
     },
-    "archive_sha256": "ddab69636a81872fe89a072f3b0ca1c812297b07965b4cd7ff8c2a1a1d864224"
+    "archive_sha256": "ddab69636a81872fe89a072f3b0ca1c812297b07965b4cd7ff8c2a1a1d864224",
+    "total": 45,
+    "passed": 35,
+    "failed": 5,
+    "blocked": 5,
+    "failed_cases": [
+      "窗口-5",
+      "输入-2",
+      "会议-1",
+      "会议-4",
+      "共享-1"
+    ],
+    "blocked_cases": [
+      "菜单-2",
+      "共享-3",
+      "通知-1",
+      "通知-2",
+      "通知-3"
+    ],
+    "lock_unlock_issue_16": "passed",
+    "real_notifications_issues_13_14": "pending_real_inbound_message",
+    "resize_corners": "passed_four_corners",
+    "ocr_copy": "passed_selection_and_full_text"
   },
   "known_issues": [
     "Wayland 屏幕共享黑屏（需接入 ScreenCast Portal / PipeWire 采集后端）",
     "副屏发起快速会议仍可能打开在主屏。WeMeet 的首页屏幕矩形无效时回退主屏",
-    "改分辨率并切换主屏后，普通主窗口偶发保留切屏过程中的异常尺寸",
+    "改分辨率并切换主屏后，主窗和会议窗可能无法恢复原位置。主窗尺寸也可能漂移。",
     "双屏 200% 下显式跨屏或横跨双屏全屏受原版 Mutter 索引问题限制",
     "托盘“更多操作”菜单可能居中；#4 GPU 故障与 #12 拖动抖动尚未稳定复现",
     "实验性动态 DPI 跟踪下，已开的会议窗会在桌面切换缩放时出现裁切。125% 与混合缩放下新会仍可能使用 192 DPI。",
     "聊天框中有未提交的拼音时，切到搜索框可能误提交组合文本。",
-    "图片 OCR 可识别并复制全文，当前轮的局部选字复制未取得预期文本。"
+    "退出显示桌面后，主窗口可能仍处于最小化状态，需从托盘唤回。"
   ]
 }
