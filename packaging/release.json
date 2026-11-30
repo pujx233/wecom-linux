@@ -1,7 +1,7 @@
 {
   "name": "企业微信",
   "package": "com.qq.wecom.spark",
-  "package_version": "5.0.13.8035-9~issue18",
+  "package_version": "5.0.13.8035-9~issue18.mail1",
   "status": "prerelease",
   "updated": "2026-11-30",
   "wecom_version": "5.0.13.8035",
@@ -12,12 +12,12 @@
   "upstream_adapter": "tbsangel/archlinux-wine-wecom-setup@f0ad4711049476bb2d87b40acaff53ca5ee58124",
   "wine_source_sha256": "98b21b4ebdf7d9e2baa4a3508514285cf449f455603f82d3364b014c0e79b793",
   "prelogin_archive_sha256": "94eb246b3562e8e2e1d672a2f9c1edc91a15034a37106b6a6d7faae8dddcae62",
-  "wine_patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
+  "wine_patch_sha256": "6fc72708162f86c05a44c84d3456120ce39a9f35f69cb456133dd2e4aa4aa6e4",
   "source_bundle": {
     "filename": "wine-11.20.tar.gz",
     "sha256": "98b21b4ebdf7d9e2baa4a3508514285cf449f455603f82d3364b014c0e79b793",
     "patch_filename": "wine-11.20-x11-popups.patch",
-    "patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
+    "patch_sha256": "6fc72708162f86c05a44c84d3456120ce39a9f35f69cb456133dd2e4aa4aa6e4",
     "verified_files": 12476
   },
   "xlib_source_bundle": {
@@ -48,6 +48,7 @@
   "wine_components": {
     "wineserver": "wine/bin/wineserver",
     "ntdll.so": "wine/lib/wine/x86_64-unix/ntdll.so",
+    "ntdll-i386.dll": "wine/lib/wine/i386-windows/ntdll.dll",
     "win32u.so": "wine/lib/wine/x86_64-unix/win32u.so",
     "winex11.so": "wine/lib/wine/x86_64-unix/winex11.so",
     "wineps.so": "wine/lib/wine/x86_64-unix/wineps.so",
@@ -88,6 +89,7 @@
     "libcef.dll": "e2888685d2c5fb0abf5a1cef00ec986e49ef5997207090392599802d6de1e505",
     "wineserver": "92d7218cf57933c71d4d63182317e1b50122f7707649f032459d86313dcfd238",
     "ntdll.so": "2a41b6f4533170777a66bd53bd91010600e0f4c1a467dd308d41fabfe51e2705",
+    "ntdll-i386.dll": "806bf70d645f3690d4fb146a529f48d9d678864e1d08ec9250f960f9344ab34d",
     "win32u.so": "51e394102d17bd8fa0c58851d4537f3291b617eb470686aea45485a6bf22597e",
     "winex11.so": "376ae458ec673f972b8ab9e93dd97185a0a030b41ee05c24e87ee3b5cf7072c0",
     "wineps.so": "30b9b3db1eda53cc307828e05fc51952edcf6771174d196d49c291a78174dc8a",

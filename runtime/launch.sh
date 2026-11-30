@@ -28,4 +28,13 @@ if [[ ${XDG_SESSION_TYPE:-} == wayland && :${XDG_CURRENT_DESKTOP:-}: == *:GNOME:
 fi
 log_dir="${WECOM_LOG_DIR:-$root/logs}"
 mkdir -p -- "$log_dir"
+if [[ ${WECOM_MAIL_PRELOAD:-1} == 0 ]]; then
+  mail_preload_image="$WECOM_PREFIX/drive_c/Program Files (x86)/WXWork/WXWork.exe"
+  # Keep the opt-in tied to the exact executable supported by the Wine preload entries.
+  if ! digest=$(sha256sum 2>/dev/null <"$mail_preload_image") ||
+      [[ "${digest%% *}" != 04bcfc37e1f6a2b4e8fefd266ad6eafe0944ce9f7fe9b1dda05396cafc9f9c8b ]]; then
+    export WECOM_MAIL_PRELOAD=1
+    printf '%s\n' '当前企微版本不匹配，采用默认邮件预加载设置。' >>"$log_dir/launch.log"
+  fi
+fi
 exec bash "$root/template/wecom-compat/scripts/launch-wecom.sh" >>"$log_dir/launch.log" 2>&1

@@ -79,6 +79,7 @@ with open(os.environ['TEST_CALLS'], 'a') as output:
                             'cef_cache': os.environ.get('WECOM_SHARED_CEF_IMAGE'),
                             'pe_cache': os.environ.get('WECOM_SHARED_PE_IMAGE'),
                             'ime_bridge': os.environ.get('WECOM_IME_FIX'),
+                            'mail_preload': os.environ.get('WECOM_MAIL_PRELOAD'),
                             'private_xim': os.environ.get('TEST_XIM_LAUNCH'),
                             'frame': os.environ.get('WINE_X11_OWNED_FRAME'),
                             'preload': os.environ.get('LD_PRELOAD'),
@@ -116,7 +117,8 @@ if sys.argv[1:3] == ['reg', 'query']:
     def run_case(name, mode, busy=False, failed_image=None, server_error=None, background=False,
                  linked_prefix=False, cef_cache=None, pe_cache=None, cef_ime=None, owned_frame=None,
                  legacy_ime=None, session='wayland', desktop='ubuntu:GNOME', xim='@im=ibus', busy_image='WXWork.exe',
-                 meeting_dpi=None, incomplete=False, invalid_locale=False, missing_locale=False, bare_prefix=False):
+                 meeting_dpi=None, incomplete=False, invalid_locale=False, missing_locale=False, bare_prefix=False,
+                 mail_preload=None):
         data = root / name
         prefix = data / 'wecom/prefix'
         (prefix / app).parent.mkdir(parents=True)
@@ -146,6 +148,9 @@ if sys.argv[1:3] == ['reg', 'query']:
         env = {key: value for key, value in os.environ.items() if key not in blocked}
         env.pop('WECOM_SHARED_CEF_IMAGE', None)
         env.pop('WECOM_SHARED_PE_IMAGE', None)
+        env.pop('WECOM_MAIL_PRELOAD', None)
+        if mail_preload is not None:
+            env['WECOM_MAIL_PRELOAD'] = mail_preload
         for key in ('WECOM_CEF_IME_FIX', 'WECOM_IME_FIX', 'WINE_X11_OWNED_FRAME'):
             env.pop(key, None)
         env.pop('LD_PRELOAD', None)
@@ -207,6 +212,8 @@ if sys.argv[1:3] == ['reg', 'query']:
             assert len(launches) == (0 if expected else 1), events
             if launches:
                 launch = launches[0]
+                expected_mail_preload = '1' if mail_preload == '0' and mode != 'arch' else mail_preload
+                assert launch['mail_preload'] == expected_mail_preload, (name, launch)
                 language = launch['locale']
                 assert language['LANG'] == language['LC_CTYPE'] == language['LC_MESSAGES'], language
                 assert language['LC_ALL'] is None, language
@@ -312,6 +319,7 @@ if sys.argv[1:3] == ['reg', 'query']:
                 running.wait(timeout=5)
 
     run_case('ubuntu-idle', 'ubuntu')
+    run_case('ubuntu-mail-preload-unknown-image', 'ubuntu', mail_preload='0')
     run_case('ubuntu-fcitx', 'ubuntu', xim='@im=fcitx')
     run_case('ubuntu-x11', 'ubuntu', session='x11')
     run_case('kde-wayland', 'ubuntu', desktop='KDE')

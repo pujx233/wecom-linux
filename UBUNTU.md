@@ -35,6 +35,9 @@ WECOM_DPI=auto /opt/apps/com.qq.wecom.spark/files/start.sh
 | `WECOM_SHARED_CEF_IMAGE` | `1` | 设为 `0` 关闭 `libcef.dll` 共享只读缓存 |
 | `WECOM_SHARED_PE_IMAGE` | `1` | 设为 `0` 关闭通用 PE 只读节共享缓存 |
 | `WECOM_CEF_IME_FIX` | `1` | 设为 `0` 关闭 CEF 107 IMM32 开关（需完全重启生效） |
+| `WECOM_MAIL_PRELOAD` | `1` | 在 5.0.13.8035 设为 `0`，跳过部分邮件、话题和文档窗口预加载（实验性） |
+
+预加载设置在下次完整启动时生效。打开相关功能或后台查询话题状态时，企微仍可启动所需进程。
 
 niri 标题栏中文缺字的可选补丁位于源码仓库的 `extras/xwayland-satellite-fonts/`。
 

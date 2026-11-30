@@ -1,16 +1,16 @@
 {
-  "package_version": "5.0.13.8035-9~issue18",
+  "package_version": "5.0.13.8035-9~issue18.mail1",
   "updated": "2026-11-30",
   "package": {
-    "filename": "com.qq.wecom.spark_5.0.13.8035-9~issue18_amd64.deb",
+    "filename": "com.qq.wecom.spark_5.0.13.8035-9~issue18.mail1_amd64.deb",
     "glibc_minimum": "2.38",
     "wine_server_protocol": 964,
-    "prefix_pe_paths": 26
+    "prefix_pe_paths": 27
   },
   "environment": "Ubuntu 26.04.1 LTS, isolated GNOME/XWayland 24.1.10 and IBus",
   "source_patch_replay": {
-    "patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
-    "patched_files": 88,
+    "patch_sha256": "6fc72708162f86c05a44c84d3456120ce39a9f35f69cb456133dd2e4aa4aa6e4",
+    "patched_files": 89,
     "verified_source_files": 12476,
     "zero_fuzz": true,
     "zero_offsets": true
@@ -18,6 +18,7 @@
   "runtime_sha256": {
     "wineserver": "92d7218cf57933c71d4d63182317e1b50122f7707649f032459d86313dcfd238",
     "ntdll.so": "2a41b6f4533170777a66bd53bd91010600e0f4c1a467dd308d41fabfe51e2705",
+    "ntdll-i386.dll": "806bf70d645f3690d4fb146a529f48d9d678864e1d08ec9250f960f9344ab34d",
     "win32u.so": "51e394102d17bd8fa0c58851d4537f3291b617eb470686aea45485a6bf22597e",
     "winex11.so": "376ae458ec673f972b8ab9e93dd97185a0a030b41ee05c24e87ee3b5cf7072c0",
     "wineps.so": "30b9b3db1eda53cc307828e05fc51952edcf6771174d196d49c291a78174dc8a",
@@ -84,7 +85,23 @@
       "same_version",
       "registry_recovery"
     ],
-    "signed_in_status": "pending"
+    "signed_in_status": "pending",
+    "isolated_mail_preload": {
+      "passed": 5,
+      "cases": [
+        "default",
+        "opt-in",
+        "default-again",
+        "launcher-signature-mismatch",
+        "loader-opcode-mismatch"
+      ],
+      "patched_in_memory_only": true,
+      "unchanged_interactive_and_status_query_entries": true,
+      "direct_component_start": [
+        "bundled_x86_node",
+        "wemail_qt"
+      ]
+    }
   },
   "known_issues": [
     "Wayland 屏幕共享黑屏（需接入 ScreenCast Portal / PipeWire 采集后端）",

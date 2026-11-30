@@ -2326,6 +2326,118 @@ index 0000000000000000000000000000000000000000..b7a68a880c726119140844635db6aa9b
 +    else *object = &services->IUnknown_iface;
 +    return hr;
 +}
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 8e8a6936c0a35df7e81aad0f1a28b69a034201e6..c3de49682da7259e7d62df86c70d88de644156c9 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4441,6 +4441,97 @@ static void release_address_space(void)
+ #endif
+ }
+ 
++#ifdef __i386__
++/* These WeCom 5.0.13.8035 entry points only pre-create background services or windows. */
++static void skip_wecom_mail_preloads( WINE_MODREF *wm )
++{
++    static const struct
++    {
++        DWORD rva;
++        BOOL has_argument;
++    }
++    preloads[] =
++    {
++        {0x09a9bf60, TRUE},  /* MailServiceImpl::AsyncPreloadMailNode */
++        {0x09aa4050, FALSE}, /* MailServiceImpl::PreloadMailNoneByUseMail */
++        {0x09aa4a70, FALSE}, /* MailServiceImpl::PreloadTopic */
++        {0x05514cb0, FALSE}, /* WedocQtFrameManager::PreLoadMainWindow */
++        {0x06abcc20, FALSE}, /* MailWebFrameManager::PreLoadMailMainWindow */
++        {0x06acf440, FALSE}, /* TopicWebFrameManager::PreLoadTopicMainWindow */
++    };
++    static const BYTE prologue[] = {0x66, 0x90, 0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68};
++    static const BYTE return_with_argument[] = {0xc2, 0x04, 0x00};
++    const UNICODE_STRING image_name = RTL_CONSTANT_STRING( L"WXWork.exe" );
++    UNICODE_STRING option = RTL_CONSTANT_STRING( L"WECOM_MAIL_PRELOAD" );
++    WCHAR value_buffer[2];
++    UNICODE_STRING value = {0, sizeof(value_buffer), value_buffer};
++    struct
++    {
++        void *base;
++        SIZE_T size;
++        ULONG old_protection;
++    }
++    pages[ARRAY_SIZE(preloads)];
++    BYTE *image = wm->ldr.DllBase;
++    const IMAGE_NT_HEADERS *nt;
++    unsigned int i, changed = 0;
++    ULONG unused;
++
++    if (!RtlEqualUnicodeString( &wm->ldr.BaseDllName, &image_name, TRUE ) ||
++        RtlQueryEnvironmentVariable_U( NULL, &option, &value ) ||
++        value.Length != sizeof(WCHAR) || value_buffer[0] != '0') return;
++
++    nt = RtlImageNtHeader( wm->ldr.DllBase );
++    if (!nt || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
++        nt->FileHeader.TimeDateStamp != 0x6b052067 || nt->OptionalHeader.SizeOfImage != 0x11272000 ||
++        nt->OptionalHeader.AddressOfEntryPoint != 0x0a58df80 || nt->OptionalHeader.CheckSum != 0x110f1fec)
++    {
++        MESSAGE( "wine: WeCom mail preloading uses the default for this WXWork.exe build.\n" );
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(preloads); i++)
++    {
++        if (memcmp( image + preloads[i].rva, prologue, sizeof(prologue) ))
++        {
++            MESSAGE( "wine: WeCom mail preloading uses the default because a preload entry changed.\n" );
++            return;
++        }
++    }
++
++    /* Prepare every page before writing any instructions. Only this process has the private copy. */
++    for (i = 0; i < ARRAY_SIZE(preloads); i++)
++    {
++        pages[i].base = image + preloads[i].rva;
++        pages[i].size = sizeof(prologue);
++        if (NtProtectVirtualMemory( GetCurrentProcess(), &pages[i].base, &pages[i].size,
++                                   PAGE_EXECUTE_WRITECOPY, &pages[i].old_protection )) break;
++        changed++;
++    }
++
++    if (changed == ARRAY_SIZE(preloads))
++    {
++        for (i = 0; i < ARRAY_SIZE(preloads); i++)
++        {
++            BYTE *entry = image + preloads[i].rva;
++
++            if (preloads[i].has_argument) memcpy( entry, return_with_argument, sizeof(return_with_argument) );
++            else *entry = 0xc3;
++            NtFlushInstructionCache( GetCurrentProcess(), entry, sizeof(return_with_argument) );
++        }
++        MESSAGE( "wine: WeCom mail preloading disabled at %u preload entries.\n", changed );
++    }
++    else MESSAGE( "wine: WeCom mail preloading uses the default after a code protection failure.\n" );
++
++    while (changed)
++    {
++        i = --changed;
++        if (NtProtectVirtualMemory( GetCurrentProcess(), &pages[i].base, &pages[i].size,
++                                   pages[i].old_protection, &unused ))
++            WARN( "Failed to restore WeCom preload entry page protection.\n" );
++    }
++}
++#endif
++
+ /******************************************************************
+  *		loader_init
+  *
+@@ -4531,6 +4622,9 @@ void loader_init( CONTEXT *context, void **entry )
+                  debugstr_w(NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer), status );
+             NtTerminateProcess( GetCurrentProcess(), status );
+         }
++#ifdef __i386__
++        skip_wecom_mail_preloads( wm );
++#endif
+         imports_fixup_done = TRUE;
+     }
+     else
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
 index 9d3a0f22b122abc3041b423f19793c84c717c7bd..a78d0defd4652bd3511c9340173a78f93e418688 100644
 --- a/dlls/ntdll/unix/virtual.c

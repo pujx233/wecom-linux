@@ -49,13 +49,16 @@
 
 ## 4. 会议组件、WeMail 与共享内存
 
+- **邮件预加载**由 `WECOM_MAIL_PRELOAD` 控制。设为 `0` 后，5.0.13.8035 跳过指定的邮件、话题和文档窗口预加载入口。
+  启动器校验原始 EXE 指纹，32 位 Wine 加载器校验映像及入口指令，改动只作用于进程内的私有页。
+  邮件话题查询和功能首次打开继续使用企微的异步启动与 IPC。
 - **会议（WeMeet）加载与 DPI**：补充双架构内建 `slwga.dll`（导出 `SLIsGenuineLocal` 返回 `E_NOTIMPL`）解决 `wemeet_platform.dll` 静态导入失败；`qcap/v4l.c` 补齐 32 位 `AM_MEDIA_TYPE.pUnk` 初始化修复视频设置崩溃；User32 通过 IFEO `wineInitialThreadDpiAwareness` 让 `wwmapp.exe` 在建首窗前处于正确 DPI 上下文，避免 200% 下二次缩放；`server/user.h` 用 64 位有符号整数修复负坐标 DPI 缩放溢出；`win32u` 补齐 `WM_DPICHANGED` 跨进程矩形封送。
 - **WeMail 焦点补丁**：`WeMail.exe` 的 1×1 `MonitorWidget` 未设不接受焦点标志。`patch-wemail.py` 校验 `WeMail.exe` 与 `platforms/qwindows.dll` 指纹后注入 `Qt::WindowDoesNotAcceptFocus` → `WS_EX_NOACTIVATE`，空闲启动时扫描所有版本号缓存目录并以 `renameat2(RENAME_EXCHANGE)` 原子替换。因 `WeMail.exe` 导入 `WinVerifyTrust`，补丁暂不清除其 PE 签名目录。
 - **PE/CEF 共享只读缓存**：`server/mapping.c` 将 `libcef.dll` 及未页对齐只读 PE 节重定位后封存为只读缓存共享给各进程以 COW 映射。磁盘缓存（`O_TMPFILE`）在建立可写映射前必须用 `posix_fallocate` 预留缓存头与所有只读节空间（含零填充），避免空间不足时写入稀疏页触发 `SIGBUS` 拖垮 wineserver。 CEF 优先用该文件后端，文件后端不可用时使用带封印的 memfd。
 
 ## 5. 升级、前缀隔离与已知未解根因
 
-- **前缀升级机制**：`prefix-state.py` 区分企微客户端进程与残留 Wine 后台服务；客户端运行时保留会话延后升级，退出后先结束残留后台再同步。`package.py` 从 `release.json` 生成 `wine-prefix-files.json`（26 个 PE 路径），新装模板与 `configure-prefix.py` 老前缀升级共用同一份清单。
+- **前缀升级机制**：`prefix-state.py` 区分企微客户端进程与残留 Wine 后台服务；客户端运行时保留会话延后升级，退出后先结束残留后台再同步。`package.py` 从 `release.json` 生成 `wine-prefix-files.json`（27 个 PE 路径），新装模板与 `configure-prefix.py` 老前缀升级共用同一份清单。
 - DEB 冷启动时在配置锁内清理失效的 WineBth 远端设备记录。清理用适配器地址确认当前 BlueZ 设备，再按 Wine 的 `ParentIdPrefix` 匹配生成的设备实例。BlueZ 清单里的设备和其他适配器的记录保留。
 - **当前仍待解决的场景**：
   1. **切屏/变分辨率后主窗尺寸漂移**：100% 阶段外框按原像素重提交几何后，切回 200% 并降分辨率时原版 GNOME Shell/Mutter 会向共享外框发出错误的 `4464×2240` `ConfigureNotify`，隔离复现中外框事件先于窗口线程收到 RandR 通知，Wine 随即把变化写回客户窗口。布局过渡与用户主动缩放仍需可靠区分。
