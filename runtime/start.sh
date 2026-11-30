@@ -42,8 +42,8 @@ fi
 read -r version revision < "$root/application-version"
 if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; then
   # Repair the idle prefix before the first Wine registry command.
-  python3 "$root/template/wecom-compat/scripts/prepare-startup.py" --prefix "$state/prefix" \
-    >>"$state/prefix/wecom-startup.log" 2>&1
+  python3 "$root/template/wecom-compat/scripts/prepare-startup.py" \
+    --prefix "$state/prefix" --prune-winebth >>"$state/prefix/wecom-startup.log" 2>&1
   export WECOM_STARTUP_PREPARED=1
   python3 "$root/configure-prefix.py" "$root" "$state/prefix" --idle-checked
   if [[ "$(cat "$state/prefix/.wecom-application" 2>/dev/null || true)" != "$revision" ]]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quarantine an abandoned WeCom Boost lock before starting an idle prefix."""
+"""Repair stale startup state before starting an idle WeCom prefix."""
 import argparse
 from datetime import datetime, timezone
 import fcntl
@@ -52,15 +52,15 @@ def prefix_is_active(prefix, proc_root):
     return False
 
 
-def prepare(prefix, proc_root=Path('/proc')):
+def prepare(prefix, proc_root=Path('/proc'), prune_bluetooth=False):
     prefix = prefix.resolve(strict=True)
     shared = prefix / 'drive_c/ProgramData/boost_interprocess'
-    if not shared.is_dir() or shared.is_symlink():
-        return []
-    candidates = [directory / LOCK_NAME for directory in shared.iterdir()
-                  if directory.is_dir() and not directory.is_symlink()
-                  and invalid_lock(directory / LOCK_NAME)]
-    if not candidates:
+    candidates = []
+    if shared.is_dir() and not shared.is_symlink():
+        candidates = [directory / LOCK_NAME for directory in shared.iterdir()
+                      if directory.is_dir() and not directory.is_symlink()
+                      and invalid_lock(directory / LOCK_NAME)]
+    if not candidates and not prune_bluetooth:
         return []
 
     compat = prefix / 'wecom-compat'
@@ -84,15 +84,25 @@ def prepare(prefix, proc_root=Path('/proc')):
             moved.append(destination)
             print('Startup cache: backed up unfinished Boost lock to '
                   + str(destination.relative_to(prefix)))
+        if prune_bluetooth:
+            from winebth_registry import prune_winebth
+            try:
+                count = prune_winebth(prefix, lambda: not prefix_is_active(prefix, proc_root))
+            except OSError as error:
+                print(f'WineBth registry: skipped cleanup ({error}).')
+            else:
+                if count:
+                    print(f'WineBth registry: removed {count} stale remote-device records.')
         return moved
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', required=True, type=Path)
+    parser.add_argument('--prune-winebth', action='store_true')
     args = parser.parse_args()
     try:
-        prepare(args.prefix)
+        prepare(args.prefix, prune_bluetooth=args.prune_winebth)
     except OSError as error:
         # Keep ordinary launch usable; never guess whether a live lock is stale.
         print('Startup cache: skipped repair (' + str(error) + ').')

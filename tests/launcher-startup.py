@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='wecom-launcher-test-') as temporary:
     scripts.mkdir(parents=True)
     installed = args.files.resolve(strict=True) if args.files else None
     source_scripts = installed / 'template/wecom-compat/scripts' if installed else repo / 'runtime/compat'
-    for name in ('launch-wecom.sh', 'prepare-startup.py', 'select-locale.py'):
+    for name in ('launch-wecom.sh', 'prepare-startup.py', 'winebth_registry.py', 'select-locale.py'):
         shutil.copy2(source_scripts / name, scripts / name)
     (scripts / 'ibus-xim.py').write_text("import os, sys\nos.environ['TEST_XIM_LAUNCH'] = '1'\n"
                                          "os.execvp(sys.argv[1], sys.argv[1:])\n")

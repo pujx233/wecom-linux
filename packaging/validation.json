@@ -1,22 +1,22 @@
 {
-  "package_version": "5.0.13.8035-8~rc12",
+  "package_version": "5.0.13.8035-9~issue18",
   "updated": "2026-11-30",
   "package": {
-    "filename": "com.qq.wecom.spark_5.0.13.8035-8.rc12_amd64.deb",
+    "filename": "com.qq.wecom.spark_5.0.13.8035-9~issue18_amd64.deb",
     "glibc_minimum": "2.38",
     "wine_server_protocol": 964,
     "prefix_pe_paths": 26
   },
-  "environment": "Ubuntu 26.04.1, stock Mutter 50.1-0ubuntu2.5, XWayland 24.1.10, stock IBus",
+  "environment": "Ubuntu 26.04.1 LTS, isolated GNOME/XWayland 24.1.10 and IBus",
   "source_patch_replay": {
-    "patch_sha256": "b8e6cb5a939fb717e2e929eb9e052a6fc4bd8c1a14161d5c06df03cac46a9ff7",
+    "patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
     "patched_files": 88,
     "verified_source_files": 12476,
     "zero_fuzz": true,
     "zero_offsets": true
   },
   "runtime_sha256": {
-    "wineserver": "77a7edf58fdbd6989ce74adb0ec9eb7214032ef6361c4d86227e4623377555ae",
+    "wineserver": "92d7218cf57933c71d4d63182317e1b50122f7707649f032459d86313dcfd238",
     "ntdll.so": "2a41b6f4533170777a66bd53bd91010600e0f4c1a467dd308d41fabfe51e2705",
     "win32u.so": "51e394102d17bd8fa0c58851d4537f3291b617eb470686aea45485a6bf22597e",
     "winex11.so": "376ae458ec673f972b8ab9e93dd97185a0a030b41ee05c24e87ee3b5cf7072c0",
@@ -55,104 +55,36 @@
     "libX11.so.6": "4707fc0965ab25e91167d77707656a25ac6661127e9cf500a86dfb7545db7db1"
   },
   "isolated_regression": {
-    "groups": 117,
-    "passed": 117,
-    "report": "rc12-main-regression-20261130.json",
-    "native_dialogs": 84,
-    "dynamic_desktop_dpi": {
-      "architectures": [
-        32,
-        64
-      ],
-      "covered_event_orders": [
-        "layout_first",
-        "resource_first"
-      ],
-      "nested_system_aware_child_input": "passed"
-    },
-    "first_round_passed": 115,
-    "serial_retry_passed": [
-      "dynamic-display-dpi",
-      "workspace-state-64"
+    "groups": 8,
+    "passed": 8,
+    "case_names": [
+      "launcher",
+      "launcher-clean",
+      "winebth-registry",
+      "cef-image-cache",
+      "pe-image-cache",
+      "upgrade",
+      "ime-process-32-32",
+      "ime-process-64-64"
     ],
-    "camera": {
-      "architectures": [
-        32,
-        64
-      ],
-      "device_and_format_enumeration": "passed"
+    "cef_image_cache": {
+      "cases": 8,
+      "default_backing": "disk",
+      "tmpfs_backing": "sealed_memfd"
+    },
+    "pe_image_cache": {
+      "cases": 9
     }
   },
   "real_client": {
-    "status": "signed_in_installed_deb_baseline",
-    "report": "rc12-installed-baseline-20261130.json",
-    "quick_meeting_200_to_100_percent": {
-      "default_tracking_disabled": "joined",
-      "experimental_tracking_enabled": "joined",
-      "new_window_at_100_percent_with_tracking": {
-        "desktop_xft_dpi": 96.0,
-        "monitor_dpi": 96,
-        "window_dpi": 96,
-        "client_pixels": [
-          1924,
-          1284
-        ],
-        "drawable_pixels": [
-          1924,
-          1284
-        ]
-      }
-    },
-    "same_open_meeting_tracking_disabled": {
-      "desktop_scale_percent": [
-        200,
-        100,
-        200
-      ],
-      "window_dpi": [
-        192,
-        192,
-        192
-      ],
-      "drawable_pixels": [
-        [
-          3848,
-          1994
-        ],
-        [
-          1924,
-          1284
-        ],
-        [
-          3848,
-          1994
-        ]
-      ],
-      "result": "full viewport and controls after settling, window grows at 200 percent"
-    },
-    "archive_sha256": "ddab69636a81872fe89a072f3b0ca1c812297b07965b4cd7ff8c2a1a1d864224",
-    "total": 45,
-    "passed": 35,
-    "failed": 5,
-    "blocked": 5,
-    "failed_cases": [
-      "窗口-5",
-      "输入-2",
-      "会议-1",
-      "会议-4",
-      "共享-1"
+    "status": "isolated_prelogin",
+    "scenarios": [
+      "fresh",
+      "rc12_upgrade",
+      "same_version",
+      "registry_recovery"
     ],
-    "blocked_cases": [
-      "菜单-2",
-      "共享-3",
-      "通知-1",
-      "通知-2",
-      "通知-3"
-    ],
-    "lock_unlock_issue_16": "passed",
-    "real_notifications_issues_13_14": "pending_real_inbound_message",
-    "resize_corners": "passed_four_corners",
-    "ocr_copy": "passed_selection_and_full_text"
+    "signed_in_status": "pending"
   },
   "known_issues": [
     "Wayland 屏幕共享黑屏（需接入 ScreenCast Portal / PipeWire 采集后端）",

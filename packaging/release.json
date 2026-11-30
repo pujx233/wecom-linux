@@ -1,9 +1,9 @@
 {
   "name": "企业微信",
   "package": "com.qq.wecom.spark",
-  "package_version": "5.0.13.8035-8~rc12",
+  "package_version": "5.0.13.8035-9~issue18",
   "status": "prerelease",
-  "updated": "2026-11-29",
+  "updated": "2026-11-30",
   "wecom_version": "5.0.13.8035",
   "installer_url": "https://dldir1.qq.com/wework/work_weixin/WeCom_5.0.13.8035.exe",
   "installer_sha256": "af4b1b25037045d4e329e934950a69fbf7bd139e7d08c9deea19a22e544e4195",
@@ -12,12 +12,12 @@
   "upstream_adapter": "tbsangel/archlinux-wine-wecom-setup@f0ad4711049476bb2d87b40acaff53ca5ee58124",
   "wine_source_sha256": "98b21b4ebdf7d9e2baa4a3508514285cf449f455603f82d3364b014c0e79b793",
   "prelogin_archive_sha256": "94eb246b3562e8e2e1d672a2f9c1edc91a15034a37106b6a6d7faae8dddcae62",
-  "wine_patch_sha256": "b8e6cb5a939fb717e2e929eb9e052a6fc4bd8c1a14161d5c06df03cac46a9ff7",
+  "wine_patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
   "source_bundle": {
     "filename": "wine-11.20.tar.gz",
     "sha256": "98b21b4ebdf7d9e2baa4a3508514285cf449f455603f82d3364b014c0e79b793",
     "patch_filename": "wine-11.20-x11-popups.patch",
-    "patch_sha256": "b8e6cb5a939fb717e2e929eb9e052a6fc4bd8c1a14161d5c06df03cac46a9ff7",
+    "patch_sha256": "a91930538f9360fbddc82030580ac4d8786155a78357dc2dba9d0a9960dfc7f7",
     "verified_files": 12476
   },
   "xlib_source_bundle": {
@@ -86,7 +86,7 @@
   },
   "artifacts_sha256": {
     "libcef.dll": "e2888685d2c5fb0abf5a1cef00ec986e49ef5997207090392599802d6de1e505",
-    "wineserver": "77a7edf58fdbd6989ce74adb0ec9eb7214032ef6361c4d86227e4623377555ae",
+    "wineserver": "92d7218cf57933c71d4d63182317e1b50122f7707649f032459d86313dcfd238",
     "ntdll.so": "2a41b6f4533170777a66bd53bd91010600e0f4c1a467dd308d41fabfe51e2705",
     "win32u.so": "51e394102d17bd8fa0c58851d4537f3291b617eb470686aea45485a6bf22597e",
     "winex11.so": "376ae458ec673f972b8ab9e93dd97185a0a030b41ee05c24e87ee3b5cf7072c0",

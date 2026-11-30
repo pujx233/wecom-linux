@@ -1,6 +1,6 @@
 # 回归测试
 
-本目录提供私有显示会话和空白 Wine prefix 下的隔离回归。默认运行 116 组测试，启用 `--camera` 后运行 117 组。
+本目录提供私有显示会话和空白 Wine prefix 下的隔离回归。默认运行 117 组测试，启用 `--camera` 后运行 118 组。
 实机操作清单见 [REAL-CLIENT.md](REAL-CLIENT.md)，设计背景见 [设计说明](../docs/design-notes.md)。
 
 ## 运行环境
@@ -31,9 +31,10 @@ python3 tests/run-suite.py \
 | 测试组 | 覆盖内容 |
 | --- | --- |
 | `launcher`、`launcher-clean`、`ibus-supervision` | 启动顺序、环境变量隔离、忙碌判定、服务/注册表失败、CEF 开关、新旧 IME 互斥及私有 IBus 进程识别与超时回收 |
+| `winebth-registry` | 按活动适配器清理失效实例，保留已知设备、其他适配器和非当前控制集，跳过正在使用的前缀 |
 | `upgrade` | 首次启动、运行中延后升级、退出清后台后更新、同版本不重复复制、26 个 PE 同步与缺失补齐 |
 | `prefix-settings` | 100%/200% 自动 DPI、手工 120 DPI、恢复自动、字体渲染与 locale 往返 |
-| `cef-image-cache`、`pe-image-cache` | 32/64 位只读节缓存、并发与冲突重定位、COW、卸载回收及 `ENOSPC` 空间不足回退 |
+| `cef-image-cache`、`pe-image-cache` | 32/64 位只读节缓存、并发与冲突重定位、COW、卸载回收、tmpfs 后端及 `ENOSPC` 空间不足回退 |
 | `popup`、`popup-owned-frame` | 独立与共享外框模式下的尺寸、WM 管理、边缘菜单、alpha、形状、穿透与激活 |
 | `systray`、`notifications` | 32/64 位 SNI 空图标/透明/闪烁/重建，以及原生通知正文、图像、替换、取消与服务重启 |
 | `workspace-state-32/64` | 跨工作区隐藏、真实最小化、恢复与原生/Win32 焦点归属 |

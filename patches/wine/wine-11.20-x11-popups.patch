@@ -13125,7 +13125,7 @@ index 7dda9ec3cfa0ecd2cb80bfb01bdc82ffc351b169..6c131ca7b6810d2d0f21f6a9a5fecaac
          start_services_process();
      }
 diff --git a/server/mapping.c b/server/mapping.c
-index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b077e399c7f 100644
+index 7446c706aece88c8a60449072ed03d4414940865..5f8374d5bc4e2cad89e4af14a416a9fa7b73ab3f 100644
 --- a/server/mapping.c
 +++ b/server/mapping.c
 @@ -21,12 +21,16 @@
@@ -13169,7 +13169,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
      list_add_head( &shared_map_list, &shared->entry );
      mapping->shared = shared;
      free( buffer );
-@@ -803,6 +810,211 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIREC
+@@ -803,6 +810,239 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIREC
      return 1;
  }
  
@@ -13189,6 +13189,35 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
 +#endif
 +    return -1;
 +}
++
++#if defined(WINE_CEF_CACHE_SEALS) && defined(HAVE_MEMFD_CREATE) && defined(MFD_ALLOW_SEALING) && defined(MFD_EXEC)
++static BOOL prepare_disk_image_cache( int fd, const struct wine_image_cache_header *header,
++                                      const IMAGE_SECTION_HEADER *sec, unsigned int count )
++{
++#ifdef HAVE_POSIX_FALLOCATE
++    unsigned int i;
++    void *test;
++
++    test = mmap( NULL, get_page_size(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0 );
++    if (test == MAP_FAILED) return FALSE;
++    munmap( test, get_page_size() );
++
++    /* Reserve every mapped write, including the header and zero-filled sections. */
++    if (posix_fallocate( fd, 0, sizeof(*header) )) return FALSE;
++    for (i = 0; i < count; i++)
++    {
++        size_t size;
++
++        if (!wine_image_cached_section( &sec[i] )) continue;
++        size = wine_image_section_size( &sec[i], page_mask );
++        if (size && posix_fallocate( fd, sec[i].VirtualAddress, size )) return FALSE;
++    }
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++#endif
 +
 +/* Share aligned read-only sections, including the relocations common to all
 + * clients. Unaligned PE sections otherwise fall back to an eager private read. */
@@ -13212,6 +13241,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
 +    off_t file_start;
 +    ULONGLONG delta;
 +    int cache_fd = -1, cef_cache = 0, unaligned = 0;
++    BOOL memfd_cache = FALSE;
 +
 +    if (mapping->shared || mapping->image.is_hybrid || mapping->image.loader_flags ||
 +        (mapping->image.machine != IMAGE_FILE_MACHINE_I386 && mapping->image.machine != IMAGE_FILE_MACHINE_AMD64) ||
@@ -13256,25 +13286,23 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
 +    if (delta && (!relocs ||
 +        !wine_image_cached_range( sec, count, relocs->VirtualAddress, relocs->Size, page_mask ))) return;
 +
-+    if (cef_cache) cache_fd = memfd_create( "wine-cef-image", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC );
-+    else cache_fd = create_image_cache_file();
-+    if (cache_fd == -1 || !grow_file( cache_fd, image_size )) goto done;
-+    if (!cef_cache)
++    cache_fd = create_image_cache_file();
++    if (cache_fd != -1)
 +    {
-+#ifdef HAVE_POSIX_FALLOCATE
-+        /* A sparse file can fault with SIGBUS on a mapped write. Reserve every
-+         * writable cache range before mapping, including zero-filled sections. */
-+        if (posix_fallocate( cache_fd, 0, sizeof(header) )) goto done;
-+        for (i = 0; i < count; i++)
++        if (!grow_file( cache_fd, image_size ) ||
++            !prepare_disk_image_cache( cache_fd, &header, sec, count ))
 +        {
-+            if (!wine_image_cached_section( &sec[i] )) continue;
-+            map_size = wine_image_section_size( &sec[i], page_mask );
-+            if (map_size && posix_fallocate( cache_fd, sec[i].VirtualAddress, map_size )) goto done;
++            close( cache_fd );
++            cache_fd = -1;
 +        }
-+#else
-+        goto done;
-+#endif
 +    }
++    if (cache_fd == -1 && cef_cache)
++    {
++        cache_fd = memfd_create( "wine-cef-image", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC );
++        if (cache_fd == -1 || !grow_file( cache_fd, image_size )) goto done;
++        memfd_cache = TRUE;
++    }
++    if (cache_fd == -1) goto done;
 +    image = mmap( NULL, image_size, PROT_READ | PROT_WRITE, MAP_SHARED, cache_fd, 0 );
 +    if (image == MAP_FAILED) goto done;
 +
@@ -13334,14 +13362,14 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
 +        position += block.SizeOfBlock;
 +    }
 +
-+    memcpy( header.magic, cef_cache ? WINE_CEF_CACHE_MAGIC : WINE_PE_CACHE_MAGIC, sizeof(header.magic) );
++    memcpy( header.magic, memfd_cache ? WINE_CEF_CACHE_MAGIC : WINE_PE_CACHE_MAGIC, sizeof(header.magic) );
 +    header.image_base = mapping->image.map_addr;
 +    header.image_size = image_size;
 +    memcpy( image, &header, sizeof(header) );
-+    if (!cef_cache && msync( image, image_size, MS_SYNC )) goto done;
++    if (!memfd_cache && msync( image, image_size, MS_SYNC )) goto done;
 +    munmap( image, image_size );
 +    image = MAP_FAILED;
-+    if (cef_cache)
++    if (memfd_cache)
 +    {
 +        if (fcntl( cache_fd, F_ADD_SEALS, WINE_CEF_CACHE_SEALS )) goto done;
 +    }
@@ -13360,12 +13388,12 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
 +        munmap( test, get_page_size() );
 +        posix_fadvise( cache_fd, 0, 0, POSIX_FADV_DONTNEED );
 +    }
-+    file = create_file_for_fd( cache_fd, cef_cache ? FILE_GENERIC_READ | FILE_GENERIC_WRITE : FILE_GENERIC_READ, 0 );
++    file = create_file_for_fd( cache_fd, memfd_cache ? FILE_GENERIC_READ | FILE_GENERIC_WRITE : FILE_GENERIC_READ, 0 );
 +    cache_fd = -1;  /* create_file_for_fd consumes the descriptor on success or failure */
 +    if (!file || !(shared = alloc_object( &shared_map_ops ))) goto done;
 +    shared->fd = (struct fd *)grab_object( mapping->fd );
 +    shared->file = file;
-+    shared->access = cef_cache ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
++    shared->access = memfd_cache ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
 +    file = NULL;
 +    list_add_head( &shared_map_list, &shared->entry );
 +    mapping->shared = shared;
@@ -13381,7 +13409,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
  /* retrieve the mapping parameters for an executable (PE) image */
  static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_size, int unix_fd )
  {
-@@ -833,7 +1045,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
+@@ -833,7 +1073,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
      } cfg;
      off_t pos;
      int size, has_relocs;
@@ -13390,7 +13418,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
      size_t mz_size, align_mask;
      unsigned int i, ret, nb_data_dirs;
  
-@@ -940,6 +1152,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
+@@ -940,6 +1180,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
      res_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_RESOURCE );
      cfg_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
      clr_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR );
@@ -13398,7 +13426,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
      has_relocs = (GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_BASERELOC ) &&
                    !(nt.FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED));
  #undef GET_DATA_DIR
-@@ -1021,7 +1234,11 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
+@@ -1021,7 +1262,11 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
      }
  
      if (build_shared_mapping( mapping, align_mask, unix_fd, sec, nt.FileHeader.NumberOfSections ))
@@ -13410,7 +13438,7 @@ index 7446c706aece88c8a60449072ed03d4414940865..9eeeedbbb5177bea294675c626c30b07
  
  done:
      free( sec );
-@@ -1583,7 +1800,7 @@ DECL_HANDLER(get_mapping_info)
+@@ -1583,7 +1828,7 @@ DECL_HANDLER(get_mapping_info)
  
      if (mapping->shared)
          reply->shared_file = alloc_handle( current->process, mapping->shared->file,

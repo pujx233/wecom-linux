@@ -68,6 +68,7 @@ def main():
         [source / 'dlls/win32u/window.c', output / 'surface-lock/result.json'])
     add('pnp-queue', 'pnp-relations/run-queue.py', ['--source', source, '--output', output / 'pnp-queue'])
     add('bluetooth-names', 'bluetooth-names.py', ['--source', source, '--output', output / 'bluetooth-names'])
+    add('winebth-registry', 'winebth-registry.py', ['--scripts', files / 'template/wecom-compat/scripts'])
     add('software-licensing', 'software-licensing/run.py',
         ['--runtime', wine, '--output', output / 'software-licensing'])
     add('systray', 'systray/run.py', ['--runtime', wine, '--output', output / 'systray'])

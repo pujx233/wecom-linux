@@ -10,9 +10,11 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -114,33 +116,60 @@ class Prefix:
         result, seen = [], set()
         for path in Path(f'/proc/{pid}/fd').iterdir():
             try:
-                if 'memfd:wine-cef-image' not in os.readlink(path):
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size < 24:
                     continue
-                with path.open('r+b', buffering=0) as handle:
+                key = (info.st_dev, info.st_ino)
+                if key in seen:
+                    continue
+                with path.open('rb', buffering=0) as handle:
                     fd = handle.fileno()
-                    st = os.fstat(fd)
-                    key = (st.st_dev, st.st_ino)
-                    if key in seen:
+                    header = os.pread(fd, 24, 0)
+                    if len(header) != 24:
                         continue
+                    magic, base, size = struct.unpack('<8sQQ', header)
+                    if magic not in (b'WineCEF2', b'WinePE3\0'):
+                        continue
+                    assert info.st_size == size
                     seen.add(key)
-                    magic, base, size = struct.unpack('<8sQQ', os.pread(fd, 24, 0))
-                    seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
-                    assert magic == b'WineCEF2' and st.st_size == size, (magic, size)
-                    assert seals & 15 == 15, seals
-                    if check_seals:
-                        for operation in [lambda: os.pwrite(fd, b'x', 0),
-                                          lambda: os.ftruncate(fd, size + 4096),
-                                          lambda: os.ftruncate(fd, size - 4096)]:
+                    if magic == b'WineCEF2':
+                        seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+                        assert seals & 15 == 15, seals
+                        if check_seals:
+                            self.check_sealed_cache(path, size)
+                        backing = 'memfd'
+                    else:
+                        flags = path.parent.parent / 'fdinfo' / path.name
+                        access = next(line.split()[1] for line in flags.read_text().splitlines()
+                                      if line.startswith('flags:'))
+                        assert int(access, 8) & os.O_ACCMODE == os.O_RDONLY
+                        assert not info.st_nlink and not info.st_mode & 0o222
+                        if check_seals:
                             try:
-                                operation()
+                                os.pwrite(fd, b'x', 0)
                             except OSError as error:
-                                assert error.errno == errno.EPERM, error
+                                assert error.errno == errno.EBADF, error
                             else:
-                                raise AssertionError('An immutable cache accepted a modification')
-                    result.append({'base': base, 'size': size, 'inode': st.st_ino, 'seals': seals})
+                                raise AssertionError('A read-only disk cache accepted a write')
+                        backing = 'disk'
+                    result.append({'base': base, 'size': size, 'inode': info.st_ino, 'backing': backing})
             except FileNotFoundError:
                 continue
         return result
+
+    @staticmethod
+    def check_sealed_cache(path, size):
+        with path.open('r+b', buffering=0) as handle:
+            fd = handle.fileno()
+            for operation in (lambda: os.pwrite(fd, b'x', 0),
+                              lambda: os.ftruncate(fd, size + 4096),
+                              lambda: os.ftruncate(fd, size - 4096)):
+                try:
+                    operation()
+                except OSError as error:
+                    assert error.errno == errno.EPERM, error
+                else:
+                    raise AssertionError('A sealed cache accepted a modification')
 
     def wait_caches(self, count):
         deadline = time.monotonic() + 5
@@ -194,6 +223,8 @@ def main():
         if args.baseline_runtime:
             command += ['--baseline-runtime', str(args.baseline_runtime.resolve())]
         return subprocess.call(command)
+    # The generic PE cache uses the same disk format. Only count CEF images in this suite.
+    os.environ['WECOM_SHARED_PE_IMAGE'] = '0'
     report = {'passed': False, 'account_used': False, 'host_desktop_used': False, 'network_isolated': True, 'cases': {}}
     fixture = output / 'loader.exe'
     subprocess.run(['i686-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-municode', str(HERE / 'loader.c'),
@@ -311,6 +342,17 @@ def main():
             client = prefix.start(images['a'], 101)
             assert not prefix.caches(), label
             report['cases'][label] = True
+        finally:
+            prefix.close()
+    with tempfile.TemporaryDirectory(prefix='wecom-cef-tmpfs-') as directory:
+        prefix = Prefix(runtime, Path(directory) / 'fallback', True)
+        try:
+            client = prefix.start(images['a'], 101)
+            caches = prefix.caches(check_seals=True)
+            assert len(caches) == 1 and caches[0]['backing'] == 'memfd', caches
+            assert prefix.send(client, 'u')['unloaded']
+            prefix.wait_caches(0)
+            report['cases']['tmpfs_uses_sealed_memfd'] = True
         finally:
             prefix.close()
     if args.baseline_runtime:

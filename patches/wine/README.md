@@ -27,7 +27,7 @@
 ### 4. 会议、设备与共享内存缓存（`slwga` / `user32` / `qcap` / `winebth` / `mountmgr` / `server`）
 - 新增双架构内建 `slwga.dll`（导出 `SLIsGenuineLocal`）；修复 `qcap` 32 位摄像头枚举崩溃、`winebth` 名称缓存泄漏、重复 PnP/UDisks 通知及负坐标 DPI 缩放溢出。
 - `user32` 支持 IFEO `wineInitialThreadDpiAwareness` 提早设置会议初始化线程 DPI；`win32u` 补齐 `WM_DPICHANGED` 跨进程矩形封送。
-- `server/mapping.c` 为 `libcef.dll` 及未页对齐只读 PE 节提供服务端共享只读缓存（`WECOM_SHARED_CEF_IMAGE` / `WECOM_SHARED_PE_IMAGE`），磁盘缓存使用 `O_TMPFILE` + `posix_fallocate` 预留空间。
+- `server/mapping.c` 为 `libcef.dll` 及未页对齐只读 PE 节提供服务端共享缓存。磁盘缓存使用 `O_TMPFILE` 和 `posix_fallocate`，向客户端提供只读描述符。磁盘后端不可用时，CEF 使用带封印的 memfd。
 
 ## 构建
 
