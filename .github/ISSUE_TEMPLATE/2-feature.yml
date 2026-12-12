@@ -1,0 +1,23 @@
+name: 提出功能建议
+description: 说明在 Linux 桌面上希望企业微信支持的操作
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        可以先[看看有没有相同的建议](https://github.com/pujx233/wecom-linux/issues?q=is%3Aissue+label%3Aenhancement)。
+        已有相同建议时，可以点 👍 或补充使用场景。
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 你想完成什么操作？现在遇到了什么不方便的地方？
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: 希望怎么改
+      description: 如果建议只涉及某种桌面环境或输入法，请一并写明。
+    validations:
+      required: true

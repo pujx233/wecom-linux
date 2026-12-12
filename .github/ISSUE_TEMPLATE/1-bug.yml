@@ -1,0 +1,50 @@
+name: 反馈使用问题
+description: 企业微信在 Linux 下无法启动、窗口异常、收不到提醒等
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前可以先[搜索已有问题](https://github.com/pujx233/wecom-linux/issues)。
+        如果现象和触发条件相同，欢迎在原 issue 补充环境和复现步骤。
+        截图和日志会公开显示，请先遮住姓名、企业名、聊天内容和登录二维码。
+  - type: input
+    id: version
+    attributes:
+      label: 安装包版本
+      description: DEB 用户可以运行 `dpkg-query -W com.qq.wecom.spark`。其他安装方式请注明来源和版本。
+      placeholder: 例如 5.0.13.8035-8~rc12
+    validations:
+      required: true
+  - type: input
+    id: desktop
+    attributes:
+      label: 发行版和桌面环境
+      description: 窗口、截图或缩放异常时，请一并写明显示器数量和各屏缩放比例。
+      placeholder: 例如 Ubuntu 24.04，GNOME 46，双屏，100% 和 150%
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: 会话类型
+      description: 可以在终端运行 `echo "$XDG_SESSION_TYPE"` 查看。
+      options:
+        - Wayland
+        - X11
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 怎么操作会出现问题
+      description: 写清出现问题前做了什么、实际现象和预期结果。偶发的问题可以写最近一次的操作。
+      placeholder: 切换到其他应用后收到新消息，托盘图标会闪，但任务栏图标没有提醒。每次都能复现。
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 可以提供上一个正常的版本、排查结果或脱敏后的报错片段。
