@@ -1,13 +1,16 @@
 # 使用与构建
 
-本文档说明企业微信 DEB 包（当前版本 `5.0.13.8035-8~rc12`，内置私有 Wine 11.20，wineserver 协议 964）的运行配置与从源码构建方法。构建组件指纹见 [packaging/release.json](packaging/release.json)，验证摘要见 [packaging/validation.json](packaging/validation.json)。
+本文档说明企业微信 DEB 包（内置私有 Wine 11.20，
+wineserver 协议 993）的运行配置与从源码构建方法。构建组件指纹见
+[packaging/release.json](packaging/release.json)，验证摘要见 [packaging/validation.json](packaging/validation.json)。
 
 ## 运行配置与用户目录
 
 - **安装路径**：`/opt/apps/com.qq.wecom.spark/files`（包含私有 Wine 与未登录模板）。
 - **用户数据**：`${XDG_DATA_HOME:-$HOME/.local/share}/wecom/prefix`（日志位于相邻 `logs` 目录）。
 - **升级与唤回**：
-  - 企微运行时再次启动会唤回现有窗口并延后升级；退出客户端后，下次启动自动清理该 prefix 残留的 Wine 后台服务，再按包内 `wine-prefix-files.json` 同步 26 个 32/64 位 Wine PE、应用文件与字体，同时保留账号与聊天数据。
+  - 同一安装包可唤回现有窗口。替换 DEB 后先关闭旧程序。启动器确认仅剩后台服务后才清理，无法确认会话状态时停止启动。
+  - 空闲启动按清单核对私有 PE。应用、模块或字体更新中断时，下次空闲启动会重新同步未完成的部分。
   - 空闲启动会自动扫描 WeMail 缓存版本目录，校验指纹通过后整目录原子更新。
   - 若用户目录缺失 `system.reg`，空闲启动会从模板补齐缺失文件并保留已有数据。
 
@@ -21,9 +24,12 @@ WECOM_DPI=auto /opt/apps/com.qq.wecom.spark/files/start.sh
 ```
 
 自动模式在启动时读取桌面 DPI。GNOME Wayland 可用 `WECOM_TRACK_DESKTOP_DPI=1` 实验性地启用运行中跟踪。
-开启后新建的每显示器 DPI 感知窗口可读取最新 DPI，已打开的会议窗切换缩放仍有裁切。显式设置 DPI 时优先采用手工值。
+开启后向已打开的窗口同步 DPI 变化；本候选的真实会议场景仍待实机回归。显式设置 DPI 时优先采用手工值。
 
 初始化、升级与启动统一使用可用的 UTF-8 locale（优先 `zh_CN.UTF-8`，否则回退 `C.UTF-8`）；locale 变化时自动重导中文字体回退表。
+
+WeMail、Flutter 的嵌入界面 DPI 与会议初始线程 DPI 由空闲 prefix 初始化统一配置，
+同值启动不重复写注册表。程序始终使用包内 Wine 与 wineserver。
 
 ### 常用开关
 
@@ -33,11 +39,9 @@ WECOM_DPI=auto /opt/apps/com.qq.wecom.spark/files/start.sh
 | `WINE_NATIVE_FILE_DIALOGS` | `1` | 设为 `0` 强制使用 Wine 文件对话框（默认按需走 XDG Portal，需 Shell View 时自动回退） |
 | `WINE_NATIVE_FILE_MANAGER` | `1` | 设为 `0` 关闭 Linux 默认文件管理器定位 |
 | `WECOM_SHARED_CEF_IMAGE` | `1` | 设为 `0` 关闭 `libcef.dll` 共享只读缓存 |
-| `WECOM_SHARED_PE_IMAGE` | `1` | 设为 `0` 关闭通用 PE 只读节共享缓存 |
+| `WECOM_SHARED_PE_IMAGE` | `1` | 设为 `0` 关闭其他 PE 的只读节共享缓存，`libcef.dll` 由上一个开关独立控制 |
 | `WECOM_CEF_IME_FIX` | `1` | 设为 `0` 关闭 CEF 107 IMM32 开关（需完全重启生效） |
-| `WECOM_MAIL_PRELOAD` | `1` | 在 5.0.13.8035 设为 `0`，跳过部分邮件、话题和文档窗口预加载（实验性） |
 
-预加载设置在下次完整启动时生效。打开相关功能或后台查询话题状态时，企微仍可启动所需进程。
 
 niri 标题栏中文缺字的可选补丁位于源码仓库的 `extras/xwayland-satellite-fonts/`。
 
@@ -53,35 +57,50 @@ niri 标题栏中文缺字的可选补丁位于源码仓库的 `extras/xwayland-
 
 ## 构建 Wine 与辅助程序
 
-原始 Wine 11.20 归档 SHA256：`98b21b4ebdf7d9e2baa4a3508514285cf449f455603f82d3364b014c0e79b793`。
+对外版本固定为 Wine 11.20。源码提交见 [base-revision](patches/wine/base-revision)。
+原始归档 SHA256 为 `68bddd845a17d1f182eaf4a8d707723249f114e6ec95ef65c3aaa018e31b1d62`。也可直接使用 DEB 随附的归档。
 
 ```sh
+mkdir -p /absolute/build-area
+rev=$(cat patches/wine/base-revision)
+git -C /absolute/wine-source archive --format=tar --prefix="wine-$rev/" "$rev" |
+  gzip -n -4 > "/absolute/build-area/wine-$rev.tar.gz"
+mkdir -p /absolute/build-area/xlib-archives
+curl -fL https://archive.ubuntu.com/ubuntu/pool/main/libx/libx11/libx11_1.8.13.orig.tar.gz \
+  -o /absolute/build-area/xlib-archives/libx11_1.8.13.orig.tar.gz
+curl -fL https://archive.ubuntu.com/ubuntu/pool/main/libx/libx11/libx11_1.8.13-1ubuntu0.1.diff.gz \
+  -o /absolute/build-area/xlib-archives/libx11_1.8.13-1ubuntu0.1.diff.gz
 docker build -t wecom-wine-sdk patches/wine
-docker run --rm --user "$(id -u):$(id -g)" \
+docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v "$PWD:/adapter:ro" -v /absolute/build-area:/work \
   wecom-wine-sdk sh /adapter/patches/wine/build.sh \
-  /work/wine-11.20.tar.gz /work/new-output
+  "/work/wine-$rev.tar.gz" /work/xlib-archives /work/new-output
 bash helpers/build.sh /absolute/helper-output
 ```
 
 辅助程序使用发布清单记录的 PE 时间戳，构建结果按 `helpers_sha256` 核对。
 
-`build.sh` 同时构建 Unix 模块、双架构 Windows PE（含 `slwga.dll`、`msftedit.dll`、`ole32.dll`、`user32.dll` 等共 37 个组件）以及私有 `libX11.so.6`。保持 GDI ABI 112 与 wineserver 协议 964，按 [packaging/release.json](packaging/release.json) 装配到运行库目录。
+`build.sh` 在干净目录重放补丁，使用同一份源码和 `--enable-archs=i386,x86_64` 构建整个 Wine。
+[装配器](packaging/assemble-wine.py)验证源码树，执行 `make install DESTDIR=...` 并加入私有 Xlib。
+完整运行库在 `/absolute/build-area/new-output/wine`，其中 `wecom-build.json` 记录源码、补丁和接口版本。
+当前 GDI ABI 为 113，服务端协议为 993。基包只提供未登录模板与图标，模板中的 Wine 文件随运行库更新。
 
 ## 打包 DEB
+
+安装器解压使用现代 7-Zip；可用 `--archiver /absolute/7zip/7z` 显式指定构建工具。
 
 `packaging/package.py` 从已校验的基包（公开版本见 `release.json` 的 `base_package_sha256`）提取未登录模板，装配官方安装器、Wine 运行库与辅助程序，剥离 Wine PE 调试节并校验运行段一致，同时对包内重复文件去重：
 
 ```sh
 python3 packaging/package.py \
-  --base-package /absolute/com.qq.wecom.spark_5.0.13.6005-8.rc3_amd64.deb \
-  --runtime /absolute/verified-wine-runtime \
+  --base-package /absolute/com.qq.wecom.spark_5.0.13.8035-8.rc12_amd64.deb \
+  --runtime /absolute/build-area/new-output/wine \
   --helpers /absolute/verified-helpers \
-  --wine-source /absolute/wine-11.20.tar.gz \
+  --wine-source "/absolute/build-area/wine-$rev.tar.gz" \
   --xlib-source /absolute/libX11-wecom-source.tar.zst \
   --installer /absolute/WeCom_5.0.13.8035.exe \
   --stage /absolute/new-stage \
-  --output /absolute/com.qq.wecom.spark_5.0.13.8035-8.rc12_amd64.deb
+  --output /absolute/wecom-candidate_amd64.deb
 ```
 
 自行重编译后，更新 [packaging/release.json](packaging/release.json) 中对应的组件指纹再打包。运行回归测试见 [tests/README.md](tests/README.md)。

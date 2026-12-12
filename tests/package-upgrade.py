@@ -89,7 +89,7 @@ with desktop(qa, '3200x2000') as desktop_env:
             subprocess.run([str(files / 'wine/bin/wineserver'), option], env=environment(data),
                            check=True, timeout=15)
 
-    def launch(phase, data):
+    def launch(phase, data, expected_meeting_dpi=None):
         env = environment(data)
         prefix = data / 'wecom/prefix'
         with (qa / (phase + '.log')).open('w') as log:
@@ -116,9 +116,15 @@ with desktop(qa, '3200x2000') as desktop_env:
                 time.sleep(0.2)
             assert digest(prefix / app) == expected
             assert (prefix / '.wecom-application').read_text().strip() == revision
+            for name in ('scripts', 'configs'):
+                assert not (prefix / 'wecom-compat' / name).exists(), (phase, name)
             runtime_modules = {target: digest(prefix / target) for target in prefix_modules}
             for target, source in prefix_modules.items():
                 assert runtime_modules[target] == digest(files / source), (phase, target)
+            for arch, folder in (('i386-windows', 'syswow64'), ('x86_64-windows', 'system32')):
+                for module in ('ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'msctf.dll'):
+                    assert digest(prefix / 'drive_c/windows' / folder / module) == digest(
+                        files / 'wine/lib/wine' / arch / module), (phase, arch, module)
             xlib = (files / 'wine/lib/libX11.so.6').resolve(strict=True)
             assert str(xlib) in mappings, 'The client did not load packaged Xlib'
             loaded_pe = {}
@@ -132,10 +138,25 @@ with desktop(qa, '3200x2000') as desktop_env:
                                              r'HKCU\Software\Tencent\WXWork', '/v', 'Version', '/reg:32'],
                                             env=env, text=True, timeout=15)
             assert version in query
-            query = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
-                                             r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit',
-                                             '/v', 'DuiLibIMEContext'], env=env, text=True, timeout=15)
-            assert '0x1' in query, query
+            query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
+                                    r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit',
+                                    '/v', 'DuiLibIMEContext'], env=env, text=True, capture_output=True, timeout=15)
+            assert query.returncode == 1, (phase, query.stdout, query.stderr)
+            image_options = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+            for image, name, value in [('WeMail.exe', 'dpiAwareness', 1),
+                                       ('FlutterPlugins.exe', 'dpiAwareness', 1),
+                                       ('wwmapp.exe', 'wineInitialThreadDpiAwareness', 3)]:
+                query = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
+                                                image_options + '\\' + image, '/v', name, '/reg:32'],
+                                               env=env, text=True, timeout=15)
+                assert f'0x{value:x}' in query, (phase, image, name, query)
+            query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
+                                    image_options + r'\wwmapp.exe', '/v', 'dpiAwareness', '/reg:32'],
+                                   env=env, text=True, capture_output=True, timeout=15)
+            if expected_meeting_dpi is None:
+                assert query.returncode == 1, (phase, query.stdout, query.stderr)
+            else:
+                assert query.returncode == 0 and f'0x{expected_meeting_dpi:x}' in query.stdout, (phase, query.stdout, query.stderr)
             licensing = {}
             for bits, probe in licensing_probes.items():
                 result = subprocess.run([str(files / 'wine/bin/wine'), str(probe)], env=env,
@@ -147,10 +168,12 @@ with desktop(qa, '3200x2000') as desktop_env:
                 time.sleep(3)
                 capture(qa / (phase + '.png'))
             report['phases'].append({'phase': phase, 'new_executable_loaded': True,
+                                     'prefix_adapter_copy_removed': True,
                                      'registry_version': version, 'licensing': licensing,
                                      'prefix_pe_sha256': runtime_modules,
                                      'loaded_pe': loaded_pe,
                                      'screenshot': str(qa / (phase + '.png'))})
+            (qa / ('phase-' + phase + '.json')).write_text(json.dumps(report['phases'][-1], ensure_ascii=False, indent=2) + '\n')
         finally:
             stop(data)
             process.wait(timeout=15)
@@ -158,6 +181,17 @@ with desktop(qa, '3200x2000') as desktop_env:
     fresh = qa / 'fresh-data'
     launch('fresh', fresh)
     assert not os.path.samefile(fresh / 'wecom/prefix/user.reg', files / 'template/user.reg')
+    # This completed, stopped prefix is not used by later upgrade phases.
+    fresh_prefix = fresh / 'wecom/prefix'
+    archive = qa / 'fresh-registry-evidence'
+    archive.mkdir()
+    for pattern in ('*.reg', '.wecom*', '.update-timestamp'):
+        for path in fresh_prefix.glob(pattern):
+            if path.is_file():
+                shutil.copy2(path, archive / path.name)
+    assert not applications(fresh_prefix)
+    shutil.rmtree(fresh_prefix)
+    report['fresh_prefix_reclaimed_after_archived_phase'] = True
 
     upgraded = qa / 'upgrade-data'
     prefix = upgraded / 'wecom/prefix'
@@ -187,7 +221,8 @@ with desktop(qa, '3200x2000') as desktop_env:
         old_app = next(entry for entry in applications(prefix) if driver in (entry / 'maps').read_text())
         old_mappings = (old_app / 'maps').read_text()
         busy = subprocess.run([str(files / 'start.sh')], env=env, capture_output=True, timeout=12)
-        assert busy.returncode == 0, (busy.returncode, busy.stderr)
+        assert busy.returncode == 1, (busy.returncode, busy.stderr)
+        assert '关闭正在运行的企业微信后重新打开' in busy.stderr.decode(), busy.stderr
         assert old_client.poll() is None, 'The running client was interrupted'
         current_mappings = (old_app / 'maps').read_text()
         assert [line for line in current_mappings.splitlines() if driver in line] == [
@@ -197,6 +232,7 @@ with desktop(qa, '3200x2000') as desktop_env:
         assert (marker.read_text() if marker.exists() else None) == old_revision
         report['busy_prefix_unchanged'] = True
         report['running_client_continued'] = True
+        report['previous_package_restart_required'] = True
         subprocess.run([str(old_files / 'wine/bin/wine'), 'taskkill.exe', '/im', 'WXWork.exe'],
                        env=old_env, check=True, stdout=subprocess.DEVNULL, timeout=15)
         deadline = time.monotonic() + 15
@@ -211,21 +247,44 @@ with desktop(qa, '3200x2000') as desktop_env:
             stop(upgraded)
             old_client.wait(timeout=15)
 
+    # Populate the removed adapter setting and the old meeting value in the idle upgrade fixture.
+    image_options = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    for key, name, value in [(r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit', 'DuiLibIMEContext', 1),
+                              (image_options + r'\wwmapp.exe', 'dpiAwareness', 0)]:
+        subprocess.run([str(old_files / 'wine/bin/wine'), 'reg', 'add', key, '/v', name,
+                        '/t', 'REG_DWORD', '/d', str(value), '/f', '/reg:32'],
+                       env=old_env, check=True, capture_output=True, timeout=15)
     obsolete = prefix / 'wecom-compat/scripts/launch-wecom.sh'
     obsolete.write_text('#!/bin/sh\nexit 99\n')
+    guard = prefix / 'wecom-compat/.startup-prepare.lock'
+    guard.touch()
+    guard_inode = guard.stat().st_ino
     launch('upgrade', upgraded)
     old_client.wait(timeout=15)
+    assert guard.stat().st_ino == guard_inode
     assert digest(private) == private_digest
+    report['startup_guard_preserved'] = True
+    report['old_adapter_and_zero_meeting_dpi_removed'] = True
+    subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'add', image_options + r'\wwmapp.exe',
+                    '/v', 'dpiAwareness', '/t', 'REG_DWORD', '/d', '2', '/f', '/reg:32'],
+                   env=env, check=True, capture_output=True, timeout=15)
     # A second start must keep the already deployed application rather than copy it again.
     os.utime(prefix / app, ns=(1600000000000000000, 1600000000000000000))
     for target in prefix_modules:
+        if Path(target).name == 'combase.dll':
+            stale = (prefix / target).with_suffix('.stale')
+            stale.write_bytes(b'incorrect binary with the current revision')
+            os.replace(stale, prefix / target)
+    for target in prefix_modules:
         if Path(target).name in ('slwga.dll', 'user32.dll', 'msftedit.dll', 'ole32.dll', 'gdiplus.dll'):
             (prefix / target).unlink()
-    launch('same-version', upgraded)
+    launch('same-version', upgraded, expected_meeting_dpi=2)
+    report['nonzero_meeting_dpi_preserved'] = True
     assert (prefix / app).stat().st_mtime_ns == 1600000000000000000
     assert digest(private) == private_digest
     report['private_data_preserved'] = True
     report['same_version_not_recopied'] = True
+    report['same_version_stale_combase_repaired'] = True
     report['same_version_missing_licensing_repaired'] = True
     report['same_version_missing_user32_repaired'] = True
     report['same_version_missing_msftedit_repaired'] = True

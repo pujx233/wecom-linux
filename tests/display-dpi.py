@@ -1,11 +1,90 @@
 #!/usr/bin/env python3
-"""Exercise the XWayland DPI fallback with independently specified display layouts."""
+"""Exercise desktop DPI settings and independently specified XWayland display layouts."""
+import importlib.util
+import os
 from pathlib import Path
+import struct
+import subprocess
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime/compat'))
 from display_geometry import gnome_outputs, xwayland_dpi
+
+spec = importlib.util.spec_from_file_location('configure_prefix',
+                                            Path(__file__).resolve().parents[1] / 'runtime/configure-prefix.py')
+configure_prefix = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(configure_prefix)
+
+
+class XSettingsDpi(unittest.TestCase):
+    @staticmethod
+    def packet(settings, order='<'):
+        data = bytearray(struct.pack(order + 'B3xII', int(order == '>'), 1, len(settings)))
+        for name, value in settings:
+            name = name.encode()
+            data += struct.pack(order + 'BxH', 0, len(name)) + name
+            data += b'\0' * (-len(data) % 4)
+            data += struct.pack(order + 'Ii', 1, value)
+        return bytes(data)
+
+    def test_xfce_window_scale_and_font_dpi(self):
+        for order in ('<', '>'):
+            for dpi, scale, expected in [(96, 1, 96), (96, 2, 192), (120, 2, 240)]:
+                for settings in ([('Xft/DPI', dpi * 1024), ('Gdk/WindowScalingFactor', scale)],
+                                 [('Gdk/WindowScalingFactor', scale), ('Xft/DPI', dpi * 1024)]):
+                    with self.subTest(order=order, settings=settings):
+                        self.assertEqual(configure_prefix.xsettings_dpi(self.packet(settings, order)), expected)
+
+    def test_gnome_scaled_and_unscaled_font_dpi(self):
+        settings = [('Xft/DPI', 240 * 1024), ('Gdk/WindowScalingFactor', 2),
+                    ('Gdk/UnscaledDPI', 120 * 1024)]
+        self.assertEqual(configure_prefix.xsettings_dpi(self.packet(settings)), 240)
+
+    def test_independent_settings(self):
+        for settings, expected in [([('Xft/DPI', 144 * 1024)], 144),
+                                   ([('Gdk/WindowScalingFactor', 2)], 192),
+                                   ([('Xft/DPI', -1), ('Gdk/WindowScalingFactor', 2)], 192),
+                                   ([('Net/DoubleClickTime', 250)], None)]:
+            with self.subTest(settings=settings):
+                self.assertEqual(configure_prefix.xsettings_dpi(self.packet(settings)), expected)
+
+    def test_incomplete_settings_do_not_return_partial_dpi(self):
+        data = self.packet([('Xft/DPI', 96 * 1024), ('Gdk/WindowScalingFactor', 2)])
+        for length in range(len(data)):
+            with self.subTest(length=length):
+                self.assertIsNone(configure_prefix.xsettings_dpi(data[:length]))
+
+
+class DesktopProbe(unittest.TestCase):
+    @patch.dict(os.environ, {'NIRI_SOCKET': 'test', 'XDG_CURRENT_DESKTOP': 'KDE'}, clear=True)
+    @patch.object(configure_prefix, 'x11_dpi', return_value=None)
+    @patch.object(configure_prefix.shutil, 'which', return_value='kscreen-doctor')
+    @patch.object(configure_prefix.subprocess, 'run')
+    def test_optional_probes(self, run, which, x11):
+        with patch.dict(sys.modules, {'gi.repository': None}):
+            run.side_effect = [Mock(stdout='null'), subprocess.TimeoutExpired('kscreen-doctor', 3)]
+            self.assertEqual(configure_prefix.desktop_dpi(), 96)
+            run.side_effect = [Mock(stdout='{'), Mock(stdout='{"outputs":[{"enabled":true,"scale":1.5}]}')]
+            self.assertEqual(configure_prefix.desktop_dpi(), 144)
+            self.assertEqual(run.call_count, 4)
+
+    @patch.object(configure_prefix, 'x11_dpi', return_value=144)
+    @patch.dict(os.environ, {'NIRI_SOCKET': 'test'})
+    def test_x11_precedes_other_outputs(self, x11):
+        with patch.object(configure_prefix.subprocess, 'run') as run:
+            self.assertEqual(configure_prefix.desktop_dpi(), 144)
+            run.assert_not_called()
+
+    def test_registry_names_and_boundaries(self):
+        reg = ('[CONTROL PANEL\\\\desktop] 1234\n"logpixels"=dword:00000090\n'
+               '[Other]\n"LogPixels"=dword:00000060\n"DpiAwareness"=dword:00000000\n')
+        read = configure_prefix.registry_dword
+        self.assertEqual(read(reg, r'Control Panel\Desktop', 'LogPixels'), 144)
+        self.assertEqual(read(reg, 'other', 'dpiAwareness'), 0)
+        self.assertIsNone(read(reg, r'Control Panel\Desktop', 'dpiAwareness'))
+        self.assertIsNone(read(reg, 'Control Panel', 'LogPixels'))
 
 
 class DisplayDpi(unittest.TestCase):

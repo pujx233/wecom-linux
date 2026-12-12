@@ -92,8 +92,8 @@ int main(void)
             SetWindowPos(decoration, NULL, rect.left - 48, rect.top - 48,
                          rect.right - rect.left + 96, rect.bottom - rect.top + 96,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            /* Service WM_X11DRV_SYNC_OWNED_FRAME without consuming its later native acknowledgement. */
-            PeekMessageW(&message, window, 0x80001006, 0x80001006, PM_REMOVE);
+            /* Service WM_X11DRV_CONFIGURE_OWNED_FRAME without consuming its later native acknowledgement. */
+            PeekMessageW(&message, window, 0x80001008, 0x80001008, PM_REMOVE);
         }
         else if (!strcmp(command, "dispatch") || !strcmp(command, "layout-dispatch")) pump();
         else return 5;

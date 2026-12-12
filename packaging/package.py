@@ -14,6 +14,9 @@ import sys
 import tempfile
 import zipfile
 
+LAUNCHER_FILES = ('launch.sh', 'start.sh', 'relocate-prefix.py', 'configure-prefix.py', 'prefix-state.py',
+                  'patch-wemail.py')
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,6 +29,7 @@ def parse_args():
     parser.add_argument('--wine-source', required=True, type=Path)
     parser.add_argument('--xlib-source', required=True, type=Path, help='Exact private libX11 source bundle')
     parser.add_argument('--installer', required=True, type=Path)
+    parser.add_argument('--archiver', default='7zz', help='Modern 7-Zip executable used to extract the installer')
     parser.add_argument('--stage', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--stage-only', action='store_true')
@@ -41,6 +45,43 @@ def digest(path):
         for data in iter(lambda: stream.read(1024 * 1024), b''):
             result.update(data)
     return result.hexdigest()
+
+
+def digest_runtime(root):
+    result = hashlib.sha256()
+    for path in sorted(root.rglob('*')):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            entry = [relative, 'link', os.readlink(path)]
+        elif path.is_file():
+            entry = [relative, 'file', stat.S_IMODE(path.stat().st_mode), digest(path)]
+        else:
+            continue
+        result.update((json.dumps(entry, ensure_ascii=True) + '\n').encode())
+    return result.hexdigest()
+
+
+def digest_launcher(files):
+    names = (*LAUNCHER_FILES, 'application-version', 'wine-version', 'wine-prefix-files.json')
+    paths = [files / name for name in names]
+    compat = files / 'template/wecom-compat'
+    paths.extend(p for p in compat.rglob('*') if p.is_file() and '__pycache__' not in p.parts)
+    entries = [(str(p.relative_to(files)), digest(p)) for p in sorted(paths)]
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
+
+
+def packaged_validation(validation, spec, packaged, runtime_sha256, launcher_sha256):
+    if (validation.get('package_version') != spec['package_version'] or
+            validation.get('source', {}).get('cumulative_patch_sha256') != spec['wine_patch_sha256'] or
+            validation.get('wine_runtime_sha256') != runtime_sha256 or
+            validation.get('launcher_sha256') != launcher_sha256 or validation.get('runtime_sha256') != packaged):
+        return {'package_version': spec['package_version'], 'release_ready': False, 'all_passed': False,
+                'source': {'upstream_commit': spec['source_bundle']['upstream_commit'],
+                           'tree': spec['source_bundle']['patched_tree'],
+                           'cumulative_patch_sha256': spec['wine_patch_sha256']},
+                'regression_status': 'not_run', 'runtime_sha256': packaged, 'wine_runtime_sha256': runtime_sha256,
+                'launcher_sha256': launcher_sha256}
+    return validation
 
 
 def overlay(source, target):
@@ -81,9 +122,16 @@ def verify_inputs(args, spec, patch_path):
             f'Wine patch does not match the runtime release manifest: {patch_path}')
     hashes = set(spec['artifacts_sha256']) - {'libcef.dll'}
     require(hashes == set(spec['wine_components']), 'Wine component and SHA256 manifest keys differ')
-    verify_hash(args.wine_source, spec['wine_source_sha256'])
+    bundle = spec['source_bundle']
+    build = json.loads((args.runtime / 'wecom-build.json').read_text())
+    require(all(build[key] == bundle[key] for key in ('upstream_commit', 'patched_tree', 'patch_sha256'))
+            and build['build'] == spec['wine_build'] and build['wine_version'] == spec['wine_version'],
+            'Wine runtime source and release manifest differ')
+    verify_hash(args.wine_source, bundle['sha256'])
     verify_hash(args.xlib_source, spec['xlib_source_bundle']['sha256'])
     verify_hash(args.installer, spec['installer_sha256'])
+    require(digest_runtime(args.runtime) == spec['wine_runtime_sha256'],
+            'Complete Wine runtime differs from the release manifest')
     return patch
 
 
@@ -127,7 +175,7 @@ def install_application(args, repo, spec, template):
     application = template / 'drive_c/Program Files (x86)/WXWork'
     with tempfile.TemporaryDirectory(prefix='wecom-installer-', dir=args.stage.parent) as temporary:
         vendor = Path(temporary)
-        subprocess.run(['7zz', 'x', '-y', '-o' + str(vendor), str(args.installer)], check=True)
+        subprocess.run([args.archiver, 'x', '-y', '-o' + str(vendor), str(args.installer)], check=True)
         require((vendor / spec['wecom_version']).is_dir(),
                 f"Installer is missing WeCom {spec['wecom_version']}")
         shutil.rmtree(application)
@@ -189,12 +237,22 @@ def prepare_template(args, repo, spec, files, template, application):
 
 def strip_runtime(files, template, base_files):
     # Strip only Wine's PE debug data. Keep the prepared vendor files byte-for-byte at this stage.
+    staging_root = files.resolve()
     original_wine_files = {}
     for directory in ('x86_64-windows', 'i386-windows'):
         for path in (files / 'wine/lib/wine' / directory).iterdir():
-            if path.suffix.lower() not in ('.dll', '.exe') or not path.is_file():
+            if not path.is_file() or path.suffix == '.a':
                 continue
-            original = digest(path)
+            require(path.resolve().is_relative_to(staging_root),
+                    f'Wine PE file leaves the package staging tree: {path}')
+            # Wine also installs drivers, control panels, type libraries and themes in the template.
+            original_wine_files[digest(path)] = path
+            if base_files:
+                old = base_files / path.relative_to(files)
+                if old.is_file():
+                    original_wine_files[digest(old)] = path
+            if path.suffix.lower() not in ('.dll', '.exe'):
+                continue
             temporary = path.with_suffix(path.suffix + '.stripped')
             subprocess.run(['objcopy', '--strip-debug', '--preserve-dates', str(path), str(temporary)], check=True)
             before, after = path.read_bytes(), temporary.read_bytes()
@@ -216,13 +274,8 @@ def strip_runtime(files, template, base_files):
                 loaded.append(sections)
             require(loaded[0] == loaded[1], f'Stripping changed a runtime section: {path}')
             os.replace(temporary, path)
-            original_wine_files[original] = path
-            if base_files:
-                old = base_files / path.relative_to(files)
-                if old.is_file():
-                    original_wine_files[digest(old)] = path
     for path in template.rglob('*'):
-        if path.is_file() and not path.is_symlink() and path.suffix.lower() in ('.dll', '.exe'):
+        if not path.is_symlink() and path.is_file():
             replacement = original_wine_files.get(digest(path))
             if replacement:
                 path.unlink()
@@ -248,33 +301,47 @@ def deduplicate(files):
                 by_hash[value] = path
 
 
+def normalize_modes(root):
+    root.chmod(0o755)
+    for path in root.rglob('*'):
+        if not path.is_symlink():
+            mode = 0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644
+            path.chmod(mode)
+
+
 def write_metadata(args, repo, spec, files, template, application, icon_source, wine_patch):
+    normalize_modes(files / 'wine')
     packaged = {name: digest(files / relative) for name, relative in spec['wine_components'].items()}
+    runtime_sha256 = digest_runtime(files / 'wine')
     print('Wine PE runtime sections preserved; identical files deduplicated', flush=True)
-    for name in ('launch.sh', 'start.sh', 'relocate-prefix.py', 'configure-prefix.py', 'prefix-state.py',
-                 'patch-wemail.py'):
+    for name in LAUNCHER_FILES:
         overlay(repo / 'runtime' / name, files / name)
         (files / name).chmod(0o755)
     (files / 'application-version').write_text(spec['wecom_version'] + ' ' + spec['package_version'] + '\n')
+    (files / 'wine-version').write_text(spec['wine_version'] + '\n')
     (template / '.wecom-application').write_text(spec['package_version'] + '\n')
     doc = args.stage / 'usr/share/doc/com.qq.wecom.spark'
     doc.mkdir(parents=True)
-    overlay(args.wine_source, doc / 'wine-11.20.tar.gz')
+    bundle = spec['source_bundle']
+    overlay(args.wine_source, doc / bundle['filename'])
     overlay(args.xlib_source, doc / 'libX11-wecom-source.tar.zst')
     (doc / 'README.md').write_text('Wine 源码、架构与构建入口见 [Wine 补丁说明](adapter/patches/wine/README.md)。\n')
     (doc / 'build.sh').symlink_to('adapter/patches/wine/build.sh')
     overlay(repo / 'patches/wine/Dockerfile', doc / 'Dockerfile')
-    changelog = (repo / 'CHANGELOG.md').read_text().replace('](docs/design-notes.md)', '](design-notes.md)')
+    changelog = (repo / 'CHANGELOG.md').read_text().replace('](docs/', '](adapter/docs/')
     (doc / 'CHANGELOG.md').write_text(changelog)
-    overlay(repo / 'docs/design-notes.md', doc / 'design-notes.md')
-    (doc / 'wine-11.20-x11-popups.patch').write_bytes(wine_patch)
+    for name in ('design-notes.md', 'window-management-refactor.md', 'issue-review.md', 'wine11.20-validation.md'):
+        (doc / name).write_text((repo / 'docs' / name).read_text().replace('](../', '](adapter/'))
+    (doc / bundle['patch_filename']).write_bytes(wine_patch)
     overlay(repo / 'packaging/release.json', doc / 'release.json')
     validation = json.loads((repo / 'packaging/validation.json').read_text())
-    validation['runtime_sha256'] = packaged
+    launcher_sha256 = digest_launcher(files)
+    validation = packaged_validation(validation, spec, packaged, runtime_sha256, launcher_sha256)
     (doc / 'validation.json').write_text(json.dumps(validation, ensure_ascii=False, indent=2) + '\n')
     overlay(repo / 'tests/gdiplus-render-check.cpp', doc / 'tests/gdiplus-render-check.cpp')
     (doc / 'packaged-runtime.json').write_text(json.dumps({
         'artifacts_sha256': packaged, 'wine_pe_debug_removed': True,
+        'wine_runtime_sha256': runtime_sha256, 'launcher_sha256': launcher_sha256,
         'wemail_application_sha256': {relative: digest(application / spec['wecom_version'] / 'wemail' / relative)
                                       for relative in ('WeMail.exe', 'platforms/qwindows.dll')},
         'non_debug_pe_sections_byte_identical': True, 'vendor_files_stripped': False,
@@ -287,8 +354,8 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
     adapter = doc / 'adapter'
     for directory in ('runtime', 'helpers', 'patches', 'packaging', 'tests', 'docs', 'licenses'):
         shutil.copytree(repo / directory, adapter / directory, symlinks=True,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'wine-11.20-x11-popups.patch'))
-    overlay(doc / 'wine-11.20-x11-popups.patch', adapter / 'patches/wine/wine-11.20-x11-popups.patch')
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', bundle['patch_filename']))
+    overlay(doc / bundle['patch_filename'], adapter / 'patches/wine' / bundle['patch_filename'])
     for name in ('packaged-runtime.json', 'validation.json'):
         overlay(doc / name, adapter / 'packaging' / name)
     for name in ('README.md', 'UBUNTU.md', 'THIRD-PARTY.md', 'CHANGELOG.md', 'AGENTS.md'):
@@ -345,7 +412,7 @@ Suggests: libsane1, libgphoto2-6, libgphoto2-port12, libpcsclite1,
  libnetapi1, libodbc2, libsdl2-2.0-0
 Homepage: https://github.com/pujx233/wecom-linux
 Description: 企业微信
- 企业微信 {spec['wecom_version']}，内置私有 Wine 11.20 的 Linux amd64 适配版。
+ 企业微信 {spec['wecom_version']}，内置私有 Wine {spec['wine_version']} 的 Linux amd64 适配版。
  包含透明窗口合成、拖动、图片缩放、聊天记录绘制及邮件光标修订。
  已知托盘“更多操作”定位仍有限制，完整功能及其他桌面尚未全面验收。
  不需要额外桌面，不修改 GNOME、Mutter、系统 Wine 或桌面设置。
@@ -354,11 +421,7 @@ Description: 企业微信
     subprocess.run(['desktop-file-validate', str(stage / 'usr/share/applications/com.qq.wecom.spark.desktop')],
                    check=True)
     # The archive installs as root; every user must be able to copy the prelogin template.
-    stage.chmod(0o755)
-    for path in stage.rglob('*'):
-        if not path.is_symlink():
-            mode = 0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644
-            path.chmod(mode)
+    normalize_modes(stage)
 
 
 def finish_package(args):
@@ -366,7 +429,7 @@ def finish_package(args):
         print(json.dumps({'stage': str(args.stage), 'prepared': True}), flush=True)
         return
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '-z6', '--threads-max=4',
+    subprocess.run(['dpkg-deb', '--root-owner-group', '-Zzstd', '-z6', '--threads-max=4',
                     '--build', str(args.stage), str(args.output)], check=True)
     print(json.dumps({'package': args.output.name, 'sha256': digest(args.output),
                       'bytes': args.output.stat().st_size}, ensure_ascii=False), flush=True)
@@ -376,7 +439,7 @@ def main():
     args = parse_args()
     repo = Path(__file__).resolve().parents[1]
     spec = json.loads((repo / 'packaging/release.json').read_text())
-    wine_patch = verify_inputs(args, spec, repo / 'patches/wine/wine-11.20-x11-popups.patch')
+    wine_patch = verify_inputs(args, spec, repo / 'patches/wine' / spec['source_bundle']['patch_filename'])
     components = prefix_components(spec['wine_components'])
 
     args.stage.parent.mkdir(parents=True, exist_ok=True)

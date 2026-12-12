@@ -20,6 +20,8 @@ parser.add_argument('--case', help='Run one case by its full name, such as negat
 parser.add_argument('--scale', type=int, choices=(1, 2), default=2, help='Desktop scale for both monitors')
 parser.add_argument('--workarea-cycle', action='store_true',
                     help='Hide and restore panels as during screen locking')
+parser.add_argument('--host-state-cycle', action='store_true',
+                    help='Restore and maximize through the WM while panels remain hidden')
 parser.add_argument('--repeat-maximized-rect', action='store_true',
                     help='Resubmit the current maximized rectangle from WM_SIZE callbacks')
 parser.add_argument('--fullscreen', action='store_true', help='Also enter and leave genuine fullscreen')
@@ -231,6 +233,18 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                         app.stdin.write(value + '\n')
                         app.stdin.flush()
 
+                    def native_maximize(window, enabled):
+                        event = (C.c_long * 24)()
+                        message = ClientMessage.from_buffer(event)
+                        message.type, message.send_event, message.display = 33, True, display
+                        message.window, message.message_type, message.format = window, net_wm_state, 32
+                        message.data[0] = int(enabled)
+                        for index, atom in enumerate(sorted(maximized_states), 1):
+                            message.data[index] = atom
+                        message.data[3] = 2
+                        assert x.XSendEvent(display, root, False, (1 << 19) | (1 << 20), C.byref(event))
+                        x.XFlush(display)
+
                     def sample(phase, maximized, expected=None, minimized=False, fullscreen=False, target=None):
                         deadline = time.monotonic() + 3
                         stable = None
@@ -382,6 +396,19 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                                 sample('panels-hidden-noop-' + str(cycle), True)
                                 command('geometry-again')
                                 sample('panels-hidden-same-rect-' + str(cycle), True)
+                                if args.host_state_cycle:
+                                    native_maximize(initial['frame'], False)
+                                    sample('host-restored-panels-hidden-' + str(cycle), False, initial['rect'])
+                                    native_maximize(initial['frame'], True)
+                                    sample('host-maximized-panels-hidden-' + str(cycle), True)
+                                    native_maximize(initial['frame'], False)
+                                    sample('restore-before-custom-maximize-' + str(cycle), False, initial['rect'])
+                                    command('visible-workarea-maximize')
+                                    sample('custom-maximize-panels-hidden-' + str(cycle), True)
+                                    native_maximize(initial['frame'], False)
+                                    sample('host-restored-custom-maximize-' + str(cycle), False, initial['rect'])
+                                    native_maximize(initial['frame'], True)
+                                    sample('host-maximized-after-custom-' + str(cycle), True)
                                 for dock in docks: x.XMapWindow(display, dock)
                                 x.XFlush(display)
                                 sample('panels-restored-' + str(cycle), True, ready['work'])
@@ -400,7 +427,10 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                                 sample('maximized-before-fullscreen', True, ready['work'])
                                 command('zoomed-fullscreen')
                                 sample('zoomed-fullscreen', True, ready['monitor'], fullscreen=True)
-                                command('restore')
+                                if args.host_state_cycle:
+                                    native_maximize(initial['frame'], False)
+                                else:
+                                    command('restore')
                                 sample('restore-after-fullscreen', False, initial['rect'])
                                 if (args.scale == 1 or args.explicit_outputs) and case_name == 'primary-disabled':
                                     own, other = ready['monitor'], ready['other']

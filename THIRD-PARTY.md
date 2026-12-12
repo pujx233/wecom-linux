@@ -4,7 +4,8 @@
 企业微信、微软运行库及字体不因本仓库公开而转为开源，使用和再分发仍按各自许可。
 安装器内 License 目录和随附第三方声明保留在未登录模板中。
 
-Wine 11.20 由 Wine 项目维护，按 LGPL-2.1-or-later 使用；本次 Wine 修改沿用相同许可。
+Wine 源码取自 Wine 项目的 [a2dbe4e6354d](https://github.com/wine-mirror/wine/commit/a2dbe4e6354dfa797077a08d9674ddd274530a98)。
+私有构建的对外版本为 11.20，Wine 及本项目对 Wine 的修改按 LGPL-2.1-or-later 使用。
 完整 Wine 原始源码、对应净补丁、构建脚本和 COPYING.LIB 随 DEB 提供。
 不通过替换系统库来运行本软件。
 

@@ -1,0 +1,1937 @@
+diff --git a/dlls/winex11.drv/sni_dbus.c b/dlls/winex11.drv/sni_dbus.c
+new file mode 100644
+index 000000000000..9d194ac8bd0b
+--- /dev/null
++++ b/dlls/winex11.drv/sni_dbus.c
+@@ -0,0 +1,1237 @@
++/*
++ * Native StatusNotifierItem transport
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The worker performs no Wine or Win32 calls. */
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <locale.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include "sni_dbus.h"
++
++#ifdef SONAME_LIBDBUS_1
++#include <dbus/dbus.h>
++
++#define SNI_ITEM "org.kde.StatusNotifierItem"
++#define SNI_WATCHER "org.kde.StatusNotifierWatcher"
++#define SNI_MENU "com.canonical.dbusmenu"
++#define ITEM_PATH "/StatusNotifierItem"
++#define MENU_PATH "/Menu"
++#define NOTIFICATIONS "org.freedesktop.Notifications"
++#define NOTIFICATIONS_PATH "/org/freedesktop/Notifications"
++#define NOTIFY_REPLY_TIMEOUT 25000
++
++extern int sni_queue_event( uint64_t token, unsigned int action, int x, int y );
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_add_match) \
++    DO_FUNC(dbus_bus_get_private) \
++    DO_FUNC(dbus_bus_name_has_owner) \
++    DO_FUNC(dbus_connection_add_filter) \
++    DO_FUNC(dbus_connection_close) \
++    DO_FUNC(dbus_connection_dispatch) \
++    DO_FUNC(dbus_connection_flush) \
++    DO_FUNC(dbus_connection_get_is_connected) \
++    DO_FUNC(dbus_connection_get_outgoing_size) \
++    DO_FUNC(dbus_connection_get_unix_fd) \
++    DO_FUNC(dbus_connection_read_write) \
++    DO_FUNC(dbus_connection_ref) \
++    DO_FUNC(dbus_connection_register_object_path) \
++    DO_FUNC(dbus_connection_send) \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect) \
++    DO_FUNC(dbus_connection_unref) \
++    DO_FUNC(dbus_error_free) \
++    DO_FUNC(dbus_error_init) \
++    DO_FUNC(dbus_error_is_set) \
++    DO_FUNC(dbus_message_append_args) \
++    DO_FUNC(dbus_message_get_args) \
++    DO_FUNC(dbus_message_get_interface) \
++    DO_FUNC(dbus_message_get_member) \
++    DO_FUNC(dbus_message_get_reply_serial) \
++    DO_FUNC(dbus_message_get_sender) \
++    DO_FUNC(dbus_message_get_signature) \
++    DO_FUNC(dbus_message_get_type) \
++    DO_FUNC(dbus_message_is_method_call) \
++    DO_FUNC(dbus_message_is_signal) \
++    DO_FUNC(dbus_message_iter_append_basic) \
++    DO_FUNC(dbus_message_iter_append_fixed_array) \
++    DO_FUNC(dbus_message_iter_close_container) \
++    DO_FUNC(dbus_message_iter_get_arg_type) \
++    DO_FUNC(dbus_message_iter_get_basic) \
++    DO_FUNC(dbus_message_iter_init) \
++    DO_FUNC(dbus_message_iter_init_append) \
++    DO_FUNC(dbus_message_iter_next) \
++    DO_FUNC(dbus_message_iter_open_container) \
++    DO_FUNC(dbus_message_iter_recurse) \
++    DO_FUNC(dbus_message_new_error) \
++    DO_FUNC(dbus_message_new_method_call) \
++    DO_FUNC(dbus_message_new_method_return) \
++    DO_FUNC(dbus_message_new_signal) \
++    DO_FUNC(dbus_message_set_no_reply) \
++    DO_FUNC(dbus_message_unref) \
++    DO_FUNC(dbus_threads_init_default)
++
++#define DO_FUNC(func) static typeof(func) *p_##func;
++DBUS_FUNCS
++#undef DO_FUNC
++
++struct sni_item
++{
++    struct sni_item *next;
++    uint64_t token;
++    char *id, *title;
++    unsigned int width, height;
++    unsigned char *argb;
++    int hidden, menu_open, pending_action;
++    unsigned int dirty;
++    DBusConnection *connection;
++};
++
++struct balloon_request
++{
++    char *application, *title, *body;
++    unsigned char *argb;
++    unsigned int width, height, timeout, flags;
++};
++
++struct balloon
++{
++    struct balloon *next;
++    uint64_t token, deadline;
++    dbus_uint32_t id, serial;
++    char *owner;
++    int retired, clicked, shown;
++    struct balloon_request *request;
++};
++
++static struct balloon *balloons;
++static DBusConnection *notification_connection;
++static char *notification_owner;
++static int notification_owner_known;
++
++static struct sni_item *items;
++static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_t worker;
++static int wake_pipe[2] = {-1, -1}, worker_running, stopping;
++static void *dbus_handle;
++
++enum { DIRTY_ICON = 1, DIRTY_TIP = 2, DIRTY_STATUS = 4, DIRTY_REGISTER = 8 };
++
++static struct sni_item *find_item( uint64_t token )
++{
++    struct sni_item *item;
++    for (item = items; item; item = item->next) if (item->token == token) return item;
++    return NULL;
++}
++
++static int load_dbus(void)
++{
++    if (dbus_handle) return 1;
++    if (!(dbus_handle = dlopen( SONAME_LIBDBUS_1, RTLD_NOW ))) return 0;
++#define DO_FUNC(func) if (!(p_##func = dlsym( dbus_handle, #func ))) goto failed;
++    DBUS_FUNCS
++#undef DO_FUNC
++    if (!p_dbus_threads_init_default()) goto failed;
++    return 1;
++failed:
++    dlclose( dbus_handle );
++    dbus_handle = NULL;
++    return 0;
++}
++
++static int append_string( DBusMessageIter *iter, const char *value )
++{
++    return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_STRING, &value );
++}
++
++static int append_pixmaps( DBusMessageIter *iter, const struct sni_item *item, int render )
++{
++    DBusMessageIter array, image, bytes;
++    int width = item->width, height = item->height, size = width * height * 4;
++
++    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_ARRAY, "(iiay)", &array )) return 0;
++    if (render && item->argb && width && height)
++    {
++        if (!p_dbus_message_iter_open_container( &array, DBUS_TYPE_STRUCT, NULL, &image ) ||
++            !p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &width ) ||
++            !p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &height ) ||
++            !p_dbus_message_iter_open_container( &image, DBUS_TYPE_ARRAY, "y", &bytes ) ||
++            !p_dbus_message_iter_append_fixed_array( &bytes, DBUS_TYPE_BYTE, &item->argb, size ) ||
++            !p_dbus_message_iter_close_container( &image, &bytes ) ||
++            !p_dbus_message_iter_close_container( &array, &image )) return 0;
++    }
++    return p_dbus_message_iter_close_container( iter, &array );
++}
++
++static const char *property_signature( const char *interface, const char *name )
++{
++    if (!strcmp( interface, SNI_MENU ))
++    {
++        if (!strcmp( name, "Version" )) return "u";
++        if (!strcmp( name, "IconThemePath" )) return "as";
++        if (!strcmp( name, "TextDirection" ) || !strcmp( name, "Status" )) return "s";
++        return NULL;
++    }
++    if (strcmp( interface, SNI_ITEM )) return NULL;
++    if (!strcmp( name, "Menu" )) return "o";
++    if (!strcmp( name, "WindowId" )) return "i";
++    if (!strcmp( name, "ItemIsMenu" )) return "b";
++    if (!strcmp( name, "ToolTip" )) return "(sa(iiay)ss)";
++    if (!strcmp( name, "IconPixmap" ) || !strcmp( name, "OverlayIconPixmap" ) ||
++        !strcmp( name, "AttentionIconPixmap" )) return "a(iiay)";
++    if (!strcmp( name, "Category" ) || !strcmp( name, "Id" ) || !strcmp( name, "Title" ) ||
++        !strcmp( name, "Status" ) || !strcmp( name, "IconName" ) || !strcmp( name, "IconThemePath" ) ||
++        !strcmp( name, "OverlayIconName" ) || !strcmp( name, "AttentionIconName" ) ||
++        !strcmp( name, "AttentionMovieName" )) return "s";
++    return NULL;
++}
++
++static int append_property_value( DBusMessageIter *iter, const struct sni_item *item,
++                                  const char *interface, const char *name )
++{
++    DBusMessageIter array, tooltip;
++    dbus_uint32_t version = 3;
++    dbus_int32_t window = 0;
++    dbus_bool_t is_menu = FALSE;
++    const char *value = "";
++
++    if (!strcmp( interface, SNI_MENU ))
++    {
++        if (!strcmp( name, "Version" ))
++            return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_UINT32, &version );
++        if (!strcmp( name, "IconThemePath" ))
++            return p_dbus_message_iter_open_container( iter, DBUS_TYPE_ARRAY, "s", &array ) &&
++                   p_dbus_message_iter_close_container( iter, &array );
++        return append_string( iter, !strcmp( name, "Status" ) ? "normal" : "ltr" );
++    }
++    if (!strcmp( name, "Menu" ))
++    {
++        value = MENU_PATH;
++        return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_OBJECT_PATH, &value );
++    }
++    if (!strcmp( name, "WindowId" )) return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_INT32, &window );
++    if (!strcmp( name, "ItemIsMenu" )) return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_BOOLEAN, &is_menu );
++    if (!strcmp( name, "ToolTip" ))
++        return p_dbus_message_iter_open_container( iter, DBUS_TYPE_STRUCT, NULL, &tooltip ) &&
++               append_string( &tooltip, "" ) && append_pixmaps( &tooltip, item, 0 ) &&
++               append_string( &tooltip, item->title ) && append_string( &tooltip, "" ) &&
++               p_dbus_message_iter_close_container( iter, &tooltip );
++    if (strstr( name, "Pixmap" )) return append_pixmaps( iter, item, !strcmp( name, "IconPixmap" ) );
++    if (!strcmp( name, "Category" )) value = "ApplicationStatus";
++    if (!strcmp( name, "Id" )) value = item->id;
++    if (!strcmp( name, "Title" )) value = item->title;
++    if (!strcmp( name, "Status" )) value = item->hidden ? "Passive" : "Active";
++    return append_string( iter, value );
++}
++
++static int append_property( DBusMessageIter *iter, const struct sni_item *item, const char *interface,
++                            const char *name, int dictionary )
++{
++    DBusMessageIter entry, variant;
++    const char *signature = property_signature( interface, name );
++    DBusMessageIter *parent = iter;
++
++    if (!signature) return 0;
++    if (dictionary)
++    {
++        if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry ) ||
++            !append_string( &entry, name )) return 0;
++        parent = &entry;
++    }
++    if (!p_dbus_message_iter_open_container( parent, DBUS_TYPE_VARIANT, signature, &variant ) ||
++        !append_property_value( &variant, item, interface, name ) ||
++        !p_dbus_message_iter_close_container( parent, &variant )) return 0;
++    return !dictionary || p_dbus_message_iter_close_container( iter, &entry );
++}
++
++static const char *menu_label( int id )
++{
++    const char *locale = setlocale( LC_MESSAGES, NULL );
++    int chinese = locale && locale[0] == 'z' && locale[1] == 'h' &&
++                  (!locale[2] || locale[2] == '_' || locale[2] == '.');
++    if (chinese) return id == 1 ? "打开" : "更多操作…";
++    return id == 1 ? "Open" : "More Actions…";
++}
++
++static int append_menu_property( DBusMessageIter *iter, const char *name, const char *text, int boolean )
++{
++    DBusMessageIter entry, value;
++    dbus_bool_t enabled = TRUE;
++    return p_dbus_message_iter_open_container( iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry ) &&
++           append_string( &entry, name ) &&
++           p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, boolean ? "b" : "s", &value ) &&
++           (boolean ? (int)p_dbus_message_iter_append_basic( &value, DBUS_TYPE_BOOLEAN, &enabled ) :
++                      append_string( &value, text )) &&
++           p_dbus_message_iter_close_container( &entry, &value ) &&
++           p_dbus_message_iter_close_container( iter, &entry );
++}
++
++static int append_menu_properties( DBusMessageIter *iter, int id )
++{
++    DBusMessageIter props;
++    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_ARRAY, "{sv}", &props )) return 0;
++    if (!id)
++    {
++        if (!append_menu_property( &props, "children-display", "submenu", 0 )) return 0;
++    }
++    else if (!append_menu_property( &props, "label", menu_label( id ), 0 ) ||
++             !append_menu_property( &props, "visible", NULL, 1 ) ||
++             !append_menu_property( &props, "enabled", NULL, 1 )) return 0;
++    return p_dbus_message_iter_close_container( iter, &props );
++}
++
++static int append_menu_layout( DBusMessageIter *iter, int id, int depth )
++{
++    DBusMessageIter layout, children, variant;
++    int child;
++    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_STRUCT, NULL, &layout ) ||
++        !p_dbus_message_iter_append_basic( &layout, DBUS_TYPE_INT32, &id ) ||
++        !append_menu_properties( &layout, id ) ||
++        !p_dbus_message_iter_open_container( &layout, DBUS_TYPE_ARRAY, "v", &children )) return 0;
++    if (!id && depth)
++    {
++        for (child = 1; child <= 2; child++)
++            if (!p_dbus_message_iter_open_container( &children, DBUS_TYPE_VARIANT, "(ia{sv}av)", &variant ) ||
++                !append_menu_layout( &variant, child, 0 ) ||
++                !p_dbus_message_iter_close_container( &children, &variant )) return 0;
++    }
++    return p_dbus_message_iter_close_container( &layout, &children ) &&
++           p_dbus_message_iter_close_container( iter, &layout );
++}
++
++static int handle_menu_event( struct sni_item *item, DBusMessageIter *iter )
++{
++    dbus_int32_t id;
++    const char *event;
++    unsigned int action;
++
++    p_dbus_message_iter_get_basic( iter, &id );
++    p_dbus_message_iter_next( iter );
++    p_dbus_message_iter_get_basic( iter, &event );
++    if (!id && !strcmp( event, "opened" ))
++    {
++        item->menu_open = 1;
++        item->pending_action = 0;
++    }
++    if (!id && !strcmp( event, "closed" )) item->menu_open = 0;
++    if ((id == 1 || id == 2) && !strcmp( event, "clicked" )) item->pending_action = id;
++    if (item->menu_open || !item->pending_action || item->hidden) return 1;
++    action = item->pending_action == 1 ? SNI_ACTION_ACTIVATE : SNI_ACTION_CONTEXT_MENU;
++    if (!sni_queue_event( item->token, action, 0, 0 )) return 0;
++    item->pending_action = 0;
++    return 1;
++}
++
++static DBusHandlerResult handle_method( DBusConnection *connection, DBusMessage *message, void *user_data )
++{
++    static const char *item_properties[] = {"Category", "Id", "Title", "Status", "WindowId", "IconName",
++        "IconThemePath", "IconPixmap", "Menu", "ItemIsMenu", "ToolTip", "OverlayIconName", "OverlayIconPixmap",
++        "AttentionIconName", "AttentionIconPixmap", "AttentionMovieName", NULL};
++    static const char *menu_properties[] = {"Version", "TextDirection", "Status", "IconThemePath", NULL};
++    const char *interface = p_dbus_message_get_interface( message ), *member = p_dbus_message_get_member( message );
++    const char *signature = p_dbus_message_get_signature( message ), *property_interface, *name, **property;
++    DBusMessageIter iter, input, array, value, events;
++    struct sni_item *item;
++    DBusMessage *reply = NULL;
++    dbus_uint32_t revision = 1;
++    dbus_int32_t id, depth, x, y;
++    dbus_bool_t need_update = FALSE;
++    unsigned int action;
++    int ok = 1;
++
++    if (!interface || !member || !p_dbus_message_is_method_call( message, interface, member ))
++        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++    if (!(reply = p_dbus_message_new_method_return( message ))) return DBUS_HANDLER_RESULT_NEED_MEMORY;
++    p_dbus_message_iter_init_append( reply, &iter );
++    pthread_mutex_lock( &mutex );
++    if (!(item = find_item( (uintptr_t)user_data )) || item->connection != connection) goto unknown;
++    if (!strcmp( interface, DBUS_INTERFACE_PROPERTIES ))
++    {
++        if (!strcmp( member, "Get" ) && !strcmp( signature, "ss" ))
++        {
++            p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &property_interface,
++                                     DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID );
++            if (!property_signature( property_interface, name )) goto unknown;
++            ok = append_property( &iter, item, property_interface, name, 0 );
++        }
++        else if (!strcmp( member, "GetAll" ) && !strcmp( signature, "s" ))
++        {
++            p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &property_interface, DBUS_TYPE_INVALID );
++            property = !strcmp( property_interface, SNI_ITEM ) ? item_properties :
++                       !strcmp( property_interface, SNI_MENU ) ? menu_properties : NULL;
++            if (!property) goto unknown;
++            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &array );
++            while (ok && *property) ok = append_property( &array, item, property_interface, *property++, 1 );
++            if (ok) ok = p_dbus_message_iter_close_container( &iter, &array );
++        }
++        else goto unknown;
++    }
++    else if (!strcmp( interface, SNI_ITEM ))
++    {
++        action = !strcmp( member, "Activate" ) ? SNI_ACTION_ACTIVATE :
++                 !strcmp( member, "ContextMenu" ) ? SNI_ACTION_CONTEXT_MENU :
++                 !strcmp( member, "SecondaryActivate" ) ? SNI_ACTION_SECONDARY : 0;
++        if (action && !strcmp( signature, "ii" ))
++        {
++            p_dbus_message_get_args( message, NULL, DBUS_TYPE_INT32, &x, DBUS_TYPE_INT32, &y, DBUS_TYPE_INVALID );
++            ok = item->hidden || sni_queue_event( item->token, action, x, y );
++        }
++        else if ((!strcmp( member, "ProvideXdgActivationToken" ) && !strcmp( signature, "s" )) ||
++                 (!strcmp( member, "Scroll" ) && !strcmp( signature, "is" ))) {}
++        else goto unknown;
++    }
++    else if (!strcmp( interface, SNI_MENU ))
++    {
++        p_dbus_message_iter_init( message, &input );
++        if (!strcmp( member, "GetLayout" ) && !strcmp( signature, "iias" ))
++        {
++            p_dbus_message_iter_get_basic( &input, &id );
++            p_dbus_message_iter_next( &input );
++            p_dbus_message_iter_get_basic( &input, &depth );
++            if (id < 0 || id > 2) goto unknown;
++            ok = p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_UINT32, &revision ) &&
++                 append_menu_layout( &iter, id, depth );
++        }
++        else if (!strcmp( member, "GetGroupProperties" ) && !strcmp( signature, "aias" ))
++        {
++            p_dbus_message_iter_recurse( &input, &events );
++            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "(ia{sv})", &array );
++            while (ok && p_dbus_message_iter_get_arg_type( &events ) == DBUS_TYPE_INT32)
++            {
++                p_dbus_message_iter_get_basic( &events, &id );
++                if (id < 0 || id > 2) goto unknown;
++                ok = p_dbus_message_iter_open_container( &array, DBUS_TYPE_STRUCT, NULL, &value ) &&
++                     p_dbus_message_iter_append_basic( &value, DBUS_TYPE_INT32, &id ) &&
++                     append_menu_properties( &value, id ) && p_dbus_message_iter_close_container( &array, &value );
++                p_dbus_message_iter_next( &events );
++            }
++            if (ok) ok = p_dbus_message_iter_close_container( &iter, &array );
++        }
++        else if (!strcmp( member, "GetProperty" ) && !strcmp( signature, "is" ))
++        {
++            const char *text;
++            dbus_bool_t enabled = TRUE;
++            p_dbus_message_iter_get_basic( &input, &id );
++            p_dbus_message_iter_next( &input );
++            p_dbus_message_iter_get_basic( &input, &name );
++            if (id < 0 || id > 2) goto unknown;
++            if (id && (!strcmp( name, "enabled" ) || !strcmp( name, "visible" )))
++                ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_VARIANT, "b", &value ) &&
++                     p_dbus_message_iter_append_basic( &value, DBUS_TYPE_BOOLEAN, &enabled ) &&
++                     p_dbus_message_iter_close_container( &iter, &value );
++            else
++            {
++                if (!id && !strcmp( name, "children-display" )) text = "submenu";
++                else if (id && !strcmp( name, "label" )) text = menu_label( id );
++                else goto unknown;
++                ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_VARIANT, "s", &value ) &&
++                     append_string( &value, text ) && p_dbus_message_iter_close_container( &iter, &value );
++            }
++        }
++        else if (!strcmp( member, "Event" ) && !strcmp( signature, "isvu" )) ok = handle_menu_event( item, &input );
++        else if (!strcmp( member, "EventGroup" ) && !strcmp( signature, "a(isvu)" ))
++        {
++            p_dbus_message_iter_recurse( &input, &events );
++            while (ok && p_dbus_message_iter_get_arg_type( &events ) == DBUS_TYPE_STRUCT)
++            {
++                p_dbus_message_iter_recurse( &events, &value );
++                ok = handle_menu_event( item, &value );
++                p_dbus_message_iter_next( &events );
++            }
++            if (ok) ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "i", &array ) &&
++                         p_dbus_message_iter_close_container( &iter, &array );
++        }
++        else if (!strcmp( member, "AboutToShow" ) && !strcmp( signature, "i" ))
++            ok = p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_BOOLEAN, &need_update );
++        else if (!strcmp( member, "AboutToShowGroup" ) && !strcmp( signature, "ai" ))
++        {
++            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "i", &array ) &&
++                 p_dbus_message_iter_close_container( &iter, &array ) &&
++                 p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "i", &array ) &&
++                 p_dbus_message_iter_close_container( &iter, &array );
++        }
++        else goto unknown;
++    }
++    else goto unknown;
++    pthread_mutex_unlock( &mutex );
++    if (ok) ok = p_dbus_connection_send( connection, reply, NULL );
++    p_dbus_message_unref( reply );
++    return ok ? DBUS_HANDLER_RESULT_HANDLED : DBUS_HANDLER_RESULT_NEED_MEMORY;
++unknown:
++    pthread_mutex_unlock( &mutex );
++    p_dbus_message_unref( reply );
++    if (!(reply = p_dbus_message_new_error( message, DBUS_ERROR_UNKNOWN_METHOD, "Unknown SNI operation" )))
++        return DBUS_HANDLER_RESULT_NEED_MEMORY;
++    ok = p_dbus_connection_send( connection, reply, NULL );
++    p_dbus_message_unref( reply );
++    return ok ? DBUS_HANDLER_RESULT_HANDLED : DBUS_HANDLER_RESULT_NEED_MEMORY;
++}
++
++static void register_item( DBusConnection *connection )
++{
++    const char *path = ITEM_PATH;
++    DBusMessage *message = p_dbus_message_new_method_call( SNI_WATCHER, "/StatusNotifierWatcher", SNI_WATCHER,
++                                                         "RegisterStatusNotifierItem" );
++    if (!message) return;
++    p_dbus_message_set_no_reply( message, TRUE );
++    if (p_dbus_message_append_args( message, DBUS_TYPE_STRING, &path, DBUS_TYPE_INVALID ))
++        p_dbus_connection_send( connection, message, NULL );
++    p_dbus_message_unref( message );
++}
++
++static DBusHandlerResult watcher_changed( DBusConnection *connection, DBusMessage *message, void *data )
++{
++    const char *name, *old_owner, *new_owner;
++    if (p_dbus_message_is_signal( message, DBUS_INTERFACE_DBUS, "NameOwnerChanged" ) &&
++        p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner,
++                                 DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID ) &&
++        !strcmp( name, SNI_WATCHER ) && *new_owner) register_item( connection );
++    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++}
++
++static void send_signal( DBusConnection *connection, const char *name, const char *status )
++{
++    DBusMessage *message = p_dbus_message_new_signal( ITEM_PATH, SNI_ITEM, name );
++    if (!message) return;
++    if (!status || p_dbus_message_append_args( message, DBUS_TYPE_STRING, &status, DBUS_TYPE_INVALID ))
++        p_dbus_connection_send( connection, message, NULL );
++    p_dbus_message_unref( message );
++}
++
++static void wake_worker(void)
++{
++    unsigned char byte = 0;
++    ssize_t ret;
++    if (wake_pipe[1] >= 0)
++        do ret = write( wake_pipe[1], &byte, 1 ); while (ret < 0 && errno == EINTR);
++}
++
++static uint64_t monotonic_millis(void)
++{
++    struct timespec now;
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static struct balloon *find_balloon( uint64_t token )
++{
++    struct balloon *balloon;
++    for (balloon = balloons; balloon; balloon = balloon->next)
++        if (balloon->token == token) return balloon;
++    return NULL;
++}
++
++static void free_balloon_request( struct balloon_request *request )
++{
++    if (!request) return;
++    free( request->application );
++    free( request->title );
++    free( request->body );
++    free( request->argb );
++    free( request );
++}
++
++static void close_notification( const char *owner, dbus_uint32_t id )
++{
++    DBusMessage *message;
++    if (!id) return;
++    message = p_dbus_message_new_method_call( owner, NOTIFICATIONS_PATH, NOTIFICATIONS, "CloseNotification" );
++    if (!message) return;
++    p_dbus_message_set_no_reply( message, TRUE );
++    if (p_dbus_message_append_args( message, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID ))
++        p_dbus_connection_send( notification_connection, message, NULL );
++    p_dbus_message_unref( message );
++}
++
++static void discard_balloon( struct balloon *balloon )
++{
++    close_notification( balloon->owner, balloon->id );
++    balloon->id = balloon->serial = 0;
++    free( balloon->owner );
++    balloon->owner = NULL;
++    if (balloon->shown && !balloon->retired) sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++    balloon->shown = 0;
++}
++
++static DBusHandlerResult notification_message( DBusConnection *connection, DBusMessage *message, void *data )
++{
++    struct balloon *balloon;
++    dbus_uint32_t serial = p_dbus_message_get_reply_serial( message ), id, reason;
++    const char *sender = p_dbus_message_get_sender( message ), *action, *name, *old_owner, *new_owner;
++    char *owner;
++    int type = p_dbus_message_get_type( message ), accepted;
++
++    pthread_mutex_lock( &mutex );
++    if (serial && (type == DBUS_MESSAGE_TYPE_METHOD_RETURN || type == DBUS_MESSAGE_TYPE_ERROR))
++    {
++        for (balloon = balloons; balloon; balloon = balloon->next)
++            if (balloon->serial == serial) break;
++        if (!balloon) goto unhandled;
++        balloon->serial = 0;
++        accepted = type == DBUS_MESSAGE_TYPE_METHOD_RETURN && sender &&
++                   p_dbus_message_get_args( message, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID ) && id;
++        if (accepted && notification_owner_known && strcmp( notification_owner, sender ))
++        {
++            close_notification( sender, id );
++            accepted = 0;
++        }
++        if (!accepted) discard_balloon( balloon );
++        else if (balloon->retired || (balloon->request && !balloon->request->body[0]))
++        {
++            close_notification( sender, id );
++            balloon->id = 0;
++            free( balloon->owner );
++            balloon->owner = NULL;
++            free_balloon_request( balloon->request );
++            balloon->request = NULL;
++            if (balloon->shown && !balloon->retired)
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++            balloon->shown = 0;
++        }
++        else if (!(owner = strdup( sender )))
++        {
++            close_notification( sender, id );
++            discard_balloon( balloon );
++        }
++        else
++        {
++            if (!notification_owner_known)
++            {
++                notification_owner = strdup( sender );
++                notification_owner_known = notification_owner != NULL;
++            }
++            free( balloon->owner );
++            balloon->owner = owner;
++            balloon->id = id;
++            balloon->clicked = 0;
++            balloon->shown = 1;
++            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_SHOW, 0, 0 );
++        }
++        pthread_mutex_unlock( &mutex );
++        wake_worker();
++        return DBUS_HANDLER_RESULT_HANDLED;
++    }
++    if (p_dbus_message_is_signal( message, DBUS_INTERFACE_DBUS, "NameOwnerChanged" ) &&
++        p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner,
++                                 DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID ) &&
++        !strcmp( name, NOTIFICATIONS ))
++    {
++        if (!(owner = strdup( new_owner )))
++        {
++            pthread_mutex_unlock( &mutex );
++            return DBUS_HANDLER_RESULT_NEED_MEMORY;
++        }
++        free( notification_owner );
++        notification_owner = owner;
++        notification_owner_known = 1;
++        for (balloon = balloons; balloon; balloon = balloon->next)
++        {
++            if (!balloon->id || strcmp( balloon->owner, old_owner )) continue;
++            balloon->id = 0;
++            free( balloon->owner );
++            balloon->owner = NULL;
++            if (balloon->shown && !balloon->retired)
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++            balloon->shown = 0;
++        }
++    }
++    else if (p_dbus_message_is_signal( message, NOTIFICATIONS, "ActionInvoked" ) &&
++             p_dbus_message_get_args( message, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_STRING, &action,
++                                      DBUS_TYPE_INVALID ) && id && !strcmp( action, "default" ))
++    {
++        for (balloon = balloons; balloon; balloon = balloon->next)
++            if (balloon->id == id && sender && !strcmp( balloon->owner, sender )) break;
++        if (balloon && !balloon->retired)
++        {
++            balloon->clicked = 1;
++            balloon->shown = 0;
++            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_CLICK, 0, 0 );
++        }
++    }
++    else if (p_dbus_message_is_signal( message, NOTIFICATIONS, "NotificationClosed" ) &&
++             p_dbus_message_get_args( message, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_UINT32, &reason,
++                                      DBUS_TYPE_INVALID ) && id)
++    {
++        for (balloon = balloons; balloon; balloon = balloon->next)
++            if (balloon->id == id && sender && !strcmp( balloon->owner, sender )) break;
++        if (balloon)
++        {
++            balloon->id = 0;
++            free( balloon->owner );
++            balloon->owner = NULL;
++            if (!balloon->retired && !balloon->clicked)
++                sni_queue_event( balloon->token, reason == 1 || reason == 2 ?
++                                 SNI_ACTION_BALLOON_TIMEOUT : SNI_ACTION_BALLOON_HIDE, 0, 0 );
++            balloon->shown = 0;
++        }
++    }
++unhandled:
++    pthread_mutex_unlock( &mutex );
++    wake_worker();
++    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++}
++
++static int connect_notifications(void)
++{
++    static const char signals[] = "type='signal',sender='" NOTIFICATIONS "',interface='" NOTIFICATIONS
++                                  "',path='" NOTIFICATIONS_PATH "'";
++    static const char owners[] = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
++                                 "member='NameOwnerChanged',arg0='" NOTIFICATIONS "'";
++    DBusError error;
++    p_dbus_error_init( &error );
++    notification_connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &error );
++    if (!notification_connection) goto failed;
++    p_dbus_connection_set_exit_on_disconnect( notification_connection, FALSE );
++    if (!p_dbus_connection_add_filter( notification_connection, notification_message, NULL, NULL )) goto failed;
++    p_dbus_bus_add_match( notification_connection, signals, &error );
++    if (p_dbus_error_is_set( &error )) goto failed;
++    p_dbus_bus_add_match( notification_connection, owners, &error );
++    if (!p_dbus_error_is_set( &error )) return 1;
++failed:
++    if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++    if (notification_connection)
++    {
++        p_dbus_connection_close( notification_connection );
++        p_dbus_connection_unref( notification_connection );
++        notification_connection = NULL;
++    }
++    return 0;
++}
++
++static int append_boolean_hint( DBusMessageIter *hints, const char *name, dbus_bool_t enabled )
++{
++    DBusMessageIter entry, variant;
++    return p_dbus_message_iter_open_container( hints, DBUS_TYPE_DICT_ENTRY, NULL, &entry ) &&
++           append_string( &entry, name ) &&
++           p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, "b", &variant ) &&
++           p_dbus_message_iter_append_basic( &variant, DBUS_TYPE_BOOLEAN, &enabled ) &&
++           p_dbus_message_iter_close_container( &entry, &variant ) &&
++           p_dbus_message_iter_close_container( hints, &entry );
++}
++
++static int append_image_hint( DBusMessageIter *hints, const struct balloon_request *request )
++{
++    DBusMessageIter entry, variant, image, bytes;
++    dbus_int32_t width = request->width, height = request->height, stride = width * 4, bits = 8, channels = 4;
++    dbus_bool_t alpha = TRUE;
++    unsigned char *rgba;
++    unsigned int i;
++    int ok;
++    if (!request->argb) return 1;
++    if (!(rgba = malloc( stride * height ))) return 0;
++    for (i = 0; i < width * height; i++)
++    {
++        rgba[i * 4] = request->argb[i * 4 + 1];
++        rgba[i * 4 + 1] = request->argb[i * 4 + 2];
++        rgba[i * 4 + 2] = request->argb[i * 4 + 3];
++        rgba[i * 4 + 3] = request->argb[i * 4];
++    }
++    ok = p_dbus_message_iter_open_container( hints, DBUS_TYPE_DICT_ENTRY, NULL, &entry ) &&
++         append_string( &entry, "image-data" ) &&
++         p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, "(iiibiiay)", &variant ) &&
++         p_dbus_message_iter_open_container( &variant, DBUS_TYPE_STRUCT, NULL, &image ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &width ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &height ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &stride ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_BOOLEAN, &alpha ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &bits ) &&
++         p_dbus_message_iter_append_basic( &image, DBUS_TYPE_INT32, &channels ) &&
++         p_dbus_message_iter_open_container( &image, DBUS_TYPE_ARRAY, "y", &bytes ) &&
++         p_dbus_message_iter_append_fixed_array( &bytes, DBUS_TYPE_BYTE, &rgba, stride * height ) &&
++         p_dbus_message_iter_close_container( &image, &bytes ) &&
++         p_dbus_message_iter_close_container( &variant, &image ) &&
++         p_dbus_message_iter_close_container( &entry, &variant ) &&
++         p_dbus_message_iter_close_container( hints, &entry );
++    free( rgba );
++    return ok;
++}
++
++static int send_notification( struct balloon *balloon )
++{
++    struct balloon_request *request = balloon->request;
++    const char *icons[] = {"", "dialog-information", "dialog-warning", "dialog-error", ""};
++    const char *destination = notification_owner && *notification_owner ? notification_owner : NOTIFICATIONS;
++    const char *icon = (request->flags & 15) < 5 ? icons[request->flags & 15] : "";
++    DBusMessageIter iter, actions, hints;
++    dbus_uint32_t replaces = balloon->id && !strcmp( balloon->owner, destination ) ? balloon->id : 0;
++    dbus_int32_t timeout = request->timeout;
++    DBusMessage *message;
++    int ok;
++
++    message = p_dbus_message_new_method_call( destination, NOTIFICATIONS_PATH, NOTIFICATIONS, "Notify" );
++    if (!message) return 0;
++    p_dbus_message_iter_init_append( message, &iter );
++    ok = append_string( &iter, request->application ) &&
++         p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_UINT32, &replaces ) &&
++         append_string( &iter, icon ) && append_string( &iter, request->title ) &&
++         append_string( &iter, request->body ) &&
++         p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "s", &actions ) &&
++         append_string( &actions, "default" ) && append_string( &actions, "" ) &&
++         p_dbus_message_iter_close_container( &iter, &actions ) &&
++         p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &hints ) &&
++         append_boolean_hint( &hints, "transient", TRUE ) &&
++         append_boolean_hint( &hints, "suppress-sound", !!(request->flags & 0x10) ) &&
++         append_image_hint( &hints, request ) &&
++         p_dbus_message_iter_close_container( &iter, &hints ) &&
++         p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_INT32, &timeout ) &&
++         p_dbus_connection_send( notification_connection, message, &balloon->serial );
++    p_dbus_message_unref( message );
++    if (ok) balloon->deadline = monotonic_millis() + NOTIFY_REPLY_TIMEOUT;
++    return ok;
++}
++
++/* Requests and replies use one dedicated connection, so deleting a tray item cannot orphan a late Notify reply. */
++static int prepare_notifications(void)
++{
++    struct balloon **link, *balloon;
++    uint64_t now = monotonic_millis();
++    int connected, timeout = -1;
++
++    if (!balloons) return timeout;
++    connected = notification_connection ?
++                p_dbus_connection_get_is_connected( notification_connection ) : connect_notifications();
++    for (link = &balloons; (balloon = *link);)
++    {
++        if (!connected || (balloon->serial && now >= balloon->deadline))
++        {
++            discard_balloon( balloon );
++            if (!connected)
++            {
++                free_balloon_request( balloon->request );
++                balloon->request = NULL;
++            }
++        }
++        if (balloon->retired || (balloon->request && !balloon->request->body[0]))
++        {
++            close_notification( balloon->owner, balloon->id );
++            if (balloon->shown && !balloon->retired)
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++            balloon->shown = 0;
++            balloon->id = 0;
++            free( balloon->owner );
++            balloon->owner = NULL;
++            if (!balloon->serial)
++            {
++                free_balloon_request( balloon->request );
++                balloon->request = NULL;
++            }
++        }
++        else if (!balloon->serial && balloon->request)
++        {
++            if (!send_notification( balloon )) discard_balloon( balloon );
++            free_balloon_request( balloon->request );
++            balloon->request = NULL;
++        }
++        if (balloon->serial)
++        {
++            uint64_t current = monotonic_millis();
++            int remaining = balloon->deadline > current ? balloon->deadline - current : 0;
++            if (timeout < 0 || remaining < timeout) timeout = remaining;
++        }
++        if (!balloon->id && !balloon->serial && !balloon->request)
++        {
++            *link = balloon->next;
++            free( balloon->owner );
++            free( balloon );
++        }
++        else link = &balloon->next;
++    }
++    if (!connected && notification_connection)
++    {
++        p_dbus_connection_close( notification_connection );
++        p_dbus_connection_unref( notification_connection );
++        notification_connection = NULL;
++        free( notification_owner );
++        notification_owner = NULL;
++        notification_owner_known = 0;
++    }
++    return timeout;
++}
++
++static void *run_worker( void *arg )
++{
++    for (;;)
++    {
++        struct sni_item *item;
++        DBusConnection **connections;
++        struct pollfd *fds;
++        unsigned char bytes[128];
++        unsigned int count = 0, index = 0;
++        int timeout;
++
++        pthread_mutex_lock( &mutex );
++        if (stopping)
++        {
++            pthread_mutex_unlock( &mutex );
++            return NULL;
++        }
++        timeout = prepare_notifications();
++        for (item = items; item; item = item->next) count++;
++        if (notification_connection) count++;
++        connections = calloc( count, sizeof(*connections) );
++        fds = calloc( count + 1, sizeof(*fds) );
++        if (!fds || (count && !connections))
++        {
++            struct pollfd wake = {.fd = wake_pipe[0], .events = POLLIN};
++            pthread_mutex_unlock( &mutex );
++            free( connections );
++            free( fds );
++            poll( &wake, 1, 100 );
++            continue;
++        }
++        fds[0].fd = wake_pipe[0];
++        fds[0].events = POLLIN;
++        for (item = items; item; item = item->next)
++        {
++            DBusConnection *connection = item->connection;
++            connections[index] = p_dbus_connection_ref( connection );
++            fds[index + 1].fd = -1;
++            p_dbus_connection_get_unix_fd( connection, &fds[index + 1].fd );
++            fds[index + 1].events = POLLIN;
++            if (item->dirty & DIRTY_REGISTER) register_item( connection );
++            if (item->dirty & DIRTY_ICON) send_signal( connection, "NewIcon", NULL );
++            if (item->dirty & DIRTY_TIP)
++            {
++                send_signal( connection, "NewToolTip", NULL );
++                send_signal( connection, "NewTitle", NULL );
++            }
++            if (item->dirty & DIRTY_STATUS)
++                send_signal( connection, "NewStatus", item->hidden ? "Passive" : "Active" );
++            item->dirty = 0;
++            index++;
++        }
++        if (notification_connection)
++        {
++            connections[index] = p_dbus_connection_ref( notification_connection );
++            fds[index + 1].fd = -1;
++            p_dbus_connection_get_unix_fd( notification_connection, &fds[index + 1].fd );
++            fds[index + 1].events = POLLIN;
++        }
++        pthread_mutex_unlock( &mutex );
++        for (index = 0; index < count; index++)
++        {
++            if (p_dbus_connection_read_write( connections[index], 0 ))
++            {
++                while (p_dbus_connection_dispatch( connections[index] ) == DBUS_DISPATCH_DATA_REMAINS) {}
++                if (p_dbus_connection_get_outgoing_size( connections[index] )) fds[index + 1].events |= POLLOUT;
++            }
++            else fds[index + 1].fd = -1;
++        }
++        poll( fds, count + 1, timeout );
++        if (fds[0].revents) while (read( wake_pipe[0], bytes, sizeof(bytes) ) > 0) {}
++        for (index = 0; index < count; index++) p_dbus_connection_unref( connections[index] );
++        free( connections );
++        free( fds );
++    }
++}
++
++static unsigned char *copy_pixels( unsigned int width, unsigned int height, const unsigned char *argb )
++{
++    unsigned char *copy;
++    size_t size;
++    if (!argb || !width || !height) return NULL;
++    if (width > 1024 || height > 1024) return NULL;
++    size = width * height * 4;
++    if (!(copy = malloc( size ))) return NULL;
++    memcpy( copy, argb, size );
++    return copy;
++}
++
++static void free_item( struct sni_item *item )
++{
++    if (item->connection)
++    {
++        p_dbus_connection_close( item->connection );
++        p_dbus_connection_unref( item->connection );
++    }
++    free( item->argb );
++    free( item->title );
++    free( item->id );
++    free( item );
++}
++
++int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
++                  unsigned int height, const unsigned char *argb, int hidden )
++{
++    static const DBusObjectPathVTable vtable = {.message_function = handle_method};
++    static const char match[] = "type='signal',sender='org.freedesktop.DBus',"
++        "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'";
++    struct sni_item *item;
++    DBusError error;
++    int ok;
++
++    if (!load_dbus()) return 0;
++    if (!(item = calloc( 1, sizeof(*item) ))) return 0;
++    item->token = token;
++    item->width = width;
++    item->height = height;
++    item->hidden = hidden;
++    item->dirty = DIRTY_REGISTER;
++    if (!(item->id = strdup( id )) || !(item->title = strdup( title ? title : "Wine application" ))) goto failed;
++    item->argb = copy_pixels( width, height, argb );
++    if (argb && width && height && !item->argb) goto failed;
++    p_dbus_error_init( &error );
++    if (!(item->connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &error ))) goto dbus_failed;
++    p_dbus_connection_set_exit_on_disconnect( item->connection, FALSE );
++    if (!p_dbus_bus_name_has_owner( item->connection, SNI_WATCHER, &error )) goto dbus_failed;
++    if (!p_dbus_connection_register_object_path( item->connection, ITEM_PATH, &vtable, (void *)(uintptr_t)token ) ||
++        !p_dbus_connection_register_object_path( item->connection, MENU_PATH, &vtable, (void *)(uintptr_t)token ) ||
++        !p_dbus_connection_add_filter( item->connection, watcher_changed, NULL, NULL )) goto dbus_failed;
++    p_dbus_bus_add_match( item->connection, match, &error );
++    if (p_dbus_error_is_set( &error )) goto dbus_failed;
++    pthread_mutex_lock( &mutex );
++    if (find_item( token ) || stopping)
++    {
++        pthread_mutex_unlock( &mutex );
++        goto failed;
++    }
++    if (!worker_running)
++    {
++        if (pipe2( wake_pipe, O_NONBLOCK | O_CLOEXEC ))
++        {
++            pthread_mutex_unlock( &mutex );
++            goto failed;
++        }
++        if (!(ok = !pthread_create( &worker, NULL, run_worker, NULL )))
++        {
++            close( wake_pipe[0] );
++            close( wake_pipe[1] );
++            wake_pipe[0] = wake_pipe[1] = -1;
++            pthread_mutex_unlock( &mutex );
++            goto failed;
++        }
++        worker_running = 1;
++    }
++    item->next = items;
++    items = item;
++    wake_worker();
++    pthread_mutex_unlock( &mutex );
++    return 1;
++dbus_failed:
++    if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++failed:
++    free_item( item );
++    return 0;
++}
++
++int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
++                     const unsigned char *argb, int hidden )
++{
++    struct sni_item *item;
++    unsigned char *pixels = copy_pixels( width, height, argb );
++    char *text = title ? strdup( title ) : NULL;
++
++    if ((title && !text) || (argb && width && height && !pixels)) goto failed;
++    pthread_mutex_lock( &mutex );
++    if (!(item = find_item( token )))
++    {
++        pthread_mutex_unlock( &mutex );
++        goto failed;
++    }
++    if (title)
++    {
++        free( item->title );
++        item->title = text;
++        item->dirty |= DIRTY_TIP;
++    }
++    if (argb)
++    {
++        free( item->argb );
++        item->argb = pixels;
++        item->width = width;
++        item->height = height;
++        item->dirty |= DIRTY_ICON;
++    }
++    if (item->hidden != hidden)
++    {
++        item->hidden = hidden;
++        item->pending_action = 0;
++        item->menu_open = 0;
++        item->dirty |= DIRTY_STATUS;
++    }
++    wake_worker();
++    pthread_mutex_unlock( &mutex );
++    return 1;
++failed:
++    free( text );
++    free( pixels );
++    return 0;
++}
++
++static char *escape_body( const char *body )
++{
++    const char *src;
++    char *result, *dest;
++    size_t length = strlen( body ) + 1;
++    for (src = body; *src; src++)
++        length += *src == '&' ? 4 : *src == '<' || *src == '>' ? 3 : 0;
++    if (!(result = malloc( length ))) return NULL;
++    for (src = body, dest = result; *src; src++)
++    {
++        const char *escaped = *src == '&' ? "&amp;" : *src == '<' ? "&lt;" : *src == '>' ? "&gt;" : NULL;
++        if (escaped)
++        {
++            strcpy( dest, escaped );
++            dest += strlen( escaped );
++        }
++        else *dest++ = *src;
++    }
++    *dest = 0;
++    return result;
++}
++
++int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
++                     unsigned int flags, unsigned int width, unsigned int height, const unsigned char *argb )
++{
++    struct balloon_request *request;
++    struct balloon *balloon;
++    struct sni_item *item;
++
++    if (!(request = calloc( 1, sizeof(*request) ))) return 0;
++    if (!(request->title = strdup( title )) || !(request->body = escape_body( body ))) goto failed;
++    request->timeout = timeout;
++    request->flags = flags;
++    pthread_mutex_lock( &mutex );
++    if (stopping || !(item = find_item( token ))) goto unlock_failed;
++    balloon = find_balloon( token );
++    if (!body[0] && !balloon)
++    {
++        pthread_mutex_unlock( &mutex );
++        free_balloon_request( request );
++        return 1;
++    }
++    if (!(request->application = strdup( item->title ))) goto unlock_failed;
++    if ((flags & 15) == 4)
++    {
++        if (!argb)
++        {
++            argb = item->argb;
++            width = item->width;
++            height = item->height;
++        }
++        request->width = width;
++        request->height = height;
++        request->argb = copy_pixels( width, height, argb );
++        if (argb && !request->argb) goto unlock_failed;
++    }
++    if (!balloon)
++    {
++        if (!(balloon = calloc( 1, sizeof(*balloon) ))) goto unlock_failed;
++        balloon->token = token;
++        balloon->next = balloons;
++        balloons = balloon;
++    }
++    free_balloon_request( balloon->request );
++    balloon->request = request;
++    wake_worker();
++    pthread_mutex_unlock( &mutex );
++    return 1;
++unlock_failed:
++    pthread_mutex_unlock( &mutex );
++failed:
++    free_balloon_request( request );
++    return 0;
++}
++
++void sni_dbus_remove( uint64_t token )
++{
++    struct sni_item **link, *item;
++    struct balloon *balloon;
++    pthread_mutex_lock( &mutex );
++    for (link = &items; *link; link = &(*link)->next) if ((*link)->token == token) break;
++    item = *link;
++    if (item) *link = item->next;
++    if ((balloon = find_balloon( token )))
++    {
++        balloon->retired = 1;
++        free_balloon_request( balloon->request );
++        balloon->request = NULL;
++    }
++    wake_worker();
++    pthread_mutex_unlock( &mutex );
++    if (item) free_item( item );
++}
++
++void sni_dbus_cleanup(void)
++{
++    struct sni_item *item, *next;
++    struct balloon *balloon, *next_balloon;
++    int join;
++    pthread_mutex_lock( &mutex );
++    stopping = 1;
++    join = worker_running;
++    wake_worker();
++    pthread_mutex_unlock( &mutex );
++    if (join) pthread_join( worker, NULL );
++    pthread_mutex_lock( &mutex );
++    for (item = items; item; item = next)
++    {
++        next = item->next;
++        free_item( item );
++    }
++    items = NULL;
++    for (balloon = balloons; balloon; balloon = next_balloon)
++    {
++        next_balloon = balloon->next;
++        close_notification( balloon->owner, balloon->id );
++        free_balloon_request( balloon->request );
++        free( balloon->owner );
++        free( balloon );
++    }
++    balloons = NULL;
++    if (notification_connection)
++    {
++        p_dbus_connection_flush( notification_connection );
++        p_dbus_connection_close( notification_connection );
++        p_dbus_connection_unref( notification_connection );
++        notification_connection = NULL;
++    }
++    free( notification_owner );
++    notification_owner = NULL;
++    notification_owner_known = 0;
++    if (wake_pipe[0] >= 0) close( wake_pipe[0] );
++    if (wake_pipe[1] >= 0) close( wake_pipe[1] );
++    wake_pipe[0] = wake_pipe[1] = -1;
++    worker_running = stopping = 0;
++    pthread_mutex_unlock( &mutex );
++}
++
++
++#else
++int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
++                  unsigned int height, const unsigned char *argb, int hidden ) { return 0; }
++int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
++                     const unsigned char *argb, int hidden ) { return 0; }
++int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
++                     unsigned int flags, unsigned int width, unsigned int height,
++                     const unsigned char *argb ) { return 0; }
++void sni_dbus_remove( uint64_t token ) {}
++void sni_dbus_cleanup(void) {}
++
++#endif
+diff --git a/dlls/winex11.drv/sni_dbus.h b/dlls/winex11.drv/sni_dbus.h
+new file mode 100644
+index 000000000000..3cccbcb9defc
+--- /dev/null
++++ b/dlls/winex11.drv/sni_dbus.h
+@@ -0,0 +1,46 @@
++/*
++ * Native StatusNotifierItem transport
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* All strings and pixels are copied synchronously. */
++#ifndef __WINE_SNI_DBUS_H
++#define __WINE_SNI_DBUS_H
++
++#include <stdint.h>
++
++enum sni_action
++{
++    SNI_ACTION_ACTIVATE = 1,
++    SNI_ACTION_CONTEXT_MENU,
++    SNI_ACTION_SECONDARY,
++    SNI_ACTION_BALLOON_SHOW,
++    SNI_ACTION_BALLOON_HIDE,
++    SNI_ACTION_BALLOON_TIMEOUT,
++    SNI_ACTION_BALLOON_CLICK
++};
++
++int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
++                  unsigned int height, const unsigned char *argb, int hidden );
++int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
++                     const unsigned char *argb, int hidden );
++void sni_dbus_remove( uint64_t token );
++int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
++                     unsigned int flags, unsigned int width, unsigned int height, const unsigned char *argb );
++void sni_dbus_cleanup(void);
++
++
++#endif
+diff --git a/dlls/winex11.drv/sni_event.c b/dlls/winex11.drv/sni_event.c
+new file mode 100644
+index 000000000000..f102f9f9f48a
+--- /dev/null
++++ b/dlls/winex11.drv/sni_event.c
+@@ -0,0 +1,157 @@
++/*
++ * StatusNotifierItem native-to-GUI event bridge
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <fcntl.h>
++#include <stdlib.h>
++
++#include "x11drv.h"
++#include "sni_event.h"
++
++struct sni_event
++{
++    struct sni_event *next;
++    uint64_t token;
++    unsigned int action;
++    int x, y;
++};
++
++static pthread_mutex_t event_mutex = PTHREAD_MUTEX_INITIALIZER;
++static Display *gui_display, *worker_display;
++static Window collector;
++static Atom event_atom;
++static struct sni_event *event_head, *event_tail;
++
++/* Called only on the Explorer GUI thread, before publishing any DBus item. */
++BOOL sni_events_init(void)
++{
++    Display *display = x11drv_init_thread_data()->display;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &event_mutex );
++    if (gui_display)
++    {
++        ret = gui_display == display;
++        goto done;
++    }
++    if (!(worker_display = XOpenDisplay( DisplayString(display) ))) goto done;
++    fcntl( ConnectionNumber(worker_display), F_SETFD, FD_CLOEXEC );
++    event_atom = XInternAtom( display, "_WINE_SNI_EVENT", False );
++    collector = XCreateWindow( display, DefaultRootWindow(display), 0, 0, 1, 1, 0,
++                               0, InputOnly, CopyFromParent, 0, NULL );
++    /* The worker connection must not send before the server has created the collector. */
++    XSync( display, False );
++    gui_display = display;
++    ret = TRUE;
++done:
++    pthread_mutex_unlock( &event_mutex );
++    return ret;
++}
++
++/* ThreadDetach calls this before closing its display; late worker actions are then rejected. */
++void sni_events_cleanup(void)
++{
++    struct x11drv_thread_data *data = x11drv_thread_data();
++    struct sni_event *event;
++
++    pthread_mutex_lock( &event_mutex );
++    if (!data || data->display != gui_display) goto done;
++    /* Closing first also completes queued sends before the collector is destroyed. */
++    XCloseDisplay( worker_display );
++    XDestroyWindow( gui_display, collector );
++    XFlush( gui_display );
++    gui_display = worker_display = NULL;
++    collector = 0;
++    event_atom = 0;
++    while ((event = event_head))
++    {
++        event_head = event->next;
++        free( event );
++    }
++    event_tail = NULL;
++done:
++    pthread_mutex_unlock( &event_mutex );
++}
++
++/* Safe on a native pthread: no Wine, Win32, HICON or HWND operation is performed here. */
++BOOL sni_queue_event( uint64_t token, unsigned int action, int x, int y )
++{
++    struct sni_event *event;
++    XEvent wake = {0};
++    BOOL ret = FALSE;
++
++    if (!token || action < SNI_ACTION_ACTIVATE || action > SNI_ACTION_BALLOON_CLICK) return FALSE;
++    if (!(event = malloc( sizeof(*event) ))) return FALSE;
++    event->next = NULL;
++    event->token = token;
++    event->action = action;
++    event->x = x;
++    event->y = y;
++
++    pthread_mutex_lock( &event_mutex );
++    if (!gui_display) goto done;
++    if (!event_head)
++    {
++        wake.xclient.type = ClientMessage;
++        wake.xclient.window = collector;
++        wake.xclient.message_type = event_atom;
++        wake.xclient.format = 32;
++        if (!XSendEvent( worker_display, collector, False, NoEventMask, &wake )) goto done;
++        XFlush( worker_display );
++    }
++    if (event_tail) event_tail->next = event;
++    else event_head = event;
++    event_tail = event;
++    ret = TRUE;
++done:
++    pthread_mutex_unlock( &event_mutex );
++    if (!ret) free( event );
++    return ret;
++}
++
++/* Called before the ordinary ClientMessage handler rejects an unregistered XID. */
++BOOL sni_process_event( XClientMessageEvent *event )
++{
++    struct sni_event *pending, *next;
++
++    pthread_mutex_lock( &event_mutex );
++    if (!gui_display || event->display != gui_display || event->window != collector ||
++        event->message_type != event_atom || event->format != 32)
++    {
++        pthread_mutex_unlock( &event_mutex );
++        return FALSE;
++    }
++    pending = event_head;
++    event_head = event_tail = NULL;
++    pthread_mutex_unlock( &event_mutex );
++
++    while (pending)
++    {
++        next = pending->next;
++        /* Backend resolves the generation token again; a deleted item is never dereferenced. */
++        sni_dispatch_event( pending->token, pending->action, pending->x, pending->y );
++        free( pending );
++        pending = next;
++    }
++    return TRUE;
++}
+diff --git a/dlls/winex11.drv/sni_event.h b/dlls/winex11.drv/sni_event.h
+new file mode 100644
+index 000000000000..66fe01122fb0
+--- /dev/null
++++ b/dlls/winex11.drv/sni_event.h
+@@ -0,0 +1,32 @@
++/*
++ * StatusNotifierItem callbacks on the Explorer GUI thread
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SNI_EVENT_H
++#define __WINE_SNI_EVENT_H
++
++#include <stdint.h>
++#include "sni_dbus.h"
++
++extern BOOL sni_events_init(void);
++extern void sni_events_cleanup(void);
++extern BOOL sni_queue_event( uint64_t token, unsigned int action, int x, int y );
++extern BOOL sni_process_event( XClientMessageEvent *event );
++extern void sni_dispatch_event( uint64_t token, unsigned int action, int x, int y );
++extern void X11DRV_SNI_ThreadDetach(void);
++
++#endif
+diff --git a/dlls/winex11.drv/systray.c b/dlls/winex11.drv/systray.c
+new file mode 100644
+index 000000000000..dfaa4bd850a7
+--- /dev/null
++++ b/dlls/winex11.drv/systray.c
+@@ -0,0 +1,362 @@
++/*
++ * X11 StatusNotifierItem integration
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdio.h>
++
++#include "x11drv.h"
++#include "sni_event.h"
++#include "sni_dbus.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(systray);
++
++struct tray_icon
++{
++    struct list entry;
++    HWND owner;
++    UINT id, callback_message, version;
++    DWORD state;
++    uint64_t token;
++};
++
++static struct list icon_list = LIST_INIT(icon_list);
++static uint64_t next_token;
++static Display *tray_display;
++
++static struct tray_icon *get_icon( HWND owner, UINT id )
++{
++    struct tray_icon *icon;
++
++    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct tray_icon, entry )
++        if (icon->owner == owner && icon->id == id) return icon;
++    return NULL;
++}
++
++static struct tray_icon *get_icon_token( uint64_t token )
++{
++    struct tray_icon *icon;
++
++    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct tray_icon, entry )
++        if (icon->token == token) return icon;
++    return NULL;
++}
++
++static void delete_icon( struct tray_icon *icon )
++{
++    list_remove( &icon->entry );
++    sni_dbus_remove( icon->token );
++    free( icon );
++}
++
++/* DrawIconEx retains the separate alpha bitmap and also handles monochrome icons. */
++static unsigned char *get_icon_pixels( HICON icon, unsigned int *width, unsigned int *height )
++{
++    char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[2])] = {0};
++    BITMAPINFO *info = (BITMAPINFO *)buffer;
++    HBITMAP color = 0, mask = 0, previous = 0;
++    unsigned long *bits = NULL;
++    unsigned char *argb = NULL;
++    unsigned int size, i, alpha;
++    LONG cx, cy;
++    HDC hdc = 0;
++    void *color_bits, *mask_bits;
++
++    if (!NtUserGetIconSize( icon, 0, &cx, &cy )) return NULL;
++    cy /= 2;  /* NtUserGetIconSize includes both AND and XOR mask heights. */
++    if (cx <= 0 || cy <= 0 || cx > INT_MAX / cy / 4) return NULL;
++    if (!(hdc = NtGdiCreateCompatibleDC(0))) return NULL;
++    info->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    info->bmiHeader.biWidth = cx;
++    info->bmiHeader.biHeight = -cy;
++    info->bmiHeader.biPlanes = 1;
++    info->bmiHeader.biBitCount = 32;
++    info->bmiHeader.biCompression = BI_RGB;
++    info->bmiHeader.biSizeImage = cx * cy * 4;
++    color = NtGdiCreateDIBSection( hdc, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &color_bits );
++    if (!color) goto done;
++    memset( color_bits, 0, info->bmiHeader.biSizeImage );
++    if (!(previous = NtGdiSelectBitmap( hdc, color ))) goto done;
++    if (!NtUserDrawIconEx( hdc, 0, 0, icon, cx, cy, 0, 0, DI_NORMAL | DI_NOMIRROR )) goto done;
++
++    info->bmiHeader.biBitCount = 1;
++    info->bmiHeader.biSizeImage = ((cx + 31) / 32 * 4) * cy;
++    info->bmiColors[1].rgbRed = info->bmiColors[1].rgbGreen = info->bmiColors[1].rgbBlue = 255;
++    mask = NtGdiCreateDIBSection( hdc, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &mask_bits );
++    if (!mask) goto done;
++    memset( mask_bits, 255, info->bmiHeader.biSizeImage );
++    NtGdiSelectBitmap( hdc, mask );
++    if (!NtUserDrawIconEx( hdc, 0, 0, icon, cx, cy, 0, 0, DI_MASK | DI_NOMIRROR )) goto done;
++    NtGdiSelectBitmap( hdc, previous );
++    if (!(bits = get_bitmap_argb( hdc, color, mask, &size ))) goto done;
++    if (!(argb = malloc( cx * cy * 4 ))) goto done;
++    for (i = 0; i < cx * cy; i++)
++    {
++        alpha = bits[i + 2] >> 24;
++        argb[i * 4] = alpha;
++        /* DrawIconEx produces premultiplied pixels; SNI uses straight ARGB bytes. */
++        argb[i * 4 + 1] = alpha ? min( 255, (((bits[i + 2] >> 16) & 255) * 255 + alpha / 2) / alpha ) : 0;
++        argb[i * 4 + 2] = alpha ? min( 255, (((bits[i + 2] >> 8) & 255) * 255 + alpha / 2) / alpha ) : 0;
++        argb[i * 4 + 3] = alpha ? min( 255, ((bits[i + 2] & 255) * 255 + alpha / 2) / alpha ) : 0;
++    }
++    *width = cx;
++    *height = cy;
++done:
++    free( bits );
++    if (previous) NtGdiSelectBitmap( hdc, previous );
++    if (hdc) NtGdiDeleteObjectApp( hdc );
++    if (color) NtGdiDeleteObjectApp( color );
++    if (mask) NtGdiDeleteObjectApp( mask );
++    return argb;
++}
++
++static void get_tip_text( const WCHAR *tip, char *text, unsigned int size )
++{
++    DWORD len = 0;
++
++    RtlUnicodeToUTF8N( text, size - 1, &len, tip, lstrlenW(tip) * sizeof(WCHAR) );
++    text[len] = 0;
++}
++
++static BOOL update_balloon( struct tray_icon *icon, const NOTIFYICONDATAW *data )
++{
++    char title[ARRAY_SIZE(data->szInfoTitle) * 3], body[ARRAY_SIZE(data->szInfo) * 3];
++    unsigned int width = 0, height = 0, timeout = min( max( data->uTimeout, 10000 ), 30000 );
++    unsigned char *pixels = NULL;
++    BOOL ret;
++
++    if (icon->state & NIS_HIDDEN) return sni_dbus_notify( icon->token, "", "", 0, 0, 0, 0, NULL );
++    get_tip_text( data->szInfoTitle, title, sizeof(title) );
++    get_tip_text( data->szInfo, body, sizeof(body) );
++    if ((data->dwInfoFlags & NIIF_ICON_MASK) == NIIF_USER && data->hBalloonIcon &&
++        !(pixels = get_icon_pixels( data->hBalloonIcon, &width, &height ))) return FALSE;
++    ret = sni_dbus_notify( icon->token, title, body, timeout, data->dwInfoFlags, width, height, pixels );
++    free( pixels );
++    return ret;
++}
++
++static BOOL modify_icon( struct tray_icon *icon, const NOTIFYICONDATAW *data )
++{
++    unsigned char blank[4] = {0}, *pixels = NULL;
++    unsigned int width = 1, height = 1;
++    DWORD state = icon->state;
++    char title[384];
++    BOOL ret = TRUE;
++
++    if (data->uFlags & NIF_STATE) state = (state & ~data->dwStateMask) | (data->dwState & data->dwStateMask);
++    if (data->uFlags & NIF_TIP) get_tip_text( data->szTip, title, sizeof(title) );
++    if ((data->uFlags & NIF_ICON) && data->hIcon &&
++        !(pixels = get_icon_pixels( data->hIcon, &width, &height ))) return FALSE;
++    if (data->uFlags & (NIF_ICON | NIF_TIP | NIF_STATE))
++        ret = sni_dbus_update( icon->token, data->uFlags & NIF_TIP ? title : NULL, width, height,
++                              pixels ? pixels : data->uFlags & NIF_ICON ? blank : NULL,
++                              !!(state & NIS_HIDDEN) );
++    free( pixels );
++    if (!ret) return FALSE;
++    icon->state = state;
++    if (data->uFlags & NIF_MESSAGE) icon->callback_message = data->uCallbackMessage;
++    if (data->uFlags & NIF_INFO) return update_balloon( icon, data );
++    if (state & NIS_HIDDEN) return sni_dbus_notify( icon->token, "", "", 0, 0, 0, 0, NULL );
++    return TRUE;
++}
++
++static LRESULT add_icon( const NOTIFYICONDATAW *data )
++{
++    unsigned char blank[4] = {0}, *pixels = NULL;
++    unsigned int width = 1, height = 1;
++    struct tray_icon *icon;
++    char id[64], title[384] = "Wine";
++    const char *backend = getenv( "WINE_X11_TRAY_BACKEND" );
++
++    if (get_icon( data->hWnd, data->uID )) return FALSE;
++    if (backend && !strcmp( backend, "xembed" )) return -1;
++    if (!sni_events_init()) return -1;
++    tray_display = x11drv_thread_data()->display;
++    if (!(icon = calloc( 1, sizeof(*icon) ))) return FALSE;
++    if ((data->uFlags & NIF_ICON) && data->hIcon &&
++        !(pixels = get_icon_pixels( data->hIcon, &width, &height )))
++    {
++        free( icon );
++        return FALSE;
++    }
++    if (data->uFlags & NIF_TIP) get_tip_text( data->szTip, title, sizeof(title) );
++    icon->owner = data->hWnd;
++    icon->id = data->uID;
++    icon->token = ++next_token;
++    if (!icon->token) icon->token = ++next_token;
++    if (data->uFlags & NIF_MESSAGE) icon->callback_message = data->uCallbackMessage;
++    if (data->uFlags & NIF_STATE) icon->state = data->dwState & data->dwStateMask;
++    snprintf( id, sizeof(id), "wine-%08x-%u", HandleToUlong(icon->owner), icon->id );
++    if (!sni_dbus_add( icon->token, id, title, width, height, pixels ? pixels : blank,
++                       !!(icon->state & NIS_HIDDEN) ))
++    {
++        free( pixels );
++        free( icon );
++        return -1;
++    }
++    free( pixels );
++    list_add_tail( &icon_list, &icon->entry );
++    if ((data->uFlags & NIF_INFO) && !update_balloon( icon, data ))
++    {
++        delete_icon( icon );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++LRESULT X11DRV_NotifyIcon( HWND hwnd, UINT msg, NOTIFYICONDATAW *data )
++{
++    struct tray_icon *icon;
++
++    if (msg == NIM_ADD) return add_icon( data );
++    if (!(icon = get_icon( data->hWnd, data->uID ))) return -1;
++    switch (msg)
++    {
++    case NIM_MODIFY:
++        return modify_icon( icon, data );
++    case NIM_DELETE:
++        delete_icon( icon );
++        return TRUE;
++    case NIM_SETVERSION:
++        icon->version = data->uVersion;
++        return TRUE;
++    default:
++        return -1;
++    }
++}
++
++void X11DRV_CleanupIcons( HWND owner )
++{
++    struct tray_icon *icon, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( icon, next, &icon_list, struct tray_icon, entry )
++        if (icon->owner == owner) delete_icon( icon );
++}
++
++/* Re-resolve after each callback because same-process callbacks may delete or replace an item. */
++static BOOL notify_owner( uint64_t token, UINT msg, POINT point )
++{
++    struct tray_icon *icon = get_icon_token( token );
++    struct wine_notify_icon_params params;
++    WPARAM wp;
++    LPARAM lp;
++
++    if (!icon) return FALSE;
++    wp = icon->id;
++    lp = msg;
++    if (icon->version >= NOTIFYICON_VERSION_4)
++    {
++        wp = MAKEWPARAM( point.x, point.y );
++        lp = MAKELPARAM( msg, icon->id );
++    }
++    params.callback_message = icon->callback_message;
++    params.wparam = wp;
++    params.lparam = lp;
++    params.point = point;
++    if (!send_notify_message( icon->owner, WM_WINE_NOTIFYICON, 0, (LPARAM)&params ) &&
++        RtlGetLastWin32Error() == ERROR_INVALID_WINDOW_HANDLE)
++    {
++        if ((icon = get_icon_token( token ))) delete_icon( icon );
++        return FALSE;
++    }
++    return get_icon_token( token ) != NULL;
++}
++
++static POINT get_menu_anchor( HWND root )
++{
++    MONITORINFO monitor = {.cbSize = sizeof(monitor)};
++    RECT rect, visible;
++    POINT point;
++
++    if (!NtUserGetMonitorInfo( NtUserMonitorFromWindow( root, MONITOR_DEFAULTTONEAREST ), &monitor ))
++        monitor.rcWork = NtUserGetVirtualScreenRect( MDT_RAW_DPI );
++    point.x = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left) / 2;
++    point.y = min( monitor.rcWork.bottom - 1, monitor.rcWork.top + 24 );
++    if (root && NtUserIsWindowVisible(root) && !(NtUserGetWindowLongW( root, GWL_STYLE ) & WS_MINIMIZE) &&
++        NtUserGetWindowRect( root, &rect, 0 ) && intersect_rect( &visible, &rect, &monitor.rcWork ))
++    {
++        point.x = visible.left + (visible.right - visible.left) / 2;
++        point.y = visible.top + (visible.bottom - visible.top) / 2;
++    }
++    return point;
++}
++
++void sni_dispatch_event( uint64_t token, unsigned int action, int x, int y )
++{
++    struct tray_icon *icon = get_icon_token( token );
++    UINT context, version, down, up;
++    HWND root;
++    POINT point;
++
++    if (!icon || ((icon->state & NIS_HIDDEN) && action <= SNI_ACTION_SECONDARY)) return;
++    if (!NtUserIsWindow( icon->owner ))
++    {
++        delete_icon( icon );
++        return;
++    }
++    version = icon->version;
++    if (action >= SNI_ACTION_BALLOON_SHOW)
++    {
++        static const UINT messages[] = {NIN_BALLOONSHOW, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK};
++        point = (POINT){x, y};
++        if (action == SNI_ACTION_BALLOON_CLICK)
++        {
++            root = NtUserGetAncestor( icon->owner, GA_ROOTOWNER );
++            if (root && root != NtUserGetDesktopWindow()) NtUserSetForegroundWindowInternal( root );
++            NtUserGetCursorPos( &point );
++        }
++        notify_owner( token, messages[action - SNI_ACTION_BALLOON_SHOW], point );
++        return;
++    }
++    context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
++    root = NtUserGetAncestor( icon->owner, GA_ROOTOWNER );
++    point = get_menu_anchor( root );
++    /* These actions follow a real shell activation. AllowSetForegroundWindow is still a Wine stub. */
++    if (root && root != NtUserGetDesktopWindow() && !NtUserSetForegroundWindowInternal(root))
++        WARN( "could not activate tray owner root %p\n", root );
++    if (action == SNI_ACTION_CONTEXT_MENU) down = WM_RBUTTONDOWN;
++    else if (action == SNI_ACTION_SECONDARY) down = WM_MBUTTONDOWN;
++    else down = WM_LBUTTONDOWN;
++    up = down + WM_LBUTTONUP - WM_LBUTTONDOWN;
++    if (notify_owner( token, down, point ) && notify_owner( token, up, point ) && version)
++    {
++        if (action == SNI_ACTION_ACTIVATE) notify_owner( token, NIN_SELECT, point );
++        else if (action == SNI_ACTION_CONTEXT_MENU) notify_owner( token, WM_CONTEXTMENU, point );
++    }
++    NtUserSetThreadDpiAwarenessContext( context );
++}
++
++void X11DRV_SNI_ThreadDetach(void)
++{
++    struct x11drv_thread_data *data = x11drv_thread_data();
++    struct tray_icon *icon, *next;
++
++    if (!data || data->display != tray_display) return;
++    sni_dbus_cleanup();
++    LIST_FOR_EACH_ENTRY_SAFE( icon, next, &icon_list, struct tray_icon, entry )
++    {
++        list_remove( &icon->entry );
++        free( icon );
++    }
++    sni_events_cleanup();
++    tray_display = NULL;
++}
+diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
+index 185414417c90..e226817a02af 100644
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -930,6 +930,26 @@ int WINAPI wWinMain(HINSTANCE hinstance,
+         ERR( "Could not initialize COM\n" );
+         ExitProcess(EXIT_FAILURE);
+     }
++    {
++        char enabled[2];
++        if (GetEnvironmentVariableA("WINE_NATIVE_FILE_MANAGER", enabled, sizeof(enabled)) && enabled[0] == '1')
++        {
++            if (parameters.selection[0])
++            {
++                PIDLIST_ABSOLUTE item;
++                hres = SHParseDisplayName(parameters.selection, NULL, &item, 0, NULL);
++                if (SUCCEEDED(hres))
++                {
++                    hres = SHOpenFolderAndSelectItems(item, 0, NULL, 0);
++                    ILFree(item);
++                }
++                if (SUCCEEDED(hres)) return 0;
++            }
++            else if (parameters.root[0] && PathIsDirectoryW(parameters.root) &&
++                     ShellExecuteW(NULL, L"open", parameters.root, NULL, NULL, SW_SHOWDEFAULT) > (HINSTANCE)32)
++                return 0;
++        }
++    }
+     if(parameters.root[0] && !PathIsDirectoryW(parameters.root))
+         if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
+             ExitProcess(EXIT_SUCCESS);
+diff --git a/programs/explorer/systray.c b/programs/explorer/systray.c
+index d662f2168e70..87592c4e5d59 100644
+--- a/programs/explorer/systray.c
++++ b/programs/explorer/systray.c
+@@ -404,6 +404,8 @@ static void paint_layered_icon( struct icon *icon )
+     GetWindowRect( icon->window, &rc );
+     size.cx = rc.right - rc.left;
+     size.cy = rc.bottom - rc.top;
++    width = min( width, size.cx );
++    height = min( height, size.cy );
+     pos.x = (size.cx - width) / 2;
+     pos.y = (size.cy - height) / 2;
+ 
+@@ -873,7 +875,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+ 
+     /* FIXME: if statement only needed because we don't support interprocess
+      * icon handles */
+-    if (nid.uFlags & NIF_ICON)
++    /* Empty bitmap metadata represents an explicitly cleared icon. */
++    if ((nid.uFlags & NIF_ICON) && data->icon_info.width && data->icon_info.height)
+     {
+         LONG cbMaskBits;
+         LONG cbColourBits;
+@@ -891,7 +894,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+         icon_data += cbMaskBits + cbColourBits;
+     }
+ 
+-    if ((nid.uFlags & NIF_INFO) && (nid.dwInfoFlags & NIIF_ICON_MASK) == NIIF_USER)
++    if ((nid.uFlags & NIF_INFO) && (nid.dwInfoFlags & NIIF_ICON_MASK) == NIIF_USER &&
++        data->balloon_icon_info.width && data->balloon_icon_info.height)
+     {
+         /* Balloon icon */
+         LONG cbMaskBits;
+@@ -909,7 +913,7 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+                                       icon_data, icon_data + cbMaskBits);
+     }
+     /* try forwarding to the display driver first */
+-    if (cds->dwData == NIM_ADD || !(icon = get_icon( nid.hWnd, nid.uID )))
++    if (!(icon = get_icon( nid.hWnd, nid.uID )))
+     {
+         if ((ret = NtUserMessageCall( hwndSource, WINE_SYSTRAY_NOTIFY_ICON, cds->dwData, 0,
+                                       &nid, NtUserSystemTrayCall, FALSE )) != -1)

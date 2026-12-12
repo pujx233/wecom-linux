@@ -1,0 +1,12 @@
+0001-build-and-driver-interfaces.patch
+0002-input-methods.patch
+0003-desktop-integration.patch
+0004-status-notifier.patch
+0005-image-cache.patch
+0006-devices-and-meeting.patch
+0007-sta-proxy-release.patch
+0008-input-and-dispatch.patch
+0009-dpi-and-position.patch
+0010-surface-and-drawing.patch
+0011-x11-host-events.patch
+0012-x11-window-management.patch

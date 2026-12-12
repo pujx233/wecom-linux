@@ -50,9 +50,8 @@ Window X11DRV_get_wm_window(HWND hwnd)
     return window ? window : X11DRV_get_whole_window(hwnd);
 }
 
-void composite_owned_frame(HWND hwnd, BOOL configure)
+void invalidate_owned_frame(HWND hwnd)
 {
-    (void)configure;
     calls.local++;
     calls.local_target = hwnd;
 }

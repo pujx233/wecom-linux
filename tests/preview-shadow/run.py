@@ -1,93 +1,223 @@
 #!/usr/bin/env python3
-"""Check shadow ownership and SHOW handling through real Wine windows on a private Xvfb."""
+"""Check passive decoration roles and actual input delivery without a window helper."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
-import shutil
+import queue
+import re
 import subprocess
+import sys
+import threading
 import time
+
+from gi.repository import Gio, GLib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'frame-composition'))
+from isolated import desktop
+from native_input import input_region, child_windows, pointer_target
+from screencast import recording
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
-parser.add_argument('--candidate', type=Path, required=True)
-parser.add_argument('--baseline', type=Path)
-parser.add_argument('--fixture', type=Path, help='Use an already compiled policy.c executable')
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
-runtime, output = args.runtime.resolve(), args.output.resolve()
-output.mkdir(parents=True, exist_ok=False)
-(output / 'runtime').mkdir(mode=0o700)
-(output / 'home').mkdir()
-env = os.environ.copy()
-for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'WINEARCH', 'WINEDLLPATH', 'LD_PRELOAD',
-            'WINELOADER', 'WINELOADERNOEXEC', 'WINESERVERSOCKET', 'PULSE_SERVER', 'PIPEWIRE_REMOTE'):
-    env.pop(key, None)
-env.update(WINEPREFIX=str(output / 'prefix'), WINESERVER=str(runtime / 'bin/wineserver'), WINEDEBUG='-all',
-           XDG_RUNTIME_DIR=str(output / 'runtime'), XAUTHORITY=str(output / 'Xauthority'),
-           HOME=str(output / 'home'), XDG_CONFIG_HOME=str(output / 'home/config'),
-           XDG_DATA_HOME=str(output / 'home/data'), XDG_CACHE_HOME=str(output / 'home/cache'),
-           WINE_X11_FRAME_ATTACHED_CLASSES='PerryShadowWnd;TitleBarWindow',
-           WINE_X11_FRAME_DECORATION_CLASSES='PerryShadowWnd', WINE_WECOM_SHADOW_STACK='1',
-           WINE_WECOM_FIRST_PRESENT_ARGB='1', WINE_X11_FIXED_TRANSIENT_ARGB='1',
-           WINE_X11_FIXED_TRANSIENT_UTILITY='1',
-           WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
-wine = str(runtime / 'bin/wine')
-fixture = output / 'policy.exe'
-if args.fixture:
-    shutil.copy2(args.fixture, fixture)
-else:
-    subprocess.run(['i686-w64-mingw32-gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
-                    str(Path(__file__).with_name('policy.c')), '-o', str(fixture), '-luser32'], check=True)
-report = {'host_desktop_used': False, 'account_used': False, 'mock_wine_apis': False, 'cases': [], 'passed': False}
-report['runtime_sha256'] = {name: hashlib.sha256((runtime / path).read_bytes()).hexdigest() for name, path in (
-    ('wineserver', 'bin/wineserver'), ('win32u.so', 'lib/wine/x86_64-unix/win32u.so'),
-    ('winex11.so', 'lib/wine/x86_64-unix/winex11.so'))}
-report['fixture_sha256'] = hashlib.sha256(fixture.read_bytes()).hexdigest()
-server = None
-try:
-    number = next(i for i in range(80, 200) if not Path(f'/tmp/.X11-unix/X{i}').exists()
-                  and not Path(f'/tmp/.X{i}-lock').exists())
-    env['DISPLAY'] = f':{number}'
-    Path(env['XAUTHORITY']).touch(mode=0o600)
-    subprocess.run(['xauth', '-f', env['XAUTHORITY'], 'add', env['DISPLAY'], '.', secrets.token_hex(16)],
-                   check=True, capture_output=True)
-    with (output / 'Xvfb.log').open('w') as log:
-        server = subprocess.Popen(['Xvfb', env['DISPLAY'], '-screen', '0', '1280x800x24', '-nolisten', 'tcp',
-                                   '-auth', env['XAUTHORITY']], env=env, stdout=log, stderr=log)
-    deadline = time.monotonic() + 10
-    while subprocess.run(['xwininfo', '-root'], env=env, capture_output=True).returncode:
-        assert server.poll() is None
-        assert time.monotonic() < deadline, 'Private Xvfb startup timed out'
-        time.sleep(.05)
-    with (output / 'wineboot.log').open('w') as log:
-        subprocess.run([wine, 'wineboot', '-u'], env=env, stdout=log, stderr=log, check=True, timeout=90)
-    versions = [('candidate', args.candidate.resolve(), 'fixed')]
-    if args.baseline:
-        versions.insert(0, ('baseline', args.baseline.resolve(), 'baseline'))
-    for name, helper, expectation in versions:
-        helper_path = subprocess.check_output([wine, 'winepath', '-w', str(helper)], env=env, text=True).strip()
-        for native in ('0', '1'):
-            result = subprocess.run([wine, str(fixture), helper_path, expectation],
-                                    env=env | {'WINE_X11_OWNED_FRAME': native},
-                                    capture_output=True, text=True, timeout=40)
-            log_name = name + '-frame-' + native + '.log'
-            (output / log_name).write_text(result.stdout + result.stderr)
-            events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
-            report['cases'].append({'helper': name, 'sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
-                                    'native_frames': native, 'events': events, 'log': log_name,
-                                    'exit_code': result.returncode, 'passed': result.returncode == 0})
-    report['passed'] = bool(report['cases']) and all(case['passed'] for case in report['cases'])
-except Exception as error:
-    report['error'] = type(error).__name__ + ': ' + str(error)
-finally:
-    subprocess.run([env['WINESERVER'], '-k'], env=env, capture_output=True, timeout=10)
-    subprocess.run([env['WINESERVER'], '-w'], env=env, capture_output=True, timeout=10)
-    if server and server.poll() is None:
-        server.terminate()
-        server.wait(timeout=10)
-    (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+runtime, qa = args.runtime.resolve(), args.output.resolve()
+qa.mkdir(parents=True, exist_ok=False)
+(qa / '.wecom-frame-qa').touch()
+(qa / 'wine').symlink_to(runtime, target_is_directory=True)
+os.environ['WECOM_QA_ROOT'] = str(qa)
+fixture = qa / 'policy.exe'
+subprocess.run(['i686-w64-mingw32-gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
+                str(Path(__file__).with_name('policy.c')), '-o', str(fixture), '-luser32', '-lgdi32'], check=True)
+report = {'host_desktop_used': False, 'account_used': False, 'cases': [], 'passed': False, 'pointer_moves': [],
+          'runtime_sha256': {name: hashlib.sha256((runtime / 'lib/wine/x86_64-unix' / name).read_bytes()).hexdigest()
+                             for name in ('win32u.so', 'winex11.so')}}
+with desktop(qa, allow_eval=True) as env:
+    env.update(WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(runtime / 'bin/wineserver'), WINEDEBUG='-all',
+               WINE_X11_OWNED_FRAME='1',
+               WINE_X11_FRAME_ATTACHED_CLASSES='PerryShadowWnd;InteractiveOverlay;PerryShadowWndExtra',
+               WINE_X11_FRAME_DECORATION_CLASSES='PerryShadowWnd',
+               WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
+    bus = Gio.DBusConnection.new_for_address_sync(
+        env['DBUS_SESSION_BUS_ADDRESS'],
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None, None)
+    with (qa / 'fixture.log').open('w') as log, recording(qa, env, 'preview-input', interactive=True) as capture:
+        app = subprocess.Popen([str(runtime / 'bin/wine'), str(fixture)], env=env, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+        messages = queue.Queue()
+        def read():
+            for line in app.stdout:
+                messages.put(json.loads(line))
+        threading.Thread(target=read, daemon=True).start()
+
+        def receive():
+            return {entry['name']: entry for entry in messages.get(timeout=10)['windows']}
+
+        def snapshot(command='s'):
+            app.stdin.write(command + '\n')
+            app.stdin.flush()
+            return receive()
+
+        def native_rect(window):
+            text = subprocess.check_output(['xwininfo', '-id', str(window)], env=env, text=True)
+            return [int(value) for value in re.findall(
+                r'^  (?:Absolute upper-left [XY]|Width|Height):\s*(-?\d+)', text, re.M)]
+
+        def mapped(window):
+            text = subprocess.check_output(['xwininfo', '-id', str(window)], env=env, text=True)
+            return re.search(r'^  Map State:\s*IsViewable$', text, re.M) is not None
+
+        def compositor_state(window):
+            script = """(() => {
+                const actor = global.get_window_actors().find(
+                    a => parseInt(a.meta_window.get_description(), 16) === %d);
+                return actor ? {mapped: actor.mapped, mapping: Main.wm._mapping.has(actor),
+                                scale: [actor.scale_x, actor.scale_y]} : null;
+            })()""" % window
+            ok, state = bus.call_sync('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell', 'Eval',
+                                      GLib.Variant('(s)', (script,)), None,
+                                      Gio.DBusCallFlags.NONE, 3000, None).unpack()
+            assert ok, state
+            return json.loads(state)
+
+        def click(point, target):
+            before = snapshot()
+            deadline = time.monotonic() + 2
+            move = {'expected': point, 'initial': pointer_target(env), 'attempts': 0}
+            report['pointer_moves'].append(move)
+            ready_target = None
+            while True:
+                capture.pointer(*point)
+                move['attempts'] += 1
+                entry = before[target]
+                move['mapped'] = {name: mapped(entry[name]) for name in ('frame', 'body')}
+                move['observed'] = pointer_target(env)
+                move['expected_target'] = entry['frame']
+                ready = (all(move['mapped'].values()) and move['observed']['point'] == point and
+                         move['observed']['native_target'] == entry['frame'])
+                if ready:
+                    state = move['compositor'] = compositor_state(entry['frame'])
+                    move['mapping_seen'] = move.get('mapping_seen', False) or bool(state and state['mapping'])
+                    ready = state and state['mapped'] and not state['mapping'] and state['scale'] == [1, 1]
+                if ready and ready_target == (entry['frame'], entry['body']):
+                    break
+                ready_target = (entry['frame'], entry['body']) if ready else None
+                assert time.monotonic() < deadline, ('Input not established', move)
+                time.sleep(.01)
+                before = snapshot()
+            capture.button(True)
+            capture.button(False)
+            deadline = time.monotonic() + 2
+            while True:
+                after = snapshot()
+                if after[target]['presses'] > before[target]['presses'] or time.monotonic() >= deadline:
+                    return before, after
+                time.sleep(.02)
+
+        def activate(name):
+            state = snapshot('b' if name == 'preview' else 'n' if name == 'unowned' else 'a')
+            if name == 'unowned':
+                return
+            expected = state['preview' if name == 'preview' else 'main']['frame']
+            deadline = time.monotonic() + 3
+            while True:
+                active = subprocess.check_output(['xprop', '-root', '_NET_ACTIVE_WINDOW'], env=env, text=True)
+                if active.split()[-1] == hex(expected):
+                    return
+                assert time.monotonic() < deadline, ('Fixture activation not acknowledged', active)
+                snapshot()
+                time.sleep(.02)
+
+        def role_case(name, command, owner, passive):
+            state = snapshot(command)
+            deadline = time.monotonic() + 3
+            while True:
+                shadow = state['main-shadow']
+                attached = (shadow['frame'] == state[owner]['frame'] if owner else
+                            shadow['frame'] not in (state['main']['frame'], state['preview']['frame']))
+                region = input_region(env, shadow['body'])
+                if attached and (not region if passive else bool(region)) or time.monotonic() >= deadline:
+                    break
+                state = snapshot()
+            report['cases'].append({'name': name, 'shadow': shadow, 'input_region': region,
+                                    'passed': attached and (not region if passive else bool(region)) and
+                                              shadow['exstyle'] == shadow['expected_exstyle'] and
+                                              not shadow['exstyle'] & 0x20})
+            return state
+
+        try:
+            receive()
+            state = snapshot()
+            for name, owner, passive in [('main-shadow', 'main', True), ('preview-shadow', 'preview', True),
+                                         ('content', 'main', False), ('class-prefix', 'main', False),
+                                         ('unowned', None, False)]:
+                entry = state[name]
+                region = input_region(env, entry['body'])
+                attached = (entry['frame'] == state[owner]['frame'] if owner else
+                            entry['frame'] not in (state['main']['frame'], state['preview']['frame']))
+                report['cases'].append({'name': name + '-input-role', 'state': entry, 'input_region': region,
+                                        'passed': attached and (not region if passive else bool(region)) and
+                                                  entry['exstyle'] == entry['expected_exstyle'] and
+                                                  not entry['exstyle'] & 0x20})
+            for name, body, offset, target in [('main-shadow-click', 'main', (-20, 170), 'backdrop'),
+                                                ('preview-shadow-click', 'preview', (-20, 110), 'backdrop'),
+                                                ('client-click', 'main', (220, 170), 'main'),
+                                                ('content-click', 'content', (60, 30), 'content'),
+                                                ('class-prefix-click', 'class-prefix', (60, 30), 'class-prefix'),
+                                                ('unowned-click', 'unowned', (60, 60), 'unowned')]:
+                x, y, _, _ = native_rect(state[body]['body'])
+                point = [x + offset[0], y + offset[1]]
+                activate(body)
+                click(point, target)  # Allow the first click to activate the private target.
+                before, after = click(point, target)
+                passed = after[target]['presses'] == before[target]['presses'] + 1
+                passed &= all(after[key]['presses'] == before[key]['presses'] for key in before if key != target)
+                report['cases'].append({'name': name, 'point': point, 'target': target,
+                                        'before': before, 'after': after, 'passed': passed})
+            for name, command in [('hide-decoration', 'h'), ('show-decoration', 'v'), ('paint-decoration', 'p')]:
+                role_case(name, command, 'main', True)
+            role_case('change-owner', 'o', 'preview', True)
+            state = role_case('remove-owner', 'u', None, False)
+            x, y, width, height = native_rect(state['main-shadow']['body'])
+            point = [x + 20, y + height // 2]
+            before, after = click(point, 'main-shadow')
+            case = report['cases'][-1]
+            case.update(click_target='main-shadow', before=before, after=after, pointer=pointer_target(env))
+            case['passed'] &= after['main-shadow']['presses'] == before['main-shadow']['presses'] + 1
+            case['passed'] &= all(after[key]['presses'] == before[key]['presses'] for key in before
+                                  if key != 'main-shadow')
+            state = role_case('restore-owner', 'r', 'main', True)
+            activate('main')
+            x, y, width, height = native_rect(state['main']['body'])
+            before, after = click([x - 20, y + height // 2], 'backdrop')
+            case = report['cases'][-1]
+            case.update(click_target='backdrop', before=before, after=after, pointer=pointer_target(env))
+            case['passed'] &= after['backdrop']['presses'] == before['backdrop']['presses'] + 1
+            for name, command, target, passive in [('repeat-show-decoration', 'd', 'main-shadow', True),
+                                                     ('repeat-show-content', 'c', 'content', False)]:
+                state = snapshot(command)
+                stack = child_windows(env, state['main']['frame'])
+                index = stack.index(state[target]['body'])
+                body_index = stack.index(state['main']['body'])
+                entry = state[target]
+                passed = (entry['repeat_shows'] == 2 and entry['repeat_positions'] >= 2 and
+                          entry['rank'] < state['class-prefix']['rank'] and
+                          (index < body_index if passive else index > body_index) and
+                          entry['exstyle'] == entry['expected_exstyle'])
+                report['cases'].append({'name': name, 'state': state, 'native_stack': stack, 'passed': passed})
+        except Exception as error:
+            report['error'] = repr(error)
+        finally:
+            if app.poll() is None:
+                app.stdin.write('q\n'); app.stdin.flush()
+                app.wait(timeout=10)
+            subprocess.run([env['WINESERVER'], '-k'], env=env, check=True)
+            subprocess.run([env['WINESERVER'], '-w'], env=env, check=True, timeout=10)
+            bus.close_sync(None)
+report['passed'] = len(report['cases']) == 19 and 'error' not in report and all(c['passed'] for c in report['cases'])
+(qa / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report))
 raise SystemExit(0 if report['passed'] else 1)

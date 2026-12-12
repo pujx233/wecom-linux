@@ -77,14 +77,17 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
         applied.pop('WECOM_DPI', None)
     stamp = prefix / '.wecom-display-fonts.json'
     before = stamp.stat().st_mtime_ns if stamp.exists() else None
-    revision = (files / 'application-version').read_text().split()[1]
+    runtime = (files / 'application-version').read_text().strip()
+    revision = runtime.split()[1]
     with (qa / (label + '.log')).open('w') as log:
         process = subprocess.Popen([str(files / 'start.sh')], env=applied, stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             assert process.poll() in (None, 0), (label, process.returncode)
-            configured = stamp.exists() and stamp.stat().st_mtime_ns != before
+            # An interrupted font or runtime update also changes mtime. Wait for both revisions.
+            settings = json.loads(stamp.read_text()) if stamp.exists() and stamp.stat().st_mtime_ns != before else {}
+            configured = settings.get('runtime') == runtime and settings.get('fonts')
             application = prefix / '.wecom-application'
             if configured and application.exists() and application.read_text().strip() == revision:
                 main = [window for window in inspect(env) if window['class'] == 'WeChatLogin']

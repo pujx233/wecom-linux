@@ -1,0 +1,168 @@
+diff --git a/dlls/combase/apartment.c b/dlls/combase/apartment.c
+index 85e06a6fd57f..87c4ad4f4dad 100644
+--- a/dlls/combase/apartment.c
++++ b/dlls/combase/apartment.c
+@@ -369,6 +369,7 @@ static struct apartment *apartment_construct(DWORD model)
+     apt->tid = GetCurrentThreadId();
+ 
+     list_init(&apt->proxies);
++    list_init(&apt->deferred_proxies);
+     list_init(&apt->stubmgrs);
+     list_init(&apt->loaded_dlls);
+     list_init(&apt->usage_cookies);
+@@ -495,6 +496,7 @@ void apartment_release(struct apartment *apt)
+         /* no locking is needed for this apartment, because no other thread
+          * can access it at this point */
+ 
++        apartment_release_deferred_proxies(apt);
+         apartment_disconnectproxies(apt);
+ 
+         if (apt->win) DestroyWindow(apt->win);
+@@ -1109,11 +1111,32 @@ struct dispatch_params;
+ 
+ static LRESULT CALLBACK apartment_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+ {
++    struct apartment *apt;
++
+     switch (msg)
+     {
+     case DM_EXECUTERPC:
+         rpc_execute_call((struct dispatch_params *)lParam);
+         return 0;
++    case WM_TIMER:
++        if (wParam != DM_RELEASEPROXIES) return DefWindowProcW(hWnd, msg, wParam, lParam);
++        /* fall through */
++    case DM_RELEASEPROXIES:
++        apt = com_get_current_apt();
++        /* A nested pump may dispatch the post before the sender resumes. Retry
++         * at idle instead of reposting continuously into that same pump. */
++        if ((InSendMessageEx(NULL) & (ISMEX_SEND | ISMEX_REPLIED)) == ISMEX_SEND)
++        {
++            if (msg == DM_RELEASEPROXIES && !SetTimer(hWnd, DM_RELEASEPROXIES, USER_TIMER_MINIMUM, NULL))
++            {
++                if (apt) apt->release_scheduled = FALSE;
++                WARN("Could not schedule proxy release timer\n");
++            }
++            return 0;
++        }
++        if (msg == WM_TIMER) KillTimer(hWnd, DM_RELEASEPROXIES);
++        apartment_release_deferred_proxies(apt);
++        return 0;
+     case DM_HOSTOBJECT:
+         return apartment_hostobject(com_get_current_apt(), (const struct host_object_params *)lParam);
+     default:
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+index 76393650f3a9..39ab65d9f6c8 100644
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -45,6 +45,8 @@ struct apartment
+     OID oidc;                /* object ID counter, starts at 1, zero is invalid OID (CS cs) */
+ 
+     /* STA-only fields */
++    struct list deferred_proxies; /* final releases waiting for a synchronous sender to resume */
++    BOOL release_scheduled;  /* a release message or timer is outstanding on this STA */
+     HWND win;                /* message window (LOCK) */
+     IMessageFilter *filter;  /* message filter (CS cs) */
+     BOOL main;               /* is this a main-threaded-apartment? (RO) */
+@@ -59,6 +61,7 @@ HRESULT open_appidkey_from_clsid(REFCLSID clsid, REGSAM access, HKEY *subkey);
+ /* DCOM messages used by the apartment window (not compatible with native) */
+ #define DM_EXECUTERPC   (WM_USER + 0) /* WPARAM = 0, LPARAM = (struct dispatch_params *) */
+ #define DM_HOSTOBJECT   (WM_USER + 1) /* WPARAM = 0, LPARAM = (struct host_object_params *) */
++#define DM_RELEASEPROXIES (WM_USER + 2)
+ 
+ #define CHARS_IN_GUID 39
+ 
+@@ -116,6 +119,7 @@ HRESULT apartment_createwindowifneeded(struct apartment *apt);
+ void apartment_freeunusedlibraries(struct apartment *apt, DWORD unload_delay);
+ void apartment_global_cleanup(void);
+ OXID apartment_getoxid(const struct apartment *apt);
++void apartment_release_deferred_proxies(struct apartment *apt);
+ HRESULT apartment_disconnectproxies(struct apartment *apt);
+ 
+ /* RpcSs interface */
+diff --git a/dlls/combase/marshal.c b/dlls/combase/marshal.c
+index 6e3d35ce580d..42b06c07cbef 100644
+--- a/dlls/combase/marshal.c
++++ b/dlls/combase/marshal.c
+@@ -1907,6 +1907,28 @@ static LONG proxy_manager_addref_if_alive(struct proxy_manager * This)
+     return new_refs;
+ }
+ 
++static void proxy_manager_free(struct proxy_manager *This)
++{
++    struct list *cursor;
++
++    /* destroy all of the interface proxies */
++    while ((cursor = list_head(&This->interfaces)))
++    {
++        struct ifproxy * ifproxy = LIST_ENTRY(cursor, struct ifproxy, entry);
++        ifproxy_destroy(ifproxy);
++    }
++
++    if (This->remunk) IRemUnknown_Release(This->remunk);
++    CoTaskMemFree(This->oxid_info.psa);
++
++    This->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection(&This->cs);
++
++    CloseHandle(This->remoting_mutex);
++
++    free(This);
++}
++
+ /* destroys a proxy manager, freeing the memory it used.
+  * Note: this function should not be called from a list iteration in the
+  * apartment, due to the fact that it removes itself from the apartment and
+@@ -1935,22 +1957,40 @@ static void proxy_manager_destroy(struct proxy_manager * This)
+         LeaveCriticalSection(&This->parent->cs);
+     }
+ 
+-    /* destroy all of the interface proxies */
+-    while ((cursor = list_head(&This->interfaces)))
++    /* A synchronous sender may own the STA that must service RemRelease.
++     * Detach the dead identity now, but keep its interfaces until the sender can pump RPCs. */
++    if (This->parent && !This->parent->multi_threaded && !(This->sorflags & SORFP_NOLIFETIMEMGMT) &&
++        (InSendMessageEx(NULL) & (ISMEX_SEND | ISMEX_REPLIED)) == ISMEX_SEND &&
++        This->parent == com_get_current_apt() && !This->parent->being_destroyed)
+     {
+-        struct ifproxy * ifproxy = LIST_ENTRY(cursor, struct ifproxy, entry);
+-        ifproxy_destroy(ifproxy);
+-    }
+-
+-    if (This->remunk) IRemUnknown_Release(This->remunk);
+-    CoTaskMemFree(This->oxid_info.psa);
++        struct apartment *apt = This->parent;
+ 
+-    This->cs.DebugInfo->Spare[0] = 0;
+-    DeleteCriticalSection(&This->cs);
++        list_add_tail(&apt->deferred_proxies, &This->entry);
++        if (!apt->release_scheduled)
++        {
++            apt->release_scheduled = TRUE;
++            if (FAILED(apartment_createwindowifneeded(apt)) || !PostMessageW(apt->win, DM_RELEASEPROXIES, 0, 0))
++            {
++                apt->release_scheduled = FALSE;
++                WARN("Could not schedule proxy release\n");
++            }
++        }
++        return;
++    }
++    proxy_manager_free(This);
++}
+ 
+-    CloseHandle(This->remoting_mutex);
++void apartment_release_deferred_proxies(struct apartment *apt)
++{
++    struct list *entry;
+ 
+-    free(This);
++    if (!apt) return;
++    apt->release_scheduled = FALSE;
++    while ((entry = list_head(&apt->deferred_proxies)))
++    {
++        list_remove(entry);
++        proxy_manager_free(LIST_ENTRY(entry, struct proxy_manager, entry));
++    }
+ }
+ 
+ /* finds the proxy manager corresponding to a given OXID and OID that has

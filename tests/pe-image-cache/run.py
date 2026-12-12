@@ -22,12 +22,11 @@ spec.loader.exec_module(common)
 
 class Prefix(common.Prefix):
     def __init__(self, runtime, root, enabled=True, preload=None, failure_stage=None):
-        os.environ['WECOM_SHARED_PE_IMAGE'] = str(int(enabled))
         if failure_stage:
             os.environ['WECOM_QA_CACHE_FAILURE_STAGE'] = failure_stage
         else:
             os.environ.pop('WECOM_QA_CACHE_FAILURE_STAGE', None)
-        super().__init__(runtime, root, True, preload)
+        super().__init__(runtime, root, False, preload, pe=enabled)
 
     def start(self, dll, marker=None, reserve=None, flags=0, main=False):
         tag = f'{self.root.name}:{len(self.clients)}'
@@ -229,12 +228,13 @@ def main():
             main_clients = [prefix.start(fixtures[arch, 'main'], 101, main=True) for _ in range(3)]
             main_cache = prefix.image_cache(main_clients[0])
             assert main_cache and all(prefix.image_cache(c)['inode'] == main_cache['inode'] for c in main_clients)
+            assert main_cache['base'] and all(c['info']['preferred'] == main_cache['base'] for c in main_clients)
             common.cow_test(prefix, main_clients)
             for client in main_clients:
                 prefix.stop(client)
             prefix.wait_gone(main_cache['inode'])
             report['cases'][arch + '_relocations_cow_conflict_identity_crash_lifetime_and_shared_data'] = True
-            report['cases'][arch + '_main_executable_shared_without_changing_base'] = True
+            report['cases'][arch + '_main_executable_cache_matches_loader_base'] = True
             print('PASS ' + arch, flush=True)
         for dll in resource_files:
             client = prefix.start(dll, flags=0x20)

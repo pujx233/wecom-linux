@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise launcher ordering and environment isolation without a desktop or user prefix."""
 import argparse
+import hashlib
 import json
 import mmap
 import os
@@ -8,7 +9,9 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
+from unittest.mock import patch
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -20,19 +23,25 @@ repo = args.repo.resolve(strict=True)
 blocked = ('WINEARCH', 'WINELOADER', 'WINELOADERNOEXEC', 'WINEDLLPATH', 'WINESERVERSOCKET')
 report = []
 
-with tempfile.TemporaryDirectory(prefix='wecom-launcher-test-') as temporary:
+qa = Path(os.environ.get('WECOM_QA_ROOT', repo / '.local-build/launcher-tests'))
+qa.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix='run-', dir=qa) as temporary:
     root = Path(temporary)
+    os.environ['TMPDIR'] = str(root)
     files = root / 'package'
     scripts = files / 'template/wecom-compat/scripts'
     scripts.mkdir(parents=True)
     installed = args.files.resolve(strict=True) if args.files else None
     source_scripts = installed / 'template/wecom-compat/scripts' if installed else repo / 'runtime/compat'
-    for name in ('launch-wecom.sh', 'prepare-startup.py', 'winebth_registry.py', 'select-locale.py'):
+    for name in ('launch-wecom.sh', 'prepare-startup.py', 'prefix_processes.py',
+                 'winebth_registry.py', 'select-locale.py'):
         shutil.copy2(source_scripts / name, scripts / name)
+    (scripts / 'prepare-startup.py').rename(scripts / 'prepare-startup-real.py')
+    (scripts / 'prepare-startup.py').write_text("import json, os, pathlib, runpy, sys\n"
+        "with open(os.environ['TEST_PREPARES'], 'a') as output: output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "runpy.run_path(str(pathlib.Path(__file__).with_name('prepare-startup-real.py')), run_name='__main__')\n")
     (scripts / 'ibus-xim.py').write_text("import os, sys\nos.environ['TEST_XIM_LAUNCH'] = '1'\n"
                                          "os.execvp(sys.argv[1], sys.argv[1:])\n")
-    subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(scripts / 'ime-bridge.so')],
-                   input='void launcher_test_bridge(void) {}\n', text=True, check=True)
     (scripts.parent / 'configs').mkdir()
     (scripts.parent / 'configs/dll-overrides.txt').write_text('')
     for name in ('fonts-install.reg', 'fonts-replacements.reg'):
@@ -60,6 +69,7 @@ with tempfile.TemporaryDirectory(prefix='wecom-launcher-test-') as temporary:
         path.write_bytes(b'test runtime')
     (files / 'wine/bin').mkdir(parents=True)
     (files / 'application-version').write_text('5.0.test test-revision\n')
+    (files / 'wine-version').write_text('11.20\n')
     app = Path('drive_c/Program Files (x86)/WXWork/WXWork.exe')
     (files / 'template' / app).parent.mkdir(parents=True)
     (files / 'template' / app).write_bytes(b'new application')
@@ -74,12 +84,17 @@ prefix = pathlib.Path(os.environ['WINEPREFIX'])
 blocked = ('WINEARCH', 'WINELOADER', 'WINELOADERNOEXEC', 'WINEDLLPATH', 'WINESERVERSOCKET')
 dirty = {key: os.environ[key] for key in blocked if key in os.environ}
 assert not dirty, dirty
+registry_import = None
+if sys.argv[1:3] == ['reg', 'import']:
+    raw = pathlib.Path(sys.argv[3]).read_bytes()
+    if raw.startswith(b'\\xff\\xfe'): registry_import = raw.decode('utf-16')
 with open(os.environ['TEST_CALLS'], 'a') as output:
     output.write(json.dumps({'program': pathlib.Path(sys.argv[0]).name, 'args': sys.argv[1:],
                             'cef_cache': os.environ.get('WECOM_SHARED_CEF_IMAGE'),
                             'pe_cache': os.environ.get('WECOM_SHARED_PE_IMAGE'),
-                            'ime_bridge': os.environ.get('WECOM_IME_FIX'),
-                            'mail_preload': os.environ.get('WECOM_MAIL_PRELOAD'),
+                            'dll_overrides': os.environ.get('WINEDLLOVERRIDES'),
+                            'registry_import': registry_import,
+                            'startup_prepared': os.environ.get('WECOM_STARTUP_PREPARED'),
                             'private_xim': os.environ.get('TEST_XIM_LAUNCH'),
                             'frame': os.environ.get('WINE_X11_OWNED_FRAME'),
                             'preload': os.environ.get('LD_PRELOAD'),
@@ -89,6 +104,10 @@ with open(os.environ['TEST_CALLS'], 'a') as output:
                                             'WXWORK-TBS-HELPER-LOCK').exists()}) + '\\n')
 if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_SERVER_ERROR'):
     sys.exit(int(os.environ['TEST_SERVER_ERROR']))
+if sys.argv[1:3] == ['reg', 'import'] and os.environ.get('TEST_CONFIGURE_ERROR'):
+    sys.exit(38)
+if sys.argv[1:3] == ['reg', 'add'] and os.environ.get('TEST_ADD_ERROR'):
+    sys.exit(38)
 if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY') == '1':
     stopped = prefix / '.mock-server-stopped'
     if sys.argv[1:] == ['-k']:
@@ -97,14 +116,6 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
         stopped.touch()
     elif not stopped.exists():
         sys.exit(124)
-if (sys.argv[1:3] == ['reg', 'add'] and os.environ.get('TEST_REG_FAIL_IMAGE') and
-        sys.argv[3].endswith('\\\\' + os.environ['TEST_REG_FAIL_IMAGE'])):
-    sys.exit(37)
-if sys.argv[1:3] == ['reg', 'query']:
-    value = os.environ.get('TEST_MEETING_DPI')
-    if not value:
-        sys.exit(1)
-    print('    dpiAwareness    REG_DWORD    ' + value + '\\r')
 ''')
         executable.chmod(0o755)
 
@@ -114,17 +125,21 @@ if sys.argv[1:3] == ['reg', 'query']:
     subprocess.run(['cc', '-x', 'c', '-', '-o', str(server)],
                    input='#include <unistd.h>\nint main(void) { sleep(30); }\n', text=True, check=True)
 
-    def run_case(name, mode, busy=False, failed_image=None, server_error=None, background=False,
+    def run_case(name, mode, busy=False, server_error=None, background=False,
                  linked_prefix=False, cef_cache=None, pe_cache=None, cef_ime=None, owned_frame=None,
-                 legacy_ime=None, session='wayland', desktop='ubuntu:GNOME', xim='@im=ibus', busy_image='WXWork.exe',
+                 session='wayland', desktop='ubuntu:GNOME', xim='@im=ibus', busy_image='WXWork.exe',
                  meeting_dpi=None, incomplete=False, invalid_locale=False, missing_locale=False, bare_prefix=False,
-                 mail_preload=None):
+                 old_package=False, configure_error=False, old_rich=None, configured=False,
+                 font_state_current=False, missing_private=None,
+                 background_image=r'C:\windows\system32\explorer.exe'):
         data = root / name
         prefix = data / 'wecom/prefix'
         (prefix / app).parent.mkdir(parents=True)
         (prefix / app).write_bytes(b'old application')
         if not incomplete:
             (prefix / 'system.reg').touch()
+        if busy and not old_package:
+            (prefix / '.wecom-application').write_text('test-revision\n')
         (prefix / 'user.reg').write_text('[Control Panel\\\\Desktop]\n"LogPixels"=dword:00000060\n\n'
                                          '[Software\\\\Wine\\\\Fonts]\n"LogPixels"=dword:00000060\n')
         for directory in ('system32', 'syswow64'):
@@ -148,9 +163,6 @@ if sys.argv[1:3] == ['reg', 'query']:
         env = {key: value for key, value in os.environ.items() if key not in blocked}
         env.pop('WECOM_SHARED_CEF_IMAGE', None)
         env.pop('WECOM_SHARED_PE_IMAGE', None)
-        env.pop('WECOM_MAIL_PRELOAD', None)
-        if mail_preload is not None:
-            env['WECOM_MAIL_PRELOAD'] = mail_preload
         for key in ('WECOM_CEF_IME_FIX', 'WECOM_IME_FIX', 'WINE_X11_OWNED_FRAME'):
             env.pop(key, None)
         env.pop('LD_PRELOAD', None)
@@ -166,8 +178,6 @@ if sys.argv[1:3] == ['reg', 'query']:
             env['LOCPATH'] = str(empty)
         if cef_ime is not None:
             env['WECOM_CEF_IME_FIX'] = cef_ime
-        if legacy_ime is not None:
-            env['WECOM_IME_FIX'] = legacy_ime
         if owned_frame is not None:
             env['WINE_X11_OWNED_FRAME'] = owned_frame
         if cef_cache is not None:
@@ -177,43 +187,107 @@ if sys.argv[1:3] == ['reg', 'query']:
         if not args.clean_env:
             env.update({key: 'inherited-invalid-value' for key in blocked})
         env.update(WECOM_PREFIX=str(prefix), WINEPREFIX=str(prefix), XDG_DATA_HOME=str(data),
-                   WECOM_TITLEBAR_FIX='0', WECOM_VPROT_FIX='0',
-                   WECOM_WINE_BIN=str(files / 'wine/bin/wine'), TEST_CALLS=str(calls),
-                   TEST_REG_FAIL_IMAGE=failed_image or '', TEST_MEETING_DPI=meeting_dpi or '', WECOM_DPI='96',
+                   WECOM_WINE_BIN=str(files / 'wine/bin/wine'),
+                   WECOM_WINESERVER=str(files / 'wine/bin/wineserver'), TEST_CALLS=str(calls),
+                   TEST_PREPARES=str(data / 'prepares.jsonl'), WECOM_DPI='96',
                    TEST_SERVER_ERROR=str(server_error) if server_error else '')
+        env['TEST_CONFIGURE_ERROR'] = '1' if configure_error else ''
+        env.pop('WECOM_STARTUP_PREPARED', None)
+        env.pop('WECOM_REUSE_DESKTOP', None)
+        def setting(path, key, value_name, value):
+            section = key.replace('\\', '\\\\')
+            with path.open('a') as output:
+                output.write('\n[' + section + ']\n"' + value_name + '"=dword:' + f'{value:08x}' + '\n')
+        image_options = r'Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+        if meeting_dpi is not None:
+            setting(prefix / 'system.reg', image_options + r'\wwmapp.exe', 'dpiAwareness', int(meeting_dpi, 16))
+        if old_rich is not None:
+            setting(prefix / 'user.reg', r'Software\Wine\AppDefaults\WXWork.exe\RichEdit', 'DuiLibIMEContext', old_rich)
+        if configured:
+            setting(prefix / 'user.reg', r'Software\Wine\X11 Driver', 'TrackDesktopDpi', 0)
+            for image, key, value in [('WeMail.exe', 'dpiAwareness', 1), ('FlutterPlugins.exe', 'dpiAwareness', 1),
+                                      ('wwmapp.exe', 'wineInitialThreadDpiAwareness', 3)]:
+                setting(prefix / 'system.reg', image_options + '\\' + image, key, value)
+        stamp_path = prefix / '.wecom-display-fonts.json'
+        if configured or font_state_current:
+            language = subprocess.check_output(['python3', str(scripts / 'select-locale.py')], env=env, text=True).strip()
+            revision = hashlib.sha256((files / 'application-version').read_bytes() + b'REGEDIT4\nREGEDIT4\n').hexdigest()
+            destination = prefix / 'drive_c/windows/Fonts'
+            destination.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fonts / 'test.ttf', destination / 'test.ttf')
+            stamp_path.write_text(json.dumps({'dpi':96, 'manual':True, 'fonts':revision, 'locale':language,
+                                              'runtime':(files / 'application-version').read_text().strip()}))
+        original_stamp = stamp_path.read_bytes() if stamp_path.exists() else None
+        original_user_registry = (prefix / 'user.reg').read_bytes()
+        if missing_private:
+            env.pop(missing_private)
         old_file = (prefix / app).open('rb')
         old_mapping = mmap.mmap(old_file.fileno(), 0, access=mmap.ACCESS_READ)
         running = None
         if busy or background:
-            image = r'C:\windows\system32\explorer.exe' if background else busy_image
+            image = background_image if background else busy_image
             running = subprocess.Popen([image], executable=str(server), env=env)
             env['TEST_BUSY'] = '1'
             if background:
                 env['TEST_SERVICE_PID'] = str(running.pid)
         try:
-            if mode == 'arch':
-                env.pop('WECOM_EMBEDDED_UI_DPI_FIX', None)
+            if mode == 'direct':
                 command = scripts / 'launch-wecom.sh'
             else:
                 command = files / ('start.sh' if mode == 'upgrade' else 'launch.sh')
             result = subprocess.run(['bash', str(command)], env=env, capture_output=True, timeout=10)
-            expected = server_error or (37 if failed_image else 0)
+            expected = server_error or (1 if missing_private else 0)
             if incomplete and busy:
                 expected = 124
+            elif busy and old_package:
+                expected = 1
+            elif configure_error:
+                expected = 1
             assert result.returncode == expected, (name, result.returncode, result.stderr,
                                                    (files / 'logs/launch.log').read_text()
                                                    if (files / 'logs/launch.log').exists() else '')
-            events = [json.loads(line) for line in calls.read_text().splitlines()]
-            if mode != 'arch':
+            events = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            prepares = data / 'prepares.jsonl'
+            prepare_count = len(prepares.read_text().splitlines()) if prepares.exists() else 0
+            assert prepare_count == (0 if missing_private or server_error or busy and (old_package or incomplete) else 1), (name, prepare_count)
+            if missing_private:
+                assert not events and missing_private.encode() in result.stderr, (name, events, result.stderr)
+                report.append({'case':name,'passed':True,'exit_code':result.returncode,'prepare_count':0})
+                return
+            if mode != 'direct':
                 assert all(event['cef_cache'] == (cef_cache or '1') for event in events), events
                 assert all(event['pe_cache'] == (pe_cache or '1') for event in events), events
             wine = [event for event in events if event['program'] == 'wine']
+            boots = [event for event in wine if event['args'][0] == 'wineboot']
+            assert len(boots) == int(incomplete and not busy and not server_error), events
+            if boots:
+                assert boots[0]['args'] == ['wineboot', '--init'], boots
+                assert boots[0]['dll_overrides'] == 'mscoree,mshtml,winemenubuilder=', boots
+                assert not boots[0]['lock_exists'], boots
+                assert wine[0] == boots[0], wine
+            wine = [event for event in wine if event['args'][0] != 'wineboot']
             launches = [event for event in wine if event['args'][0] != 'reg']
             assert len(launches) == (0 if expected else 1), events
+            if configure_error:
+                assert wine and not launches, events
+                assert not (prefix / '.wecom-application').exists(), name
+                if original_stamp:
+                    expected_stamp = json.loads(original_stamp)
+                    del expected_stamp['runtime']  # Missing private modules had to be replaced.
+                    assert json.loads(stamp_path.read_bytes()) == expected_stamp, name
+                else:
+                    assert not stamp_path.exists(), name
+                assert (prefix / app).read_bytes() == b'old application', name
+                report.append({'case': name, 'passed': True, 'exit_code': result.returncode})
+                return
+            if busy and old_package:
+                assert not wine and running.poll() is None, name
+                assert (prefix / app).read_bytes() == b'old application', name
+                assert lock.read_bytes() == original, name
+                report.append({'case': name, 'passed': True, 'exit_code': result.returncode})
+                return
             if launches:
                 launch = launches[0]
-                expected_mail_preload = '1' if mail_preload == '0' and mode != 'arch' else mail_preload
-                assert launch['mail_preload'] == expected_mail_preload, (name, launch)
                 language = launch['locale']
                 assert language['LANG'] == language['LC_CTYPE'] == language['LC_MESSAGES'], language
                 assert language['LC_ALL'] is None, language
@@ -227,16 +301,16 @@ if sys.argv[1:3] == ['reg', 'query']:
                 if mode == 'upgrade' and not busy:
                     stamp = json.loads((prefix / '.wecom-display-fonts.json').read_text())
                     assert stamp['locale'] == language['LC_CTYPE'], stamp
-                named = (mode != 'arch' and session == 'wayland' and 'GNOME' in desktop.split(':')
+                named = (mode != 'direct' and session == 'wayland' and 'GNOME' in desktop.split(':')
                          and xim == '@im=ibus' and os.access('/usr/libexec/ibus-x11', os.X_OK))
                 assert bool(launch['private_xim']) == named, (name, launch)
                 assert all(not event['private_xim'] for event in events if event is not launch), (name, events)
-                native_ime = (cef_ime if cef_ime is not None else '0' if mode == 'arch' else '1') == '1'
+                native_ime = (cef_ime if cef_ime is not None else '1') == '1'
                 feature = '--disable-features=TSFImeSupport'
                 assert (feature in launch['args']) == native_ime, (name, launch)
                 reuse_desktop = mode == 'upgrade' and busy and busy_image == 'WXWork.exe'
-                use_explorer = (mode != 'arch' or owned_frame == '1') and not reuse_desktop
-                if mode != 'arch':
+                use_explorer = not reuse_desktop
+                if mode != 'direct':
                     assert launch['frame'] == '1', (name, launch)
                 if use_explorer:
                     assert launch['args'][:2] == ['explorer.exe', '/desktop'], (name, launch)
@@ -245,12 +319,9 @@ if sys.argv[1:3] == ['reg', 'query']:
                 assert launch['args'].count(feature) == int(native_ime), (name, launch)
                 if native_ime:
                     assert launch['args'][-1] == feature, (name, launch)
-                bridge = (legacy_ime if legacy_ime is not None else '1' if mode == 'arch' else '0') != '0'
-                assert bool(launch['preload']) == (bridge and not native_ime), (name, launch)
-                if launch['preload']:
-                    assert launch['preload'] == str(scripts / 'ime-bridge.so'), (name, launch)
-                if mode != 'arch' and legacy_ime is None:
-                    assert launch['ime_bridge'] == '0', (name, launch)
+                assert launch['preload'] is None, (name, launch)
+                if mode == 'upgrade' and not busy:
+                    assert launch['startup_prepared'] == '1', (name, launch)
             assert old_mapping[:] == b'old application', (name, 'updated an existing file mapping')
             if incomplete:
                 assert (prefix / 'user.reg').read_bytes() == original_user_registry
@@ -271,7 +342,7 @@ if sys.argv[1:3] == ['reg', 'query']:
                 assert not list(prefix.glob('setup-backups/startup-lock-*')), name
                 if mode == 'upgrade':
                     assert len(wine) == 1 and (prefix / app).read_bytes() == b'old application', name
-                    assert not (prefix / '.wecom-application').exists(), name
+                    assert (prefix / '.wecom-application').read_text().strip() == 'test-revision', name
                     assert running.poll() is None, name
             else:
                 assert not lock.exists(), (name, events)
@@ -283,33 +354,27 @@ if sys.argv[1:3] == ['reg', 'query']:
                     assert (prefix / '.wecom-application').read_text().strip() == 'test-revision', name
                     assert (profile / backup / 'base.ini').read_text() == 'new', name
             registry = [event for event in wine if event['args'][0] == 'reg']
-            dpi_registry = [event for event in registry if 'dpiAwareness' in event['args'] or
-                            'Image File Execution Options\\' in event['args'][2]]
-            if mode == 'arch' or busy and mode == 'upgrade':
+            batches = [event['registry_import'] for event in registry if event['registry_import'] is not None]
+            if mode != 'upgrade' or busy:
                 assert not registry, events
-            elif wine:
-                image_options = (r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
-                                 + '\\')
-                images = ('WeMail.exe', 'FlutterPlugins.exe', 'wwmapp.exe')
-                if failed_image:
-                    images = images[:images.index(failed_image) + 1]
-                    assert wine == registry, events  # Failed configuration must not launch the client.
-                init = 'wineInitialThreadDpiAwareness'
-                expected_calls = [['reg', 'add', image_options + image, '/v',
-                                   init if image == 'wwmapp.exe' else 'dpiAwareness',
-                                   '/t', 'REG_DWORD', '/d', '3' if image == 'wwmapp.exe' else '1', '/f', '/reg:32']
-                                  for image in images]
-                if not failed_image:
-                    options = image_options + 'wwmapp.exe'
-                    expected_calls.append(['reg', 'query', options, '/v', 'dpiAwareness', '/reg:32'])
-                    if meeting_dpi == '0x0':
-                        expected_calls.append(['reg', 'delete', options, '/v', 'dpiAwareness', '/f', '/reg:32'])
-                assert [event['args'] for event in dpi_registry] == expected_calls, events
+            else:
+                assert len(batches) == int(not configured), (name, batches)
+                if batches:
+                    batch = batches[0]
+                    image_key = r'HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+                    assert 'Wow6432Node' not in batch, (name, batch)
+                    for image, value_name, value in [('WeMail.exe', 'dpiAwareness', 1),
+                                                      ('FlutterPlugins.exe', 'dpiAwareness', 1),
+                                                      ('wwmapp.exe', 'wineInitialThreadDpiAwareness', 3)]:
+                        expected_value = f'[{image_key}\\{image}]\n"{value_name}"=dword:{value:08x}'
+                        assert expected_value in batch, (name, expected_value, batch)
+                    assert ('"dpiAwareness"=-' in batch) == (meeting_dpi == '0x0'), (name, batch)
+                    assert ('"DuiLibIMEContext"=-' in batch) == (old_rich is not None), (name, batch)
+                imports = [event for event in registry if event['args'][1] == 'import']
+                assert len(imports) == (0 if configured else 1 if font_state_current else 3), (name, imports)
                 assert wine[:len(registry)] == registry, events
-                if mode != 'upgrade':
-                    assert registry == dpi_registry, events
-            report.append({'case': name, 'passed': True, 'wine_calls': len(wine),
-                           'dpi_registry_calls': len(dpi_registry), 'exit_code': result.returncode,
+            report.append({'case': name, 'passed': True, 'wine_calls': len(wine), 'wineboot_calls': len(boots),
+                           'configuration_batches': len(batches), 'prepare_count':prepare_count, 'exit_code': result.returncode,
                            'locale': launches[0]['locale'] if launches else None})
         finally:
             old_mapping.close()
@@ -319,38 +384,126 @@ if sys.argv[1:3] == ['reg', 'query']:
                 running.wait(timeout=5)
 
     run_case('ubuntu-idle', 'ubuntu')
-    run_case('ubuntu-mail-preload-unknown-image', 'ubuntu', mail_preload='0')
     run_case('ubuntu-fcitx', 'ubuntu', xim='@im=fcitx')
     run_case('ubuntu-x11', 'ubuntu', session='x11')
     run_case('kde-wayland', 'ubuntu', desktop='KDE')
     run_case('ubuntu-busy', 'ubuntu', busy=True)
     run_case('upgrade-idle', 'upgrade')
+    run_case('upgrade-package-busy', 'upgrade', busy=True, old_package=True)
+    run_case('upgrade-configuration-failure', 'upgrade', configure_error=True)
     run_case('upgrade-prefix-without-compat-or-mail', 'upgrade', bare_prefix=True)
     run_case('upgrade-cef-cache-disabled', 'upgrade', cef_cache='0')
     run_case('upgrade-pe-cache-disabled', 'upgrade', pe_cache='0')
     run_case('upgrade-busy', 'upgrade', busy=True)
     run_case('upgrade-other-client', 'upgrade', busy=True, busy_image='WeMail.exe')
     run_case('upgrade-background', 'upgrade', background=True)
+    run_case('upgrade-previous-package-helper', 'upgrade', background=True,
+             background_image='titlebar-managed.exe')
     run_case('upgrade-busy-linked-prefix', 'upgrade', busy=True, linked_prefix=True)
     run_case('incomplete-prefix', 'upgrade', incomplete=True)
     run_case('incomplete-linked-prefix', 'upgrade', incomplete=True, linked_prefix=True)
     run_case('incomplete-busy-prefix', 'upgrade', incomplete=True, busy=True)
     run_case('upgrade-server-error', 'upgrade', server_error=2)
-    run_case('arch-idle', 'arch')
+    run_case('direct-idle', 'direct')
     run_case('upgrade-invalid-locale', 'upgrade', invalid_locale=True)
-    run_case('arch-invalid-locale', 'arch', invalid_locale=True)
+    run_case('direct-invalid-locale', 'direct', invalid_locale=True)
     run_case('upgrade-no-chinese-locale', 'upgrade', missing_locale=True)
-    run_case('arch-no-chinese-locale', 'arch', missing_locale=True)
+    run_case('direct-no-chinese-locale', 'direct', missing_locale=True)
     run_case('ubuntu-cef-ime-disabled', 'ubuntu', cef_ime='0')
-    run_case('arch-cef-ime-opt-in', 'arch', cef_ime='1')
-    run_case('arch-frame-cef-ime-opt-in', 'arch', cef_ime='1', owned_frame='1')
-    run_case('ubuntu-native-with-old-bridge-setting', 'ubuntu', legacy_ime='1')
-    run_case('ubuntu-explicit-legacy-ime', 'ubuntu', cef_ime='0', legacy_ime='1')
-    run_case('arch-native-with-old-bridge-setting', 'arch', cef_ime='1', legacy_ime='1')
-    run_case('ubuntu-mail-dpi-failure', 'ubuntu', failed_image='WeMail.exe')
-    run_case('ubuntu-flutter-dpi-failure', 'ubuntu', failed_image='FlutterPlugins.exe')
-    run_case('ubuntu-meeting-dpi-failure', 'ubuntu', failed_image='wwmapp.exe')
+    run_case('direct-cef-ime-opt-in', 'direct', cef_ime='1')
+    run_case('direct-frame-cef-ime-opt-in', 'direct', cef_ime='1', owned_frame='1')
     run_case('upgrade-legacy-meeting-dpi', 'upgrade', meeting_dpi='0x0')
     run_case('upgrade-configured-meeting-dpi', 'upgrade', meeting_dpi='0x2')
+    run_case('upgrade-old-rich-edit-on', 'upgrade', old_rich=1)
+    run_case('upgrade-old-rich-edit-off', 'upgrade', old_rich=0)
+    run_case('upgrade-already-configured', 'upgrade', configured=True)
+    run_case('upgrade-batch-import-failure', 'upgrade', font_state_current=True, configure_error=True)
+    run_case('direct-missing-private-wine', 'direct', missing_private='WECOM_WINE_BIN')
+    run_case('direct-missing-private-server', 'direct', missing_private='WECOM_WINESERVER')
+
+    modules = json.loads(manifest.read_text())
+    first, second = list(dict.fromkeys(modules.values()))[:2]
+    first_target = next(t for t, src in modules.items() if src == first)
+    replacement = root / 'replacement'
+    shutil.copytree(files, replacement)
+    (replacement / 'application-version').write_text('5.0.test changed-revision\n')
+    (replacement / 'template' / app).write_bytes(b'changed application')
+    (replacement / first).write_bytes(b'changed runtime')
+
+    def interrupted_update(failure, retry):
+        name = 'upgrade-' + failure + ('-retry' if retry else '-rollback')
+        data = root / name
+        prefix = data / 'wecom/prefix'
+        shutil.copytree(files / 'template', prefix)
+        (prefix / 'user.reg').write_text('[Control Panel\\\\Desktop]\n"LogPixels"=dword:00000090\n')
+        env = os.environ | dict(XDG_DATA_HOME=str(data), TEST_CALLS=str(data / 'calls'),
+                                TEST_PREPARES=str(data / 'prepares'))
+        env.pop('WECOM_DPI', None)
+
+        def launch(package, **options):
+            return subprocess.run(['bash', package / 'start.sh'], env=env | options, capture_output=True, timeout=12)
+
+        initial = launch(files)
+        assert initial.returncode == 0, initial.stderr
+        marker = prefix / '.wecom-application'
+        settings = prefix / '.wecom-display-fonts.json'
+        if failure == 'reg-add':
+            failed = launch(replacement, TEST_ADD_ERROR='1')
+            assert failed.returncode == 38 and not marker.exists(), failed.stderr
+            assert (prefix / app).read_bytes() == b'changed application'
+        else:
+            (replacement / second).unlink()
+            failed = launch(replacement)
+            assert failed.returncode and b'FileNotFoundError' in failed.stderr, failed.stderr
+            shutil.copy2(files / second, replacement / second)
+        assert (prefix / first_target).read_bytes() == b'changed runtime'
+        stamp = json.loads(settings.read_text())
+        assert 'runtime' not in stamp and stamp['manual'] and stamp['dpi'] == 144, stamp
+        selected = replacement if retry else files
+        recovered = launch(selected)
+        assert recovered.returncode == 0, recovered.stderr
+        assert (prefix / app).read_bytes() == (selected / 'template' / app).read_bytes()
+        assert (prefix / first_target).read_bytes() == (selected / first).read_bytes()
+        revision = (selected / 'application-version').read_text().strip()
+        assert marker.read_text().strip() == revision.split()[1]
+        assert json.loads(settings.read_text())['runtime'] == revision
+        report.append({'case': name, 'passed': True})
+
+    for failure in ('reg-add', 'second-dll'):
+        for retry in (False, True):
+            interrupted_update(failure, retry)
+
+    sys.path.insert(0, str(scripts))
+    from prefix_processes import State, prefix_state, wait_idle
+
+    proc = root / 'proc'
+    process = proc / '1234'
+    process.mkdir(parents=True)
+    (process / 'exe').symlink_to(root / 'wine64-preloader (deleted)')
+    (process / 'comm').write_text('WXWork.exe\n')
+    (process / 'environ').write_bytes(os.fsencode(f'WINEPREFIX={root}') + b'\0')
+    (process / 'cmdline').write_bytes(b'WXWork.exe\0')
+    assert prefix_state(root, proc) == State.WECOM
+    assert prefix_state(files, proc) == State.IDLE
+    with patch.object(Path, 'read_bytes', side_effect=PermissionError()), \
+            patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 124)) as calls:
+        assert wait_idle(root, server, proc) == 2
+        assert [call.args[0][-1] for call in calls.call_args_list] == ['-w']
+    report.append({'case': 'unreadable-wine-environment', 'passed': True})
+    with patch.object(Path, 'read_bytes', side_effect=ProcessLookupError()):
+        assert prefix_state(root, proc) == State.IDLE
+    report.append({'case': 'client-exited-during-inspection', 'passed': True})
+    prepare = runpy.run_path(str(scripts / 'prepare-startup-real.py'))['prepare']
+    lock = root / 'drive_c/ProgramData/boost_interprocess/late/WXWORK-TBS-HELPER-LOCK'
+    lock.parent.mkdir(parents=True)
+    lock.write_bytes(bytes(12))
+    try:
+        prepare(root, proc, require_idle=True)
+    except SystemExit as error:
+        assert 'active' in str(error)
+    else:
+        raise AssertionError('Setup continued after a client appeared')
+    assert lock.read_bytes() == bytes(12)
+    report.append({'case': 'client-arrived-before-repair', 'passed': True})
 
 print(json.dumps({'passed': True, 'host_desktop_used': False, 'cases': report}, indent=2))

@@ -1,43 +1,85 @@
 # Wine 11.20 补丁说明
 
-本目录维护企业微信私有 Wine 11.20 运行库的构建脚本与累计补丁（当前对应 `5.0.13.8035-8~rc12`，GDI ABI 112，wineserver 协议 964）。
+私有 Wine 的对外版本为 11.20。[源码基线](base-revision)固定在上游 [a2dbe4e6354d](https://github.com/wine-mirror/wine/commit/a2dbe4e6354dfa797077a08d9674ddd274530a98)。
+该提交同时对应上游 `wine-12.0-rc2` 标签。私有构建只保留产品要求的版本字符串。
+[构建清单](../../packaging/release.json)分别记录原始源码、应用私有补丁后的 Git tree 和运行库指纹。
 
-- 正式构建仅应用累计补丁 `wine-11.20-x11-popups.patch`（88 个文件段，零 fuzz、零偏移）。
-- `server-signed-dpi.patch` 与 `win32u-dpi-message.patch` 为已并入累计补丁的独立补丁文件，供上游提交审阅。
-- 详细机制与设计权衡见 [设计说明](../../docs/design-notes.md)，组件指纹见 [release.json](../../packaging/release.json)，验证摘要见 [validation.json](../../packaging/validation.json)。
+## 补丁分工
 
-## 子系统改动概览
+[顺序清单](series.txt)分为 12 组，同一文件只出现在其中一组。[累计补丁](wine-11.20-x11-popups.patch)从该清单生成。
 
-### 1. 窗口合成与状态管理（`winex11.drv` / `win32u` / `server`）
-- **共享原生外框**：将主窗与附属层（`PerryShadowWnd`、`TitleBarWindow`）合并到单个 ARGB 原生外框，统一通过 XComposite/XRender/XDamage/Shape 合成，并将几何确认、像素上传与 XSync 完成计数纳入同一绘制事务。
-- **四角缩放路由**：对配置的外框开放四角命中区域，命中码复用硬件鼠标消息标志位，保持服务端协议 964。
-- **绘制切换与子窗提交**：嵌套子窗通过 `GA_ROOT` 通知顶层外框重合成；直接绘制与内存表面切换时保留有效像素；resize/Expose 时直接提交完整合成缓冲。
-- **状态同步**：区分工作区 `IconicState` 与真实 `_NET_WM_STATE_HIDDEN`；修复首次最大化还原尺寸、锁屏恢复工作区、非受管弹窗焦点保留、全屏显示器约束及 96 DPI 奇数尺寸菜单震荡。
+| 组号 | 维护范围 |
+| --- | --- |
+| 0001 至 0004 | 构建和驱动接口、输入法、桌面集成、托盘 |
+| 0005 至 0008 | PE 与 CEF 缓存、设备和会议、STA 代理释放、消息分发 |
+| 0009 至 0012 | DPI 与位置事务、表面与绘制、宿主事件、X11 窗口状态与共享外框 |
 
-### 2. 输入法与 XIM（`winex11.drv` / `win32u` / `imm32` / `msftedit` / 私有 `libX11`）
-- **跨进程组合输入**：将外层原生 XIC 的 UTF-16 组合输入转发至同 `GA_ROOT` 外进程子窗（支持 CEF 107 IMM32 模式），候选锚点回到 XIC 线程更新；`win32u` 优先读取当前 HIMC 的显式 `CANDIDATEFORM`。
-- **生命周期与重连**：每 XIC 独立维护缓冲与引用计数；改为监听各自显示连接的 `XIM_SERVERS` 属性重连，避免跨线程调用 Xlib；排空 Xlib 内部已缓存事件防止消息泵停顿。
-- **同窗 RichEdit 串词**：`msftedit` 在开启 `DuiLibIMEContext=1` 时通过 COM 聚合启用 DuiLib 导出的 `SetFixRichEditImeContext`；配套私有 `libX11`（`patches/xlib/`）在同步 XIM 请求返回前及时派发排队回调。
+RichEdit 沿用上游标准转发。装配时仍提供干净的 `msftedit.dll`，启动时清除旧的 `DuiLibIMEContext` 配置。
+宿主在 DPI 请求期间保留旧 drawable 时，外框回执层执行一次相邻宽度再返回目标尺寸的 workaround，
+通过现有 frame sync 保持呈现；中间尺寸不进入 Win32 几何更新。
+实际分配到达目标或宿主确认最终约束尺寸后结束该请求，新的 DPI 变化重新排队。
+任务栏提醒使用窗口管理器管理的外框，附属窗口复用 owner 的提醒目标。
+`FLASHW_TRAY` 同时设置 `XUrgencyHint` 和 `_NET_WM_STATE_DEMANDS_ATTENTION`。
+只闪标题栏的请求保留在 Win32 非客户区。停止或重新激活时清除紧急标志。
+独立浮窗发布自身的同步计数器。最大化窗口隐藏后原位重显时保留全屏标志和几何归属。
 
-### 3. 文件对话框、剪贴板与托盘通知（`comdlg32` / `shell32` / `ole32` / `winex11.drv`）
-- **文件接口**：接入 `org.freedesktop.portal.FileChooser` 与默认文件管理器定位；当调用方请求 `IShellBrowser` 或使用旧式接口时自动回退 Wine 窗口；修复保存目录导航与手输路径选择契约。
-- **剪贴板**：支持文件 URI 粘贴，修复 OLE `CF_BITMAP` 多介质选择与 32/64 位 `Ole Private Data` 跨架构解码。
-- **托盘与通知**：原生实现 D-Bus `StatusNotifierItem` 与 `org.freedesktop.Notifications`，修复空图标黑块，菜单文案按 `LC_MESSAGES` 切换中英文。
+跨进程同步销毁子窗口时，单线程单元先摘除引用归零的代理，再由本线程的 COM 消息窗完成远端释放。
+嵌套消息循环仍在同步调用内时，等线程退出该调用再释放。队列与消息投递状态分开维护。
+创建消息窗、投递消息或设置计时器失败时，下一个代理入队会重新投递。单元退出时清理剩余代理。
+驱动内部消息独立于普通输入的线程顺序，避免其他线程持有的输入使当前等待持续空转。
+光标提交继续由桌面已有的串行机制管理。
 
-### 4. 会议、设备与共享内存缓存（`slwga` / `user32` / `qcap` / `winebth` / `mountmgr` / `server`）
-- 32 位 `ntdll/loader.c` 在用户启用实验开关时跳过指定版本的 WeMail 预加载入口。入口校验和页保护准备按整组进行。
-- 新增双架构内建 `slwga.dll`（导出 `SLIsGenuineLocal`）；修复 `qcap` 32 位摄像头枚举崩溃、`winebth` 名称缓存泄漏、重复 PnP/UDisks 通知及负坐标 DPI 缩放溢出。
-- `user32` 支持 IFEO `wineInitialThreadDpiAwareness` 提早设置会议初始化线程 DPI；`win32u` 补齐 `WM_DPICHANGED` 跨进程矩形封送。
-- `server/mapping.c` 为 `libcef.dll` 及未页对齐只读 PE 节提供服务端共享缓存。磁盘缓存使用 `O_TMPFILE` 和 `posix_fallocate`，向客户端提供只读描述符。磁盘后端不可用时，CEF 使用带封印的 memfd。
+外框布局保留 WM 回执尺寸，用于同步窗口管理器的几何；DPI 事务另检查实际 drawable 是否到达目标。
+最小化期间到达的 DPI 请求保留到恢复时完成。合成回执与实际分配不同，本身不触发新布局；
+正文与外框实际不一致时才重新协调，避免小窗口因重复回执不断配置。
+从桌面恢复最小化窗口时，`win32u` 保留已保存的逻辑还原宽高，接收宿主恢复位置，
+再由外框完成新 DPI 下的实际分配。
+纯状态或表面刷新保留原生几何，显示 DPI 事务负责重新定位和缩放。
 
-## 构建
+窗口保留共享外框统一定位和遮挡。主体加系统边框构成连续输入区域，圆角与外沿命中通过正常非客户区消息，
+应用可以处理或拒绝缩放；附属装饰层通过空输入形状穿透，应用样式保留。还原操作提交完整位置和宽高，最大化前先更新允许操作的提示。
+
+`apply_window_pos()` 统一分类位置变化、纯刷新和首次创建，任务栏入口只更新对应字段。
+外框按测量快照、组内提交、resize 缓冲准备、宿主提交四步处理几何，画面通知只合成已提交布局。
+应用暂缓状态命令时，解锁不反复投递同一命令。调用边界和角色范围见
+[共享外框设计](../../docs/window-management-refactor.md)。
+
+重新映射外框前按当前请求位置与已提交边距恢复原生位置，保留准备好的尺寸，
+避免撤管重挂后把阴影边距叠加进正文位置。隐藏期间应用提出的新位置仍生效。
+
+宿主位置和尺寸在目标 HWND 的 DPI 尺度比较，状态消息在同一 DPI 上下文提交，
+避免不可往返的整数取整差反复触发几何同步。转换复用 `win32u` 的显示器映射。
+
+销毁原生 whole 窗口时同步清理对外属性；只有仍存活的独立 frame 保留其身份。
+顶层窗口转为 `WS_CHILD` 后，其他进程不会再读到已销毁的 XID 或原 owner 的 frame。
+
+首次映射确认尚未返回时仍记录应用的目标状态，由原有状态机延迟原生提交。
+调用入口不再因等待确认而跳过记录，避免显示后立即最大化的请求永久丢失。
+映射期间的临时原生位置也不能覆盖应用目标。宿主确认、样式变更、位置事务和纯绘制提交共用状态恢复入口；
+异步布局完成绘制缓冲后，接续因等待像素而推迟的正文几何更新。
+改变透明属性重建正文窗口时，存活的共享外框继续保留已接受和待提交的宿主几何。
+
+## 基线与接口
+
+键盘与布局、宿主最小化、显示设备清理、内存映射红黑树、ITextStoreACP2 等改动由上游源码提供。
+原始输入设备重扫由 `c63da7c4` 约束。该改动对企微输入法候选窗口的 CPU 影响需在真实客户端单独验证。
+`94caeaf7` 调整了裁剪和物理坐标转换。驱动与 win32u 共用新的 `pSetDeviceClipping` 签名。
+私有输入法回调扩展使用 GDI ABI 113，服务端协议为 993。
+窗口逻辑 DPI 使用整数，绘制比例单独传递。父窗和子窗、已挂接和待挂接窗口都要同步对应的显示器参数。
+共享映像缓存复用上游的重定位目录与动态重定位判断。
+
+## 构建与维护
+
+构建步骤和归档见 [使用与构建](../../UBUNTU.md)。`build.sh` 完整编译 WoW64 与私有 Xlib。
+[装配器](../../packaging/assemble-wine.py)校验源树后在独立目录安装完整运行库。
+使用构建清单中的源码归档及补丁进行验证，记录见 [验证说明](../../docs/wine11.20-validation.md)。
+
+修改系列后，在含 Wine 基线提交的 Git 仓库中重放并导出：
 
 ```sh
-docker build -t wecom-wine-sdk patches/wine
-docker run --rm --network none --user "$(id -u):$(id -g)" \
-  -v "$PWD:/adapter:ro" -v /absolute/build-area:/work \
-  wecom-wine-sdk sh /adapter/patches/wine/build.sh \
-  /work/wine-11.20.tar.gz /work/new-output
+python3 patches/wine/export-series.py \
+  --source /absolute/wine-source --work-dir /absolute/build-area/patch-replay \
+  --output patches/wine/wine-11.20-x11-popups.patch --verify-source
 ```
 
-打包步骤见 [UBUNTU.md](../../UBUNTU.md)，回归测试入口见 [tests/README.md](../../tests/README.md)。
+`--verify-source` 核对当前源码与系列重放结果一致。发布指纹取最终累计补丁和运行库。

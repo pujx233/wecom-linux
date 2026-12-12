@@ -267,11 +267,44 @@ with desktop(qa, size='3200x2000', bare=True,
             anchor_uses_bottom = False
             caret_point = None
             previous_expected = None
+
+            def native_geometry(application):
+                native_x, native_y, native_child = C.c_int(), C.c_int(), C.c_ulong()
+                native_root, local_x, local_y = C.c_ulong(), C.c_int(), C.c_int()
+                width, height, border, depth = C.c_uint(), C.c_uint(), C.c_uint(), C.c_uint()
+                assert x.XTranslateCoordinates(display, application['xid'], x.XDefaultRootWindow(display), 0, 0,
+                                               C.byref(native_x), C.byref(native_y), C.byref(native_child))
+                assert x.XGetGeometry(display, application['xid'], C.byref(native_root), C.byref(local_x),
+                                      C.byref(local_y), C.byref(width), C.byref(height),
+                                      C.byref(border), C.byref(depth))
+                native_size = [width.value, height.value]
+                assert all(dpi > 0 for dpi in application['root_raw_dpi']), application
+                client_size = [(size * application['root_dpi'] + dpi // 2) // dpi
+                               for size, dpi in zip(native_size, application['root_raw_dpi'])]
+                return [native_x.value, native_y.value], native_size, client_size
+
             for command, xvalue, yvalue in steps:
                 start = len(coordinates)
                 app.stdin.write(f'{command} {xvalue} {yvalue}\n'); app.stdin.flush()
                 result = lines.get(timeout=8)
+                operation_result = result
                 time.sleep(.25)
+                geometry_samples = []
+                deadline = time.monotonic() + 5
+                while True:
+                    native_origin, native_size, native_client_size = native_geometry(result)
+                    geometry_samples.append({'application': result, 'native_origin': native_origin,
+                                             'native_client_size': native_client_size, 'time': time.monotonic()})
+                    if (native_client_size == result['root_client_size'] or
+                            command not in ('move', 'maximize', 'restore', 'screen') or
+                            time.monotonic() >= deadline):
+                        break
+                    # Native geometry can commit after the application's first report.
+                    # Read fresh Win32 state without repeating the move, activation or IME operation.
+                    app.stdin.write('snapshot\n'); app.stdin.flush()
+                    result = lines.get(timeout=max(.01, deadline - time.monotonic()))
+                    assert result['event'] == 'snapshot', result
+                    time.sleep(.025)
                 if command == 'stale':
                     assert result['caret'] == result['hwnd'] and result['focus'] != result['hwnd'], result
                 if command in ('caret', 'tall', 'composition-first', 'caret-first', 'temporary-caret',
@@ -293,21 +326,9 @@ with desktop(qa, size='3200x2000', bare=True,
                 if explicit_candidate:
                     expected = result['candidate_physical']
                     point_conversion_valid = result['candidate_converted']
-                native_x, native_y, native_child = C.c_int(), C.c_int(), C.c_ulong()
-                native_root, local_x, local_y = C.c_ulong(), C.c_int(), C.c_int()
-                width, height, border, depth = C.c_uint(), C.c_uint(), C.c_uint(), C.c_uint()
-                assert x.XTranslateCoordinates(display, result['xid'], x.XDefaultRootWindow(display), 0, 0,
-                                               C.byref(native_x), C.byref(native_y), C.byref(native_child))
-                assert x.XGetGeometry(display, result['xid'], C.byref(native_root), C.byref(local_x),
-                                      C.byref(local_y), C.byref(width), C.byref(height),
-                                      C.byref(border), C.byref(depth))
-                native_size = [width.value, height.value]
-                assert all(dpi > 0 for dpi in result['root_raw_dpi']), result
-                native_client_size = [(size * result['root_dpi'] + dpi // 2) // dpi
-                                      for size, dpi in zip(native_size, result['root_raw_dpi'])]
                 anchor_origin = result['root_anchor_origin']
-                native_expected = [native_x.value + expected[0] - anchor_origin[0],
-                                   native_y.value + expected[1] - anchor_origin[1]]
+                native_expected = [native_origin[0] + expected[0] - anchor_origin[0],
+                                   native_origin[1] + expected[1] - anchor_origin[1]]
                 updates = coordinates[start:]
                 actual = updates[-1]['rect'][:2] if updates else None
                 if args.preedit == 'position' and command == 'candidate' and not updates:
@@ -323,14 +344,16 @@ with desktop(qa, size='3200x2000', bare=True,
                 stable_updates = not (explicit_candidate or command in stable_commands) or (
                     bool(updates) and all(tuple(update['rect'][:2]) in allowed_positions for update in updates))
                 report['cases'].append({'command': command, 'point': [xvalue, yvalue], 'application': result,
+                                        'operation_application': operation_result, 'geometry_samples': geometry_samples,
                                         'ibus_updates': updates, 'expected': native_expected, 'actual': actual,
                                         'win32_expected': expected,
-                                        'native_origin': [native_x.value, native_y.value],
+                                        'native_origin': native_origin,
                                         'native_size': native_size,
                                         'native_client_size': native_client_size,
                                         'stable_updates': stable_updates,
                                         'point_conversion_valid': bool(point_conversion_valid),
-                                        'passed': result['ok'] == 1 and point_conversion_valid and
+                                        'passed': operation_result['ok'] == result['ok'] == 1 and
+                                                  point_conversion_valid and
                                                   actual == native_expected and stable_updates and
                                                   (not inactive_context or not updates) and
                                                   native_client_size == result['root_client_size']})

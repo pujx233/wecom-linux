@@ -68,7 +68,7 @@ def find_pid(key, value, image=None):
 
 
 class Prefix:
-    def __init__(self, runtime, root, enabled, preload=None):
+    def __init__(self, runtime, root, enabled, preload=None, *, pe=False):
         self.runtime, self.root = runtime, root
         print('START ' + root.name, flush=True)
         root.mkdir()
@@ -80,12 +80,10 @@ class Prefix:
                     ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'LD_PRELOAD', 'LD_LIBRARY_PATH')}
         self.env.update(WINEPREFIX=str(self.prefix), WINESERVER=str(runtime / 'bin/wineserver'),
                         WINEDEBUG='-all', WECOM_SHARED_CEF_IMAGE=str(int(enabled)),
+                        WECOM_SHARED_PE_IMAGE=str(int(pe)),
                         WINEDLLOVERRIDES='winewayland.drv,mscoree,mshtml,winemenubuilder=',
                         DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-cef-cache-qa',
                         XDG_CACHE_HOME=str(root / 'cache'), XDG_CONFIG_HOME=str(root / 'config'))
-        if not enabled:
-            # A newer baseline can also share libcef.dll through the generic PE image cache.
-            self.env['WECOM_SHARED_PE_IMAGE'] = '0'
         if preload:
             self.env['LD_PRELOAD'] = str(preload)
         subprocess.run([str(runtime / 'bin/wine'), 'wineboot.exe', '-i'], env=self.env,
@@ -223,8 +221,6 @@ def main():
         if args.baseline_runtime:
             command += ['--baseline-runtime', str(args.baseline_runtime.resolve())]
         return subprocess.call(command)
-    # The generic PE cache uses the same disk format. Only count CEF images in this suite.
-    os.environ['WECOM_SHARED_PE_IMAGE'] = '0'
     report = {'passed': False, 'account_used': False, 'host_desktop_used': False, 'network_isolated': True, 'cases': {}}
     fixture = output / 'loader.exe'
     subprocess.run(['i686-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-municode', str(HERE / 'loader.c'),
@@ -336,6 +332,26 @@ def main():
         report['cases']['cef_initialization_exports_and_client_crash'] = True
     finally:
         prefix.close()
+    for cef, pe in ((0, 1), (0, 0), (1, 0), (1, 1)):
+        label = f'cef-{cef}-pe-{pe}'
+        prefix = Prefix(runtime, output / label, cef, pe=pe)
+        try:
+            client = prefix.start(real / 'libcef.dll')
+            image = client['info']
+            assert image['version'] == 107
+            # Other PE images can be cached too. Match the loader's mapped inode inside libcef.
+            mapped = set()
+            for line in Path(f"/proc/{client['pid']}/maps").read_text().splitlines():
+                fields = line.split()
+                address = int(fields[0].split('-')[0], 16)
+                if image['base'] <= address < image['base'] + image['size']:
+                    mapped.add(int(fields[4]))
+            caches = [row for row in prefix.caches() if row['size'] == image['size'] and row['inode'] in mapped]
+            assert len(caches) == cef, (label, caches)
+            report['cases'][label] = True
+            report.setdefault('image_cache', {})[label] = caches
+        finally:
+            prefix.close()
     for label, enabled, preload in [('disabled', False, None), ('allocation-failure', True, shim)]:
         prefix = Prefix(runtime, output / label, enabled, preload)
         try:

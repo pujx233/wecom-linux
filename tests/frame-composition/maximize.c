@@ -144,6 +144,15 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
             SetRectEmpty(&first_proposal);
         }
         if (wparam == 'm') ShowWindow(hwnd, SW_MAXIMIZE);
+        else if (wparam == 'v')
+        {
+            MONITORINFO info = {.cbSize = sizeof(info)};
+            GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info);
+            SetWindowLongA(hwnd, GWL_STYLE, GetWindowLongA(hwnd, GWL_STYLE) | WS_MAXIMIZE);
+            SetWindowPos(hwnd, NULL, info.rcWork.left, info.rcWork.top,
+                         info.rcWork.right - info.rcWork.left, info.rcWork.bottom - info.rcWork.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         else if (wparam == 'i') ShowWindow(hwnd, SW_MINIMIZE);
         else if (wparam == 'r') ShowWindow(hwnd, SW_RESTORE);
         else if (wparam == 'a' && IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
