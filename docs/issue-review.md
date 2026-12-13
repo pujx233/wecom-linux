@@ -1,68 +1,63 @@
-# Issue 处理进度
+# 问题处理进度
 
-[构建清单](../packaging/release.json)记录候选版本和运行库来源。Wine 对外版本为 11.20，源码为 `a2dbe4e6354d`。
-服务端协议为 993，私有 GDI ABI 为 113。12 组私有补丁随归档重放，见 [验证记录](wine11.20-validation.md)。
-更新分类、状态字段权限和外框布局、合成职责已拆分；共同根因、角色范围及验证边界见
-[共享外框设计与修复状态](window-management-refactor.md)。
+本页按使用场景整理用户反馈、问题原因和待确认的操作。可按 Issue 编号在[实机清单](../tests/REAL-CLIENT.md)中查找复现步骤。打包与回归情况见[验证记录](wine-validation.md)。
 
-## Wine 基线与私有改动
+## 窗口与多屏
 
-所有 Wine 模块由同一份源码编译。上游提供中文布局、前台交接、TSF、内存映射查找、显示设备和窗口裁剪修复。
-本项目维护共享外框、窗口状态、输入法、PE/CEF 缓存和 WineBth 生命周期等改动。
-逻辑 DPI 与物理绘制比例分别处理，私有补丁在重挂时同步子窗，见 [Wine 补丁说明](../patches/wine/README.md)。
-
-构建必须启用 XComposite、XDamage、XRender 和 Shape。缺少 XDamage 时，附属阴影不能参与共享外框，
-会引起副屏阴影偏移及外沿输入失败；构建脚本在编译前检查这些配置。
-初始化 prefix 的注册表操作禁用 Mono、Gecko 和菜单集成加载，避免新用户启动时出现可选组件安装器。
-
-## 功能待办
-
-### [#23 Wayland 下企业微信截图和会议屏幕共享黑屏](https://github.com/pujx233/wecom-linux/issues/23)
-
-**待开发，下一轮大功能优先评估复用方案，排期未定。**
-GNOME Wayland 下，已安装的 `.16` 和原 `.17`（DEB SHA256 前缀 `461aaa9864a1`）对同一动态测试窗的截图均为纯黑。
-原 `.17` 的共享选择器没有有效预览，能开始和停止共享。接收端画面尚未验证。同版本重打包后需重新取证。
-
-先按[取帧路径](design-notes.md#wayland-取帧路径)确定每个入口的接入位置。
-报告者在 Manjaro KDE Plasma Wayland 双屏环境自报截图、共享和通话可用。
-[源码附件](https://github.com/user-attachments/files/35900945/-.-20261205.tar.gz)通过 `LD_PRELOAD`
-拦截 `XGetImage`，使用 ScreenCast Portal 和 PipeWire 获取用户授权的画面。
-优先审阅 `capture.c`、`hook.c`、Makefile 与测试，从源码独立构建。附件中的预编译库不参与装配。
-默认请求显示器的方式仍需评估窗口共享和副屏选择限制。
-
-| 验收场景 | GNOME 与 KDE Wayland 分别验收 |
-| --- | --- |
-| 企微截图 | 自带工具框选并保存，内容、区域和颜色与目标一致 |
-| 选择器 | 桌面和窗口均有真实预览，双屏混合缩放下切换主副屏和选择区域正确 |
-| 会议共享 | 独立接收端能看到所选桌面和窗口的持续变化，停止后不再收到画面。缺接收端时单列未验证 |
-| 授权与释放 | 只在授权环境中采集。取消、拒绝、撤销授权与停止共享后释放门户会话和 PipeWire 流，再次共享可用 |
-| 普通通话 | 独立验证语音、视频、通话结束与再次呼叫 |
-
-## 待解决问题
-
-| Issue | 已有处理 | 仍需验证或处理 |
+| 问题 | 已有证据或改动 | 待确认 |
 | --- | --- | --- |
-| [#3 UI 缩放](https://github.com/pujx233/wecom-linux/issues/3) | 保留自动 DPI、手工设置和旧环境升级逻辑 | 最终包分别验证新目录、旧版升级、同版启动和系统注册表恢复 |
-| [#4 GPU 故障](https://github.com/pujx233/wecom-linux/issues/4) | Debian 13 的 Mesa 25.0.7-2+deb13u1 调试符号将提交栈定位到 amdgpu_cs.cpp 第 1995 行。该分支处理重置后提交取消，随后 Xwayland 退出 | RX 6600 与 680M 均有报告。首个 GPU 页错误发生在重置前，仍缺触发它的绘制序列 |
-| [#5 黑边与最大化闪黑](https://github.com/pujx233/wecom-linux/issues/5) | 合成事务和待重绘区域修复 | KDE 混合 130%/200% 缩放和连续缩放的实机验收 |
-| [#12 拖动抖动](https://github.com/pujx233/wecom-linux/issues/12) | 修复宿主回执覆盖新位置、附属层重入重复位移 | 报告者 GNOME 46 X11 连续拖动场景 |
-| [#13 托盘黑块](https://github.com/pujx233/wecom-linux/issues/13) | 闪烁空帧使用透明像素 | 登录态来信与 KDE 托盘实测 |
-| [#14 系统通知](https://github.com/pujx233/wecom-linux/issues/14) | 桥接接口可测；此前真实来信没有 NIF_INFO | 普通新消息通知仍未解决，需定位应用实际通知路径 |
-| [#15 工作区误最小化](https://github.com/pujx233/wecom-linux/issues/15) | 区分 IconicState 与桌面 HIDDEN 状态 | 双架构工作区隔离检查、本机最小化唤回及报告者工作区场景分别验收 |
-| [#16 还原后弹回](https://github.com/pujx233/wecom-linux/issues/16) | 还原提交完整矩形，操作提示早于最大化请求提交；纯刷新保留宿主状态 | 状态定序、主窗按钮和快捷键最大化还原，以及报告者环境分别验收 |
-| [#17 边角缩放](https://github.com/pujx233/wecom-linux/issues/17) | 连续主体及外沿输入形状，走应用非客户区消息 | 双架构三种缩放比例的输入检查、本机主窗及预览边角交互分别验收 |
-| [#18 CPU 与内存](https://github.com/pujx233/wecom-linux/issues/18) | 合成回执与实际分配尺寸不同不再触发重复配置；保留共享只读缓存、WineBth 修复和映射查找改进 | 最终包长时间空闲 CPU/PSS；共享页不能用 RSS 求和判断 |
-| [#19 XFCE DPI](https://github.com/pujx233/wecom-linux/issues/19) | 保留 XSettings DPI/窗口缩放解析 | XFCE 真实会话验收 |
-| [#20 Shell 注销](https://github.com/pujx233/wecom-linux/issues/20) | 输入区改为连续区域，避免旧角区触发的指针约束断言 | 隔离 GNOME 输入形状、指针约束及本机窗口操作分别验收 |
-| [#21 锁屏后重复任务栏窗口](https://github.com/pujx233/wecom-linux/issues/21) | 本轮纳入窗口生命周期检查 | KDE 锁屏恢复时旧窗不能唤回的复现与定位 |
-| [#22 微盘闪烁或打不开](https://github.com/pujx233/wecom-linux/issues/22) | 修复本机复现的黑区、还原失败及反复最大化 | 最终包复测目录浏览、缩放、最小化恢复和重复重开；原报告偶发打不开需原环境复测 |
-| [#23 Wayland 共享和截图](https://github.com/pujx233/wecom-linux/issues/23) | 已纳入[功能待办](#功能待办) | 分别验证自带截图、预览、正式共享取帧与接收端 |
-| [#24 XFCE 提醒](https://github.com/pujx233/wecom-linux/issues/24) | Xfce Panel 4.20.7 在 Adwaita 下显示闪烁。Yaru 下窗口库读到提醒标志，按钮采样没有变化 | 报告者的主题、面板配置和来信时应用发出的请求待确认 |
-| [#25 XFCE 任务栏唤回](https://github.com/pujx233/wecom-linux/issues/25) | Xfwm4 与 XFCE Panel 上，回移前的真实客户端普通主窗首次恢复 8 次中失败 6 次，最大化窗口 6 次均成功 | 当前候选需用真实主窗重测。核对从 Iconic 恢复后再次最小化的请求来源 |
-| [#26 XFCE 前台遮挡](https://github.com/pujx233/wecom-linux/issues/26) | 任务栏切换测试中焦点和窗口层级都移交给另一个程序 | 现场复现时核对活动窗口、置顶属性及遮挡窗口归属 |
-| [#27 资料卡闪烁](https://github.com/pujx233/wecom-linux/issues/27) | 独立浮窗公布自身的同步计数器，附属装饰继续共享外框 | 需在群成员列表悬停和群图片预览中核对连续绘制 |
-| [#28 GNOME 提醒](https://github.com/pujx233/wecom-linux/issues/28) | 后台窗口完全可见时，GNOME 可忽略 EWMH 提醒。任务栏请求同时设置 ICCCM 紧急标志，停止或激活时清除 | 验证真实来信的 Win32 请求和桌面扩展显示 |
-| [#29 邮件关窗](https://github.com/pujx233/wecom-linux/issues/29) | 同步消息期间延后 COM 代理的最终释放。建窗、投递或设定计时器失败后，下次入队重新调度。驱动取消息时可越过同一输入队列中其他线程的待处理输入 | 双进程、嵌套消息和共享队列已覆盖。仍需登录后添加附件、立即关窗并检查主界面和草稿 |
+| [#3 界面缩放](https://github.com/pujx233/wecom-linux/issues/3) | 从两个旧版升级及同版启动通过。自动、临时指定与保留手工 DPI 的路径有单独用例 | 双屏会议中缩放回切可将普通主窗放大到跨屏，见会议-3 |
+| [#5 拖动黑边、最大化闪黑](https://github.com/pujx233/wecom-linux/issues/5) | 已调整合成时机和重绘区域，处理了部分黑边 | KDE 两屏分别设为 130% 和 200% 时连续拖动、缩放和最大化 |
+| [#12 拖动时标题栏抖动](https://github.com/pujx233/wecom-linux/issues/12) | 已处理旧位置覆盖新请求、附属层重复位移两条路径 | 报告者使用的 GNOME 46 X11 连续拖动场景 |
+| [#15 切换工作区后最小化](https://github.com/pujx233/wecom-linux/issues/15) | 本机切换工作区并返回后可恢复，32 位和 64 位隔离组通过 | 报告者的工作区布局 |
+| [#16 还原后弹回最大化](https://github.com/pujx233/wecom-linux/issues/16) | 本机应用按钮和系统快捷键可还原。隔离副屏工作区等于整屏时，连续 56 个稳定样点未弹回 | 在报告者桌面复核 |
+| [#17 边角无法缩放](https://github.com/pujx233/wecom-linux/issues/17) | 本机 133% 下贴边拖动，主窗和预览四边四角均可调整。主窗向内约 3 像素时仅 3 个方向触发，预览仍为 8 个 | 核对主窗角区的有效宽度和取整 |
+| [#19 XFCE 缩放异常](https://github.com/pujx233/wecom-linux/issues/19) | XFCE 的 Xft/DPI 为 96，GDK 缩放为 1，自动启动为 96 DPI。临时指定 120 后生效，外框底部超出 1600×1000 桌面 | 复核不同工作区下超出底边的情况 |
+| [#20 GNOME Shell 退出](https://github.com/pujx233/wecom-linux/issues/20) | 已移除会触发 Mutter 指针约束断言的孤立角区 | 分别检查隔离会话的输入形状、指针约束和报告环境中的窗口操作 |
+| [#21 锁屏后任务栏出现重复窗口](https://github.com/pujx233/wecom-linux/issues/21) | 已纳入窗口生命周期检查，旧窗口无法唤回的原因仍未确定 | 在 KDE 锁屏恢复时跟踪新旧窗口和任务栏条目 |
+| [#22 微盘闪烁或打不开](https://github.com/pujx233/wecom-linux/issues/22) | 本机三次打开、进目录、返回和最小化恢复正常，未见持续黑区 | 偶发打不开仍需在报告者环境复现 |
+| [#25 XFCE 任务栏唤回失败](https://github.com/pujx233/wecom-linux/issues/25) | XFCE Panel 4.20.7 下普通和最大化主窗各 3 轮单击恢复成功，搜索输入读回一致 | 在报告者的面板配置核对 |
+| [#26 XFCE 前台窗口被遮挡](https://github.com/pujx233/wecom-linux/issues/26) | 隔离 XFCE 连续面板切换、调整大小后立即切换均通过，企微和对照程序可分别输入 | 复核报告环境的多窗口遮挡 |
+| [#27 资料卡闪烁](https://github.com/pujx233/wecom-linux/issues/27) | 本机及隔离 XFCE 均可移入成员卡，群图片各开关 3 次，未见持续闪烁 | 保留首次映射与持续重绘的区别，复核报告者环境 |
 
-旧候选的隔离通过结果用于选择回归场景，不计入本候选的通过数量。
-GNOME XWayland 结果不能代替 GNOME 46 X11 或 KDE 的报告者环境。
+窗口状态、层级与绘制的技术依据见[共享外框设计](window-management-refactor.md)。GNOME Wayland 下的结果只覆盖相应的 XWayland 路径，GNOME 原生 X11、KDE 和 XFCE 的报告需分别核对。
+
+## 消息提醒与邮件
+
+| 问题 | 已有证据或改动 | 待确认 |
+| --- | --- | --- |
+| [#13 托盘图标变黑](https://github.com/pujx233/wecom-linux/issues/13) | 闪烁时用透明像素显示空帧 | 在 KDE 上接收真实新消息，观察闪烁和已读后的图标 |
+| [#14 收不到系统通知](https://github.com/pujx233/wecom-linux/issues/14) | 通知接口可以单独调用。普通来信时仍未观察到应用发出 `NIF_INFO`，问题未解决 | 找到真实消息触发的通知路径 |
+| [#24 XFCE 任务栏无提醒](https://github.com/pujx233/wecom-linux/issues/24) | Xfce Panel 4.20.7 在 Adwaita 下可以看到闪烁。Yaru 下能读到提醒标志，按钮画面未变化 | 核对报告者的主题、面板配置及真实来信时的请求 |
+| [#28 GNOME 任务栏无提醒](https://github.com/pujx233/wecom-linux/issues/28) | 后台窗口完全可见时，GNOME 可能忽略 EWMH 提醒。现同时设置 ICCCM 紧急标志，激活或停止时清除 | 在可见、被遮挡和最小化三种状态下，分别记录来信请求及扩展显示效果 |
+| [#29 添加附件后关闭邮件卡住](https://github.com/pujx233/wecom-linux/issues/29) | 本机添加中文附件后关窗保存，草稿正文、格式和附件哈希匹配。点击关闭和 Alt+F4 放弃均可返回主窗输入 | 继续跟踪隔离消息等待用例的首次超时 |
+
+## 稳定性与资源占用
+
+### [#4 AMD 显卡故障](https://github.com/pujx233/wecom-linux/issues/4)
+
+Debian 13、KWin 环境中，RX 6600 和 680M 都有报告。Mesa `25.0.7-2+deb13u1` 的调试符号将提交栈定位到 `amdgpu_cs.cpp` 第 1995 行。
+该分支处理 GPU 重置后的提交取消，随后 XWayland 退出。首次 GPU 页错误早于重置，尚未找到触发它的绘制序列。
+
+### [#18 空闲时 CPU 与内存占用](https://github.com/pujx233/wecom-linux/issues/18)
+
+已处理小窗口重复配置、蓝牙设备记录和映射查找等问题，保留只读映像共享。长时间空闲时 CPU 占用仍需排查。
+[资源采样](../tests/REAL-CLIENT.md#资源采样与截图判定)分别记录登录、隐藏、打开业务窗口和关闭后的 CPU、PSS 与唤醒趋势。多个进程共享内存时，直接相加 RSS 会重复计算共享页。
+
+## Wayland 截图与会议共享
+
+[#23 Wayland 截图和会议共享黑屏](https://github.com/pujx233/wecom-linux/issues/23) 涉及截图、会议预览和实际共享。以下是排查时的观察结果，各场景需分别确认。
+
+| 场景 | 已观察到的结果 | 待确认 |
+| --- | --- | --- |
+| 企业微信截图 | 三张图均经企微选区和保存，位置、色块及标记校验通过。取消系统授权后出现过黑色选区，右键退出 | KDE Wayland 选屏与取消授权后的界面 |
+| 会议选择器 | 同一会话切到未授权屏幕出现黑预览。分别授权后，混合缩放两屏预览和选区各自正确 | 在选择器内切屏时重新申请授权，另查原生 GTK 窗口枚举 |
+| 会议共享 | 在单人会议中分别验证动态窗口、纯测试桌面及停止操作，独立接收端停在登录页 | 接收端是否连续刷新，停止后是否中断 |
+| 授权与释放 | 取消、撤销、正常停止后系统会话与视频流均已释放，可重新授权。GNOME 撤销后 10 秒企微仍提示共享中 | 门户缺少独立拒绝入口，需复核撤销后的状态同步 |
+| 普通通话 | 与屏幕共享分开验收 | 语音、视频、挂断和再次呼叫 |
+
+[报告者附件](https://github.com/user-attachments/files/35900945/-.-20261205.tar.gz)提供了通过 PipeWire 获取授权画面的思路。Wine 通过整屏读取入口接入[系统选屏](design-notes.md#wayland-取帧路径)。
+此前 Mutter 把选区窗口限制在副屏，导致主屏图像从副屏原点开始显示。启动器将选区和工具栏声明为覆盖窗口后，两者使用同一套虚拟桌面坐标。
+
+会议选择器先用 `PrintWindow` 获取位图，再尝试注册 DWM 缩略图。Wine 的 `DwmRegisterThumbnail` 返回 `E_NOTIMPL`。
+仅对 `wwmapp.exe` 关闭合成能力声明后，选择器可以显示 Win32 窗口位图。实际共享还涉及 DXGI，需在接收端独立验证。
