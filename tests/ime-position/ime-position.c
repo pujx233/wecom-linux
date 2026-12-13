@@ -363,6 +363,12 @@ static LRESULT CALLBACK root_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         free(command);
         if (count < 1) return 0;
         if (!strcmp(operation, "quit")) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+        if (!strcmp(operation, "snapshot"))
+        {
+            RECT area = {anchor_point.x, anchor_point.y, anchor_point.x + 2, anchor_point.y + caret_height};
+            report("snapshot", input_window, TRUE, anchor_point, area);
+            return 0;
+        }
         if (!strcmp(operation, "move") || !strcmp(operation, "screen"))
         {
             if (!strcmp(operation, "screen"))

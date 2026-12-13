@@ -1,0 +1,1295 @@
+diff --git a/dlls/user32/sysparams.c b/dlls/user32/sysparams.c
+index da0e9f413742..9af026a79c3c 100644
+--- a/dlls/user32/sysparams.c
++++ b/dlls/user32/sysparams.c
+@@ -209,6 +209,13 @@ void SYSPARAMS_Init(void)
+         else
+             SetProcessDpiAwarenessContext( DPI_AWARENESS_CONTEXT_UNAWARE );
+     }
++    else if (!LdrQueryImageFileExecutionOptions( &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName,
++                                                 L"wineInitialThreadDpiAwareness", REG_DWORD,
++                                                 &option, sizeof(option), NULL ) && option <= 3)
++    {
++        /* Keep the process default available to applications that set it later. */
++        SetThreadDpiAwarenessContext( (DPI_AWARENESS_CONTEXT)~(ULONG_PTR)option );
++    }
+ }
+ 
+ static BOOL update_desktop_wallpaper(void)
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index a79d7adbaa2c..3b27d9926963 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -7651,6 +7651,19 @@ ULONG_PTR WINAPI NtUserCallNoParam( ULONG code )
+         display_mode_changed( FALSE );
+         return TRUE;
+ 
++    case NtUserCallNoParam_DesktopDpiChanged:
++    {
++        HWND *windows, *hwnd;
++
++        if (!update_display_cache( TRUE )) return FALSE;
++        /* Publish the monitor table before the window threads rebuild their native geometry. */
++        if (!(windows = list_window_children( 0 ))) return TRUE;
++        for (hwnd = windows; *hwnd; hwnd++)
++            NtUserPostMessage( *hwnd, WM_WINE_DESKTOP_DPI_CHANGED, 0, 0 );
++        free( windows );
++        return TRUE;
++    }
++
+     /* temporary exports */
+     case NtUserExitingThread:
+         exiting_thread_id = GetCurrentThreadId();
+@@ -7753,7 +7766,31 @@ ULONG_PTR WINAPI NtUserCallTwoParam( ULONG_PTR arg1, ULONG_PTR arg2, ULONG code
+         return set_icon_param( UlongToHandle(arg1), UlongToHandle(arg2) );
+ 
+     case NtUserCallTwoParam_SetIMECompositionRect:
+-        return set_ime_composition_rect( UlongToHandle(arg1), *(const RECT *)arg2 );
++        return set_ime_composition_rect( UlongToHandle(arg1), *(const RECT *)arg2, CFS_RECT );
++
++    case NtUserCallTwoParam_SetIMECompositionWindow:
++    {
++        GUITHREADINFO info = {.cbSize = sizeof(info)};
++        HWND hwnd = UlongToHandle(arg1);
++        const COMPOSITIONFORM *form = (const COMPOSITIONFORM *)arg2;
++        RECT rect;
++
++        if (form->dwStyle & CFS_RECT) rect = form->rcArea;
++        else
++        {
++            SetRect( &rect, form->ptCurrentPos.x, form->ptCurrentPos.y, form->ptCurrentPos.x, form->ptCurrentPos.y );
++            /* The focused input's caret height remains valid while its insertion point is updated. */
++            if (NtUserGetWindowThread( hwnd, NULL ) == GetCurrentThreadId() &&
++                NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info ) &&
++                info.hwndFocus == hwnd && info.hwndCaret == hwnd &&
++                info.rcCaret.bottom > info.rcCaret.top)
++                rect.bottom += info.rcCaret.bottom - info.rcCaret.top;
++        }
++        return set_ime_composition_rect( hwnd, rect, form->dwStyle );
++    }
++
++    case NtUserCallTwoParam_SetIMECandidateWindow:
++        return set_ime_candidate_window( UlongToHandle(arg1), (const CANDIDATEFORM *)arg2 );
+ 
+     case NtUserCallTwoParam_AdjustWindowRect:
+     {
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b823cc23f564..820b3e97eaa8 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -823,7 +823,7 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
+     winpos.flags = SWP_NOSIZE;
+ 
+     set_window_pos( &winpos, new_screen_rect.left - old_screen_rect.left,
+-                    new_screen_rect.top - old_screen_rect.top );
++                    new_screen_rect.top - old_screen_rect.top, 0 );
+ 
+     if (was_visible) NtUserShowWindow( hwnd, SW_SHOW );
+ 
+@@ -1558,6 +1558,7 @@ static HWND set_window_owner( HWND hwnd, HWND owner )
+ {
+     WND *win = get_win_ptr( hwnd );
+     HWND ret = 0;
++    BOOL changed = FALSE;
+ 
+     if (!win || win == WND_DESKTOP) return 0;
+     if (win == WND_OTHER_PROCESS)
+@@ -1573,10 +1574,12 @@ static HWND set_window_owner( HWND hwnd, HWND owner )
+         {
+             win->owner = wine_server_ptr_handle( reply->full_owner );
+             ret = wine_server_ptr_handle( reply->prev_owner );
++            changed = win->owner != ret;
+         }
+     }
+     SERVER_END_REQ;
+     release_win_ptr( win );
++    if (changed) update_window_state( hwnd );
+     return ret;
+ }
+ 
+@@ -2146,39 +2149,46 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
+ 
+ /***********************************************************************
+  *           update_surface_region
++ *
++ * Surface operations can enter the driver; do not hold the USER lock across them.
+  */
+ static void update_surface_region( HWND hwnd )
+ {
+     WND *win = get_win_ptr( hwnd );
++    struct window_surface *surface;
++    DWORD ex_style;
+     HRGN region, shape = 0;
+     RECT visible;
+ 
+     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
+-    if (!win->surface) goto done;
++    if ((surface = win->surface)) window_surface_add_ref( surface );
++    ex_style = win->dwExStyle;
++    release_win_ptr( win );
++    if (!surface) return;
+ 
+     if (get_window_region( hwnd, FALSE, &shape, &visible )) goto done;
+     if (shape)
+     {
+         region = NtGdiCreateRectRgn( 0, 0, visible.right - visible.left, visible.bottom - visible.top );
+         NtGdiCombineRgn( shape, shape, region, RGN_AND );
+-        if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
++        if (ex_style & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
+         NtGdiDeleteObjectApp( region );
+     }
+-    window_surface_set_shape( win->surface, shape );
++    window_surface_set_shape( surface, shape );
+ 
+     if (get_window_region( hwnd, TRUE, &region, &visible )) goto done;
+-    if (!region) window_surface_set_clip( win->surface, shape );
++    if (!region) window_surface_set_clip( surface, shape );
+     else
+     {
+         NtGdiOffsetRgn( region, -visible.left, -visible.top );
+         if (shape) NtGdiCombineRgn( region, region, shape, RGN_AND );
+-        window_surface_set_clip( win->surface, region );
++        window_surface_set_clip( surface, region );
+         NtGdiDeleteObjectApp( region );
+     }
+ 
+ done:
+     if (shape) NtGdiDeleteObjectApp( shape );
+-    release_win_ptr( win );
++    window_surface_release( surface );
+ }
+ 
+ 
+@@ -2262,16 +2272,24 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
+     return TRUE;
+ }
+ 
+-static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOOL create_layered,
+-                                                  struct window_rects *rects, RECT *surface_rect )
++enum window_pos_update
++{
++    WINDOW_POS_CHANGE,
++    WINDOW_POS_REFRESH,
++    WINDOW_POS_CREATE,
++};
++
++static struct window_surface *get_window_surface( HWND hwnd, UINT *swp_flags, BOOL create_layered,
++                                                  struct window_rects *rects, RECT *surface_rect,
++                                                  enum window_pos_update update )
+ {
+     BOOL shaped, needs_surface, create_opaque, is_layered, is_child;
+     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+     struct window_surface *new_surface;
+-    struct window_rects monitor_rects;
++    struct window_rects monitor_rects, old_rects;
+     struct ratio scale;
+     UINT style, ex_style;
+-    RECT dummy;
++    RECT dummy, visible_rect;
+     HRGN shape;
+ 
+     style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+@@ -2285,13 +2303,25 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+     else if ((shaped = !!shape)) NtGdiDeleteObjectApp( shape );
+ 
+     if (!get_present_rect( hwnd, &rects->visible, get_thread_dpi() )) rects->visible = rects->window;
++    /* Surface preparation and the geometry commit must classify the same transaction.
++     * Keep the initial driver rectangle intact; its callback establishes native decorations. */
++    if (update == WINDOW_POS_REFRESH) *swp_flags |= WINE_SWP_NO_GEOMETRY;
++    else if (update == WINDOW_POS_CHANGE &&
++             !(*swp_flags & (SWP_STATECHANGED | SWP_SHOWWINDOW | WINE_SWP_DISPLAY_DPI)))
++    {
++        visible_rect = is_child ? rects->visible : get_visible_rect( hwnd, shaped, style, ex_style, rects );
++        get_window_rects( hwnd, COORDS_PARENT, &old_rects, get_thread_dpi() );
++        if (EqualRect( &rects->window, &old_rects.window ) &&
++            EqualRect( &rects->client, &old_rects.client ) && EqualRect( &visible_rect, &old_rects.visible ))
++            *swp_flags |= WINE_SWP_NO_GEOMETRY;
++    }
+     if (is_child) monitor_rects = map_dpi_window_rects( *rects, get_thread_dpi() * scale.den, scale.num );
+     else monitor_rects = map_window_rects_virt_to_raw( *rects, get_thread_dpi() );
+ 
+-    if (!user_driver->pWindowPosChanging( hwnd, swp_flags, shaped, &monitor_rects )) needs_surface = FALSE;
++    if (!user_driver->pWindowPosChanging( hwnd, *swp_flags, shaped, &monitor_rects )) needs_surface = FALSE;
+     else if (is_child) needs_surface = FALSE;
+-    else if (swp_flags & SWP_HIDEWINDOW) needs_surface = FALSE;
+-    else if (swp_flags & SWP_SHOWWINDOW) needs_surface = TRUE;
++    else if (*swp_flags & SWP_HIDEWINDOW) needs_surface = FALSE;
++    else if (*swp_flags & SWP_SHOWWINDOW) needs_surface = TRUE;
+     else needs_surface = !!(style & WS_VISIBLE);
+ 
+     if (!is_child) rects->visible = get_visible_rect( hwnd, shaped, style, ex_style, rects );
+@@ -2373,8 +2403,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     UINT dpi = get_thread_dpi();
+     BOOL ret, is_layered, is_child, need_icons = FALSE;
+     struct window_rects old_rects;
+-    RECT extra_rects[3];
+-    struct window_surface *old_surface;
++    RECT extra_rects[3], saved_rects[2];
++    struct window_surface *old_surface, *saved_surface = NULL;
+     HICON icon, icon_small;
+     ICONINFO ii, ii_small;
+ 
+@@ -2389,6 +2419,32 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
+ 
+     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
++    if (!win->surface && new_surface && new_surface != &dummy_surface && valid_rects)
++    {
++        /* The driver cannot preserve native pixels after the DC starts using the new surface. */
++        release_win_ptr( win );
++        saved_rects[1] = new_surface->rect;
++        OffsetRect( &saved_rects[1], new_rects->visible.left + valid_rects[1].left - valid_rects[0].left,
++                    new_rects->visible.top + valid_rects[1].top - valid_rects[0].top );
++        if (intersect_rect( &saved_rects[1], &saved_rects[1], &valid_rects[1] ) &&
++            intersect_rect( &saved_rects[1], &saved_rects[1], &old_rects.visible ))
++        {
++            saved_rects[0] = saved_rects[1];
++            OffsetRect( &saved_rects[0], valid_rects[0].left - valid_rects[1].left,
++                        valid_rects[0].top - valid_rects[1].top );
++            saved_surface = copy_window_bits_surface( hwnd, &old_rects, &saved_rects[1] );
++        }
++        if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS)
++        {
++            if (saved_surface) window_surface_release( saved_surface );
++            return FALSE;
++        }
++        if (!saved_surface)
++        {
++            swp_flags |= SWP_NOCOPYBITS;
++            valid_rects = NULL;
++        }
++    }
+     old_surface = win->surface;
+     if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
+ 
+@@ -2446,7 +2502,6 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+ 
+     if (ret)
+     {
+-        update_surface_region( surface_win );
+         if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
+             (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
+             invalidate_dce( win, &old_rects.window );
+@@ -2481,6 +2536,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+ 
+     if (ret)
+     {
++        update_surface_region( surface_win );
+         TRACE( "win %p surface %p -> %p\n", hwnd, old_surface, new_surface );
+         register_window_surface( old_surface, new_surface );
+         if (old_surface)
+@@ -2500,6 +2556,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+             }
+             window_surface_release( old_surface );
+         }
++        else if (saved_surface)
++            move_window_bits_surface( hwnd, &new_rects->window, saved_surface, &old_rects.visible, saved_rects );
+         else if (valid_rects)
+         {
+             RECT rects[2] = {valid_rects[0], valid_rects[1]};
+@@ -2554,7 +2612,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         invalidate_opengl_swapchains( toplevel, hwnd );
+         update_client_surfaces( toplevel );
+     }
++    else user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_COMMIT, -1 );
+ 
++    if (saved_surface) window_surface_release( saved_surface );
+     return ret;
+ }
+ 
+@@ -2809,7 +2869,8 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+ 
+     TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
+ 
+-    surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
++    surface = get_window_surface( hwnd, &swp_flags, TRUE, &new_rects, &surface_rect,
++                                  pts_dst || size ? WINDOW_POS_CHANGE : WINDOW_POS_REFRESH );
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+     if (!surface) return FALSE;
+ 
+@@ -2940,11 +3001,8 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
+         }
+         win_pt = map_dpi_point( pt, dpi, get_dpi_for_window( list[i] ) );
+         res = send_message( list[i], WM_NCHITTEST, 0, MAKELPARAM( win_pt.x, win_pt.y ));
+-        if (res != HTTRANSPARENT)
+-        {
+-            *hittest = res;  /* Found the window */
+-            break;
+-        }
++        *hittest = res;
++        if (res != HTTRANSPARENT) break;
+         /* continue search with next window in z-order */
+     }
+     ret = list[i];
+@@ -3290,8 +3348,12 @@ void set_window_normal_placement( HWND hwnd, RECT rect )
+ 
+     if (win && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
+     {
+-        make_rect_onscreen( &rect );
+-        win->normal_rect = rect_thread_to_win_dpi( hwnd, rect );
++        /* A host restore from iconic to maximized must not replace the saved normal geometry. */
++        if (!(win->dwStyle & WS_MINIMIZE) || !(win->flags & WIN_RESTORE_MAX))
++        {
++            make_rect_onscreen( &rect );
++            win->normal_rect = rect_thread_to_win_dpi( hwnd, rect );
++        }
+         release_win_ptr( win );
+     }
+ }
+@@ -4098,6 +4160,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
+             {
+                 BOOL topmost = (get_window_long( list[i], GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
+ 
++                if ((after == HWND_TOP || after == HWND_NOTOPMOST) && !topmost) break;
+                 if (list[i] == owner)
+                 {
+                     if (i > 0) after = list[i-1];
+@@ -4105,11 +4168,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
+                     break;
+                 }
+ 
+-                if (after == HWND_TOP || after == HWND_NOTOPMOST)
+-                {
+-                    if (!topmost) break;
+-                }
+-                else if (list[i] == after) break;
++                if (list[i] == after) break;
+             }
+         }
+     }
+@@ -4153,13 +4212,14 @@ done:
+ }
+ 
+ /* NtUserSetWindowPos implementation */
+-BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
++BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y, UINT driver_flags )
+ {
+     RECT valid_rects[2], surface_rect;
++    WINDOWPOS requested_pos;
+     struct window_surface *surface;
+     struct window_rects old_rects, new_rects;
+     UINT orig_flags, context;
+-    BOOL ret = FALSE;
++    BOOL ret = FALSE, driver_transaction;
+ 
+     orig_flags = winpos->flags;
+ 
+@@ -4203,8 +4263,16 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+     }
+ 
+     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( winpos->hwnd ));
++    /* Grouped native surfaces must retain absolute requests until all position callbacks finish. */
++    driver_transaction = user_driver->pWindowMessage( winpos->hwnd, WM_WINE_WINDOW_POS_BEGIN, 0, (LPARAM)winpos );
++    requested_pos = *winpos;
+ 
+     if (!calc_winpos( winpos, &old_rects, &new_rects )) goto done;
++    /* Adjusting the host rectangle in WM_WINDOWPOSCHANGING is an application request too. */
++    if (((winpos->flags ^ requested_pos.flags) & (SWP_NOMOVE | SWP_NOSIZE)) ||
++        (!(winpos->flags & SWP_NOMOVE) && (winpos->x != requested_pos.x || winpos->y != requested_pos.y)) ||
++        (!(winpos->flags & SWP_NOSIZE) && (winpos->cx != requested_pos.cx || winpos->cy != requested_pos.cy)))
++        driver_flags &= ~WINE_SWP_HOST_CONFIG;
+ 
+     /* Fix redundant flags */
+     if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y )) goto done;
+@@ -4213,15 +4281,16 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+     {
+         if (NtUserGetAncestor( winpos->hwnd, GA_PARENT ) == get_desktop_window())
+             winpos->hwndInsertAfter = swp_owner_popups( winpos->hwnd, winpos->hwndInsertAfter );
++        if (winpos->hwndInsertAfter == winpos->hwnd) winpos->flags |= SWP_NOZORDER;
+     }
+ 
+     /* Common operations */
+ 
+     calc_ncsize( winpos, &old_rects, &new_rects, valid_rects, parent_x, parent_y );
+ 
+-    surface = get_window_surface( winpos->hwnd, winpos->flags, FALSE, &new_rects, &surface_rect );
+-    if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, surface,
+-                           &new_rects, valid_rects ))
++    driver_flags |= winpos->flags;
++    surface = get_window_surface( winpos->hwnd, &driver_flags, FALSE, &new_rects, &surface_rect, WINDOW_POS_CHANGE );
++    if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, driver_flags, surface, &new_rects, valid_rects ))
+     {
+         if (surface) window_surface_release( surface );
+         goto done;
+@@ -4293,10 +4362,36 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+ 
+     ret = TRUE;
+ done:
++    if (driver_transaction) user_driver->pWindowMessage( winpos->hwnd, WM_WINE_WINDOW_POS_END, 0, 0 );
+     set_thread_dpi_awareness_context( context );
+     return ret;
+ }
+ 
++/* Keep the origin of a host geometry reply out of application WINDOWPOS callbacks. */
++BOOL set_window_pos_for_host( HWND hwnd, const RECT *rect, UINT flags, UINT driver_flags )
++{
++    WINDOWPOS winpos = { .hwnd = hwnd, .x = rect->left, .y = rect->top,
++                        .cx = rect->right - rect->left, .cy = rect->bottom - rect->top, .flags = flags };
++    map_dpi_winpos( &winpos );
++    return set_window_pos( &winpos, 0, 0, driver_flags | WINE_SWP_HOST_CONFIG );
++}
++
++/* Compare host geometry in the coordinate space which the window can actually commit. */
++static UINT get_host_window_pos_flags( HWND hwnd, const RECT *rect )
++{
++    UINT context = get_window_dpi_awareness_context( hwnd );
++    UINT dpi = NTUSER_DPI_CONTEXT_GET_DPI( context );
++    RECT old_rect, new_rect = map_rect_raw_to_virt( *rect, dpi );
++    UINT flags = 0;
++
++    if (!get_window_rect( hwnd, &old_rect, dpi )) return SWP_NOMOVE | SWP_NOSIZE;
++    if (new_rect.left == old_rect.left && new_rect.top == old_rect.top) flags |= SWP_NOMOVE;
++    if ((new_rect.right - new_rect.left == old_rect.right - old_rect.left &&
++         new_rect.bottom - new_rect.top == old_rect.bottom - old_rect.top) || IsRectEmpty( &new_rect ))
++        flags |= SWP_NOSIZE;
++    return flags;
++}
++
+ /*******************************************************************
+  *           NtUserSetWindowPos (win32u.@)
+  */
+@@ -4324,7 +4419,7 @@ BOOL WINAPI NtUserSetWindowPos( HWND hwnd, HWND after, INT x, INT y, INT cx, INT
+     map_dpi_winpos( &winpos );
+ 
+     if (is_current_thread_window( hwnd ))
+-        return set_window_pos( &winpos, 0, 0 );
++        return set_window_pos( &winpos, 0, 0, 0 );
+ 
+     if (flags & SWP_ASYNCWINDOWPOS)
+         return NtUserMessageCall( winpos.hwnd, WM_WINE_SETWINDOWPOS, 0, (LPARAM)&winpos,
+@@ -4485,7 +4580,7 @@ BOOL WINAPI NtUserEndDeferWindowPosEx( HDWP hdwp, BOOL async )
+                winpos->cx, winpos->cy, winpos->flags );
+ 
+         if (is_current_thread_window( winpos->hwnd ))
+-            set_window_pos( winpos, 0, 0 );
++            set_window_pos( winpos, 0, 0, 0 );
+         else
+             send_message( winpos->hwnd, WM_WINE_SETWINDOWPOS, 0, (LPARAM)winpos );
+     }
+@@ -4551,6 +4646,7 @@ static BOOL can_activate_window( HWND hwnd )
+     if (!(style & WS_VISIBLE)) return FALSE;
+     if ((style & (WS_POPUP|WS_CHILD)) == WS_CHILD) return FALSE;
+     if (style & WS_MINIMIZE) return FALSE;
++    if (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) return FALSE;
+     return !(style & WS_DISABLED);
+ }
+ 
+@@ -4641,6 +4737,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+ {
+     DWORD style = get_window_long( hwnd, GWL_STYLE );
+     DWORD exstyle = get_window_long( hwnd, GWL_EXSTYLE );
++    MONITORINFO mon_info;
+     UINT context;
+     RECT rc_max, rc_primary;
+     DWORD adjusted_style;
+@@ -4648,6 +4745,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+     INT xinc, yinc;
+     RECT rc;
+     WND *win;
++    POINT saved_max_pos = {-1, -1}, initial_max_pos;
+ 
+     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
+ 
+@@ -4687,13 +4785,26 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+ 
+     if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+     {
+-        if (!empty_point( win->max_pos )) minmax.ptMaxPosition = win->max_pos;
++        if (!empty_point( win->max_pos ))
++        {
++            minmax.ptMaxPosition = win->max_pos;
++            saved_max_pos = win->max_pos;
++        }
+         release_win_ptr( win );
+     }
++    if (!empty_point( saved_max_pos ) && !(style & WS_CHILD))
++    {
++        /* Stored positions are absolute; WM_GETMINMAXINFO uses the primary monitor's coordinate space. */
++        mon_info = monitor_info_from_window( hwnd, MONITOR_DEFAULTTOPRIMARY );
++        rc_primary = get_primary_monitor_rect( get_thread_dpi() );
++        minmax.ptMaxPosition.x -= mon_info.rcMonitor.left - rc_primary.left;
++        minmax.ptMaxPosition.y -= mon_info.rcMonitor.top - rc_primary.top;
++    }
+ 
++    initial_max_pos = minmax.ptMaxPosition;
+     send_message( hwnd, WM_GETMINMAXINFO, 0, (LPARAM)&minmax );
+ 
+-    /* if the app didn't change the values, adapt them for the current monitor */
++    /* Adapt the primary-monitor result for the current monitor, preserving the default work-area behavior. */
+ 
+     if (get_maximized_rect( hwnd, &rc_max ))
+     {
+@@ -4704,11 +4815,22 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+             minmax.ptMaxSize.x = (rc_max.right - rc_max.left) + 2 * xinc;
+             minmax.ptMaxSize.y = (rc_max.bottom - rc_max.top) + 2 * yinc;
+         }
+-        if (minmax.ptMaxPosition.x == -xinc && minmax.ptMaxPosition.y == -yinc)
++        if (!(style & WS_CHILD) && !empty_point( saved_max_pos ) &&
++            minmax.ptMaxPosition.x == initial_max_pos.x &&
++            minmax.ptMaxPosition.y == initial_max_pos.y)
++            minmax.ptMaxPosition = saved_max_pos;
++        else if (minmax.ptMaxPosition.x == -xinc && minmax.ptMaxPosition.y == -yinc)
+         {
+             minmax.ptMaxPosition.x = rc_max.left - xinc;
+             minmax.ptMaxPosition.y = rc_max.top - yinc;
+         }
++        else if (!(style & WS_CHILD))
++        {
++            /* Applications return primary-monitor coordinates even when maximizing on another monitor. */
++            mon_info = monitor_info_from_window( hwnd, MONITOR_DEFAULTTOPRIMARY );
++            minmax.ptMaxPosition.x += mon_info.rcMonitor.left - rc_primary.left;
++            minmax.ptMaxPosition.y += mon_info.rcMonitor.top - rc_primary.top;
++        }
+     }
+ 
+     TRACE( "%d %d / %d %d / %d %d / %d %d\n",
+@@ -4941,22 +5063,20 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
+     case SW_SHOWNORMAL:
+     case SW_RESTORE:
+     case SW_SHOWDEFAULT: /* FIXME: should have its own handler */
+-        old_style = set_window_style_bits( hwnd, 0, WS_MINIMIZE | WS_MAXIMIZE );
+-        if (old_style & WS_MINIMIZE)
++        old_style = get_window_long( hwnd, GWL_STYLE );
++        if ((old_style & WS_MINIMIZE) && (win_get_flags( hwnd ) & WIN_RESTORE_MAX))
+         {
+-            if (win_get_flags( hwnd ) & WIN_RESTORE_MAX)
+-            {
+-                /* Restore to maximized position */
+-                minmax = get_min_max_info( hwnd );
+-                set_window_style_bits( hwnd, WS_MAXIMIZE, 0 );
+-                swp_flags |= SWP_STATECHANGED;
+-                SetRect( rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
+-                         minmax.ptMaxPosition.x + minmax.ptMaxSize.x,
+-                         minmax.ptMaxPosition.y + minmax.ptMaxSize.y );
+-                break;
+-            }
++            /* Keep the minimized style while the application selects the restore monitor. */
++            minmax = get_min_max_info( hwnd );
++            set_window_style_bits( hwnd, WS_MAXIMIZE, WS_MINIMIZE );
++            swp_flags |= SWP_STATECHANGED;
++            SetRect( rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
++                     minmax.ptMaxPosition.x + minmax.ptMaxSize.x,
++                     minmax.ptMaxPosition.y + minmax.ptMaxSize.y );
++            break;
+         }
+-        else if (!(old_style & WS_MAXIMIZE)) break;
++        old_style = set_window_style_bits( hwnd, 0, WS_MINIMIZE | WS_MAXIMIZE );
++        if (!(old_style & (WS_MINIMIZE | WS_MAXIMIZE))) break;
+ 
+         swp_flags |= SWP_STATECHANGED;
+ 
+@@ -5016,8 +5136,8 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
+  */
+ void update_window_state( HWND hwnd )
+ {
+-    static const UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
+-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
++    UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
++                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+     UINT context;
+     RECT valid_rects[2], surface_rect;
+     struct window_surface *surface;
+@@ -5029,17 +5149,76 @@ void update_window_state( HWND hwnd )
+         return;
+     }
+ 
++    /* Reconcile host coordinates before deriving surfaces from the current display bounds. */
++    user_driver->pWindowMessage( hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
+     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
+     get_window_rects( hwnd, COORDS_PARENT, &new_rects, get_thread_dpi() );
+     valid_rects[0] = valid_rects[1] = new_rects.client;
+ 
+-    surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
++    surface = get_window_surface( hwnd, &swp_flags, FALSE, &new_rects, &surface_rect, WINDOW_POS_REFRESH );
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
+     if (surface) window_surface_release( surface );
+ 
+     set_thread_dpi_awareness_context( context );
+ }
+ 
++/*******************************************************************
++ *           update_window_dpi
++ *
++ * Notify an existing per-monitor-aware window after the desktop DPI changes.
++ */
++void update_window_dpi( HWND hwnd )
++{
++    struct ratio scale;
++    WINDOWPLACEMENT placement;
++    RECT rect, size;
++    UINT context, dpi, old_dpi;
++    WND *win;
++
++    context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ) );
++    if (!get_window_placement( hwnd, &placement )) goto done;
++    if (placement.showCmd == SW_SHOWMINIMIZED) rect = placement.rcNormalPosition;
++    else if (!get_window_rect( hwnd, &rect, 0 )) goto done;
++    if (!(dpi = monitor_dpi_from_rect( rect, 0, &scale ))) goto done;
++    if (!(win = get_win_ptr( hwnd ))) goto done;
++    old_dpi = win->notified_dpi;
++    win->notified_dpi = dpi;
++    if (old_dpi != dpi && (win->dwStyle & (WS_MINIMIZE | WS_MAXIMIZE)))
++    {
++        /* The saved restore size belongs to the same DPI as the current window. */
++        SetRect( &size, 0, 0, win->normal_rect.right - win->normal_rect.left,
++                 win->normal_rect.bottom - win->normal_rect.top );
++        size = map_dpi_rect( size, old_dpi, dpi );
++        win->normal_rect.right = win->normal_rect.left + size.right;
++        win->normal_rect.bottom = win->normal_rect.top + size.bottom;
++        placement.rcNormalPosition = win->normal_rect;
++    }
++    release_win_ptr( win );
++    if (old_dpi == dpi) goto done;
++
++    /* Publish the new window and child DPI before the application rebuilds its resources. */
++    update_window_state( hwnd );
++    if (placement.showCmd == SW_SHOWMINIMIZED) rect = placement.rcNormalPosition;
++    else if (placement.showCmd == SW_SHOWMAXIMIZED)
++    {
++        MINMAXINFO minmax = get_min_max_info( hwnd );
++        SetRect( &rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
++                 minmax.ptMaxPosition.x + minmax.ptMaxSize.x, minmax.ptMaxPosition.y + minmax.ptMaxSize.y );
++    }
++    else
++    {
++        SetRect( &size, 0, 0, rect.right - rect.left, rect.bottom - rect.top );
++        size = map_dpi_rect( size, old_dpi, dpi );
++        if (!get_window_rect( hwnd, &rect, 0 )) goto done;
++        rect.right = rect.left + size.right;
++        rect.bottom = rect.top + size.bottom;
++    }
++    user_driver->pWindowMessage( hwnd, WM_WINE_DESKTOP_DPI_CHANGED, 0, 0 );
++    send_message( hwnd, WM_DPICHANGED, MAKELONG( dpi, dpi ), (LPARAM)&rect );
++done:
++    set_thread_dpi_awareness_context( context );
++}
++
+ /***********************************************************************
+  *              show_window
+  *
+@@ -5220,8 +5399,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
+     }
+     else release_win_ptr( win );
+ 
+-    /* if previous state was minimized Windows sets focus to the window */
+-    if (style & WS_MINIMIZE)
++    /* Restore focus unless the window is being shown without activation. */
++    if ((style & WS_MINIMIZE) && !(swp & SWP_NOACTIVATE))
+     {
+         NtUserSetFocus( hwnd );
+         /* Send a WM_ACTIVATE message for a top level window, even if the window is already active */
+@@ -5885,6 +6064,7 @@ static WND *create_window_handle( HWND parent, HWND owner, UNICODE_STRING *name,
+     win->owner      = full_owner;
+     win->class      = class;
+     list_init( &win->opengl_swapchains );
++    win->notified_dpi = dpi;
+     set_user_handle_ptr( handle, win );
+     return win;
+ }
+@@ -5989,7 +6169,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+     CREATESTRUCTW cs;
+     INT sw = SW_SHOW;
+     RECT surface_rect;
+-    UINT context;
++    UINT context, swp_flags;
+     WND *win;
+ 
+     TRACE( "ex_style %#x, class_name %s, version %s, window_name %s, style %#x, x %u, y %u, cx %u, cy %u, "
+@@ -6169,8 +6349,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+     if (cs.y > 0x7fffffff - cy) new_rects.window.bottom = 0x7fffffff;
+     new_rects.client = new_rects.window;
+ 
+-    surface = get_window_surface( hwnd, SWP_NOZORDER | SWP_NOACTIVATE, FALSE, &new_rects, &surface_rect );
+-    if (!apply_window_pos( hwnd, 0, SWP_NOZORDER | SWP_NOACTIVATE, surface, &new_rects, NULL ))
++    swp_flags = SWP_NOZORDER | SWP_NOACTIVATE;
++    surface = get_window_surface( hwnd, &swp_flags, FALSE, &new_rects, &surface_rect, WINDOW_POS_CREATE );
++    if (!apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL ))
+     {
+         if (surface) window_surface_release( surface );
+         goto failed;
+@@ -6208,8 +6389,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+         send_message( hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&new_rects.client );
+         map_window_points( 0, parent, (POINT *)&new_rects.client, 2, win_dpi );
+ 
+-        surface = get_window_surface( hwnd, SWP_NOACTIVATE, FALSE, &new_rects, &surface_rect );
+-        apply_window_pos( hwnd, insert_after, SWP_NOACTIVATE, surface, &new_rects, NULL );
++        swp_flags = SWP_NOACTIVATE;
++        surface = get_window_surface( hwnd, &swp_flags, FALSE, &new_rects, &surface_rect, WINDOW_POS_CREATE );
++        apply_window_pos( hwnd, insert_after, swp_flags, surface, &new_rects, NULL );
+         if (surface) window_surface_release( surface );
+     }
+     else goto failed;
+@@ -6387,6 +6569,22 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+     case NtUserCallHwnd_GetWindowInputContext:
+         return HandleToUlong( get_window_input_context( hwnd ));
+ 
++    case NtUserCallHwnd_GetRawWindowRgn:
++    {
++        struct ratio scale;
++        HRGN region, raw;
++        RECT visible;
++        UINT dpi;
++
++        if (get_window_region( hwnd, FALSE, &region, &visible ) || !region) return 0;
++        scale = get_win_monitor_scale( hwnd );
++        dpi = get_dpi_for_window( hwnd );
++        if (dpi * scale.den == scale.num) return HandleToUlong( region );
++        raw = map_dpi_region( region, dpi * scale.den, scale.num );
++        NtGdiDeleteObjectApp( region );
++        return HandleToUlong( raw );
++    }
++
+     case NtUserCallHwnd_GetWindowSysSubMenu:
+         return HandleToUlong( get_window_sys_sub_menu( hwnd ));
+ 
+@@ -6475,6 +6673,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+         struct get_window_rects_params *params = (void *)param;
+         return get_window_rect( hwnd, params->rect, params->dpi );
+     }
++    case NtUserCallHwndParam_GetHostWindowPosFlags:
++        return get_host_window_pos_flags( hwnd, (const RECT *)param );
++
+     case NtUserCallHwndParam_GetClientRect:
+     {
+         struct get_window_rects_params *params = (void *)param;
+diff --git a/dlls/winex11.drv/display.c b/dlls/winex11.drv/display.c
+index 5bd999a50b55..fafe0ca2ab60 100644
+--- a/dlls/winex11.drv/display.c
++++ b/dlls/winex11.drv/display.c
+@@ -32,6 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
+ 
+ static struct x11drv_display_device_handler host_handler;
+ static struct x11drv_settings_handler settings_handler;
++static LONG notified_host_dpi;
+ 
+ #define NEXT_DEVMODEW(mode) ((DEVMODEW *)((char *)((mode) + 1) + (mode)->dmDriverExtra))
+ 
+@@ -384,6 +385,47 @@ BOOL X11DRV_DisplayDevices_SupportEventHandlers(void)
+     return !!host_handler.register_event_handlers;
+ }
+ 
++static UINT get_host_desktop_dpi( Display *display )
++{
++    XrmDatabase database;
++    XrmValue value;
++    Atom type;
++    int format;
++    unsigned long count, remaining;
++    unsigned char *data = NULL;
++    char *resource_type, *end;
++    double dpi = 0;
++
++    if (!XGetWindowProperty( display, DefaultRootWindow( display ), XA_RESOURCE_MANAGER, 0, 65536,
++                             False, XA_STRING, &type, &format, &count, &remaining, &data ) &&
++        type == XA_STRING && format == 8 && !remaining && data)
++    {
++        if ((database = XrmGetStringDatabase( (const char *)data )))
++        {
++            if (XrmGetResource( database, "Xft.dpi", "Xft.Dpi", &resource_type, &value ))
++            {
++                dpi = strtod( value.addr, &end );
++                end += strspn( end, " \t\r\n\f\v" );
++                if (*end) dpi = 0;
++            }
++            XrmDestroyDatabase( database );
++        }
++    }
++    XFree( data );
++    if (dpi >= 48 && dpi <= 768) return dpi + 0.5;
++    return 0;
++}
++
++void x11drv_update_desktop_dpi( Display *display )
++{
++    UINT dpi = get_host_desktop_dpi( display );
++
++    /* RandR can read the new resource before its PropertyNotify is dispatched. */
++    if (dpi && dpi != InterlockedCompareExchange( &notified_host_dpi, 0, 0 ) &&
++        NtUserCallNoParam( NtUserCallNoParam_DesktopDpiChanged ))
++        InterlockedExchange( &notified_host_dpi, dpi );
++}
++
+ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param )
+ {
+     INT gpu_count, adapter_count, monitor_count, current_adapter_count = 0;
+@@ -392,7 +434,10 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
+     struct x11drv_gpu *gpus;
+     INT gpu, adapter, monitor;
+     struct x11drv_mode *modes;
+-    UINT mode_count;
++    UINT mode_count, host_dpi = 0, dpi;
++
++    if (track_desktop_dpi && !is_virtual_desktop()) host_dpi = get_host_desktop_dpi( gdi_display );
++    dpi = host_dpi ? host_dpi : NtUserGetSystemDpiForProcess( NULL );
+ 
+     TRACE( "via %s\n", debugstr_a(host_handler.name) );
+ 
+@@ -415,7 +460,6 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
+             char buffer[32];
+             x11drv_settings_id settings_id;
+             BOOL is_primary = adapters[adapter].state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE;
+-            UINT dpi = NtUserGetSystemDpiForProcess( NULL );
+ 
+             sprintf( buffer, "%04lx", adapters[adapter].id );
+             device_manager->add_source( buffer, adapters[adapter].state_flags, dpi, param );
+@@ -448,5 +492,6 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
+     }
+ 
+     host_handler.free_gpus( gpus, gpu_count );
++    if (host_dpi) InterlockedCompareExchange( &notified_host_dpi, host_dpi, 0 );
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/winex11.drv/xinerama.c b/dlls/winex11.drv/xinerama.c
+index d6478fcd03a9..40966be314d0 100644
+--- a/dlls/winex11.drv/xinerama.c
++++ b/dlls/winex11.drv/xinerama.c
+@@ -126,7 +126,7 @@ static inline int query_screens(void)
+ 
+ /* Get xinerama monitor indices required for _NET_WM_FULLSCREEN_MONITORS. Return FALSE if rect is
+  * not fullscreen */
+-BOOL xinerama_get_fullscreen_monitors( const RECT *rect, unsigned long *generation, long *indices )
++BOOL xinerama_get_fullscreen_monitors( const RECT *rect, unsigned long *generation, long *indices, BOOL *exact )
+ {
+     RECT window_rect, intersected_rect, monitor_rect;
+     BOOL ret = FALSE;
+@@ -153,6 +153,7 @@ BOOL xinerama_get_fullscreen_monitors( const RECT *rect, unsigned long *generati
+ 
+     indices[0] = indices[1] = indices[2] = indices[3] = -1;
+     *generation = xinerama_generation;
++    if (exact) *exact = FALSE;
+     for (i = 0; i < nb_monitors; ++i)
+     {
+         SetRect( &monitor_rect, monitors[i].rcMonitor.left - offset.x,
+@@ -161,6 +162,7 @@ BOOL xinerama_get_fullscreen_monitors( const RECT *rect, unsigned long *generati
+         intersect_rect( &intersected_rect, &window_rect, &monitor_rect );
+         if (EqualRect( &intersected_rect, &monitor_rect ))
+         {
++            if (exact && EqualRect( &window_rect, &monitor_rect )) *exact = TRUE;
+             if (indices[0] == -1) indices[0] = indices[1] = indices[2] = indices[3] = i;
+             if (monitors[i].rcMonitor.top < monitors[indices[0]].rcMonitor.top) indices[0] = i;
+             if (monitors[i].rcMonitor.bottom > monitors[indices[1]].rcMonitor.bottom) indices[1] = i;
+diff --git a/dlls/winex11.drv/xrandr.c b/dlls/winex11.drv/xrandr.c
+index b147b952cab7..b89e15d4b47c 100644
+--- a/dlls/winex11.drv/xrandr.c
++++ b/dlls/winex11.drv/xrandr.c
+@@ -48,6 +48,7 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkDisplayKHR)
+ 
+ static void *xrandr_handle;
++static int xrandr_error_base;
+ 
+ static VkInstance vk_instance; /* Vulkan instance for XRandR functions */
+ static VkResult (*p_vkGetRandROutputDisplayEXT)( VkPhysicalDevice, Display *, RROutput, VkDisplayKHR * );
+@@ -88,6 +89,37 @@ MAKE_FUNCPTR(XRRFreeProviderInfo)
+ 
+ #undef MAKE_FUNCPTR
+ 
++#ifdef HAVE_XRRGETPROVIDERRESOURCES
++static int resource_removed_error( Display *display, XErrorEvent *error, void *arg )
++{
++    const XID *resource = arg;
++    return error->resourceid == *resource &&
++           ((error->error_code == xrandr_error_base + BadRROutput && error->minor_code == X_RRGetOutputInfo) ||
++            (error->error_code == xrandr_error_base + BadRRCrtc && error->minor_code == X_RRGetCrtcInfo));
++}
++
++static XRROutputInfo *get_output_info( XRRScreenResources *resources, RROutput output )
++{
++    XRROutputInfo *info;
++
++    /* Outputs can disappear after the resource snapshot. Let Xlib return NULL in that case. */
++    X11DRV_expect_error( gdi_display, resource_removed_error, &output );
++    info = pXRRGetOutputInfo( gdi_display, resources, output );
++    X11DRV_check_error();
++    return info;
++}
++
++static XRRCrtcInfo *get_crtc_info( XRRScreenResources *resources, RRCrtc crtc )
++{
++    XRRCrtcInfo *info;
++
++    X11DRV_expect_error( gdi_display, resource_removed_error, &crtc );
++    info = pXRRGetCrtcInfo( gdi_display, resources, crtc );
++    X11DRV_check_error();
++    return info;
++}
++#endif
++
+ static int load_xrandr(void)
+ {
+     int r = 0;
+@@ -452,7 +484,7 @@ static BOOL is_broken_driver(void)
+     /* Check if any output only has one native mode */
+     for (output_idx = 0; output_idx < screen_resources->noutput; ++output_idx)
+     {
+-        output_info = pXRRGetOutputInfo( gdi_display, screen_resources,
++        output_info = get_output_info( screen_resources,
+                                          screen_resources->outputs[output_idx] );
+         if (!output_info)
+             continue;
+@@ -518,7 +550,7 @@ static void get_screen_size( XRRScreenResources *resources, unsigned int *width,
+ 
+     for (i = 0; i < resources->ncrtc; ++i)
+     {
+-        if (!(crtc_info = pXRRGetCrtcInfo( gdi_display, resources, resources->crtcs[i] )))
++        if (!(crtc_info = get_crtc_info( resources, resources->crtcs[i] )))
+             continue;
+ 
+         if (crtc_info->mode != None)
+@@ -607,7 +639,7 @@ static RRCrtc get_output_free_crtc( XRRScreenResources *resources, XRROutputInfo
+ 
+     for (crtc_idx = 0; crtc_idx < output_info->ncrtc; ++crtc_idx)
+     {
+-        crtc_info = pXRRGetCrtcInfo( gdi_display, resources, output_info->crtcs[crtc_idx] );
++        crtc_info = get_crtc_info( resources, output_info->crtcs[crtc_idx] );
+         if (!crtc_info)
+             continue;
+ 
+@@ -637,11 +669,11 @@ static RECT get_primary_rect( XRRScreenResources *resources )
+     if (!primary_output)
+         goto fallback;
+ 
+-    output_info = pXRRGetOutputInfo( gdi_display, resources, primary_output );
++    output_info = get_output_info( resources, primary_output );
+     if (!output_info || output_info->connection != RR_Connected || !output_info->crtc)
+         goto fallback;
+ 
+-    crtc_info = pXRRGetCrtcInfo( gdi_display, resources, output_info->crtc );
++    crtc_info = get_crtc_info( resources, output_info->crtc );
+     if (!crtc_info || !crtc_info->mode)
+         goto fallback;
+ 
+@@ -662,7 +694,7 @@ fallback:
+     WARN("Primary is set to a disconnected XRandR output.\n");
+     for (i = 0; i < resources->ncrtc; ++i)
+     {
+-        crtc_info = pXRRGetCrtcInfo( gdi_display, resources, resources->crtcs[i] );
++        crtc_info = get_crtc_info( resources, resources->crtcs[i] );
+         if (!crtc_info)
+             continue;
+ 
+@@ -851,7 +883,7 @@ static BOOL xrandr14_get_gpus( struct x11drv_gpu **new_gpus, int *count, BOOL ge
+         /* Find primary provider */
+         for (j = 0; primary_provider == -1 && j < provider_info->ncrtcs; ++j)
+         {
+-            crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, provider_info->crtcs[j] );
++            crtc_info = get_crtc_info( screen_resources, provider_info->crtcs[j] );
+             if (!crtc_info)
+                 continue;
+ 
+@@ -951,7 +983,7 @@ static BOOL xrandr14_get_adapters( ULONG_PTR gpu_id, struct x11drv_adapter **new
+     primary_rect = get_primary_rect( screen_resources );
+     for (i = 0; i < output_count; ++i)
+     {
+-        output_info = pXRRGetOutputInfo( gdi_display, screen_resources, outputs[i] );
++        output_info = get_output_info( screen_resources, outputs[i] );
+         if (!output_info)
+             goto done;
+ 
+@@ -967,7 +999,7 @@ static BOOL xrandr14_get_adapters( ULONG_PTR gpu_id, struct x11drv_adapter **new
+         detached = FALSE;
+         if (output_info->crtc)
+         {
+-            crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, output_info->crtc );
++            crtc_info = get_crtc_info( screen_resources, output_info->crtc );
+             if (!crtc_info)
+                 goto done;
+         }
+@@ -981,7 +1013,7 @@ static BOOL xrandr14_get_adapters( ULONG_PTR gpu_id, struct x11drv_adapter **new
+         {
+             for (j = 0; j < screen_resources->noutput; ++j)
+             {
+-                enum_output_info = pXRRGetOutputInfo( gdi_display, screen_resources, screen_resources->outputs[j] );
++                enum_output_info = get_output_info( screen_resources, screen_resources->outputs[j] );
+                 if (!enum_output_info)
+                     continue;
+ 
+@@ -991,7 +1023,7 @@ static BOOL xrandr14_get_adapters( ULONG_PTR gpu_id, struct x11drv_adapter **new
+                     continue;
+                 }
+ 
+-                enum_crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, enum_output_info->crtc );
++                enum_crtc_info = get_crtc_info( screen_resources, enum_output_info->crtc );
+                 pXRRFreeOutputInfo( enum_output_info );
+                 if (!enum_crtc_info)
+                     continue;
+@@ -1092,13 +1124,13 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+     if (!monitors)
+         goto done;
+ 
+-    output_info = pXRRGetOutputInfo( gdi_display, screen_resources, adapter_id );
++    output_info = get_output_info( screen_resources, adapter_id );
+     if (!output_info)
+         goto done;
+ 
+     if (output_info->crtc)
+     {
+-        crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, output_info->crtc );
++        crtc_info = get_crtc_info( screen_resources, output_info->crtc );
+         if (!crtc_info)
+             goto done;
+     }
+@@ -1116,7 +1148,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+ 
+         for (i = 0; i < screen_resources->noutput; ++i)
+         {
+-            enum_output_info = pXRRGetOutputInfo( gdi_display, screen_resources, screen_resources->outputs[i] );
++            enum_output_info = get_output_info( screen_resources, screen_resources->outputs[i] );
+             if (!enum_output_info)
+                 goto done;
+ 
+@@ -1140,7 +1172,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+ 
+             if (enum_output_info->crtc)
+             {
+-                enum_crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, enum_output_info->crtc );
++                enum_crtc_info = get_crtc_info( screen_resources, enum_output_info->crtc );
+                 if (!enum_crtc_info)
+                     goto done;
+ 
+@@ -1242,14 +1274,11 @@ static void xrandr14_register_event_handlers(void)
+     if (!pXRRQueryExtension( display, &event_base, &error_base ))
+         return;
+ 
+-    pXRRSelectInput( display, root_window,
+-                     RRCrtcChangeNotifyMask | RROutputChangeNotifyMask | RRProviderChangeNotifyMask );
+-    X11DRV_register_event_handler( event_base + RRNotify_CrtcChange, xrandr14_device_change_handler,
+-                                   "XRandR CrtcChange" );
+-    X11DRV_register_event_handler( event_base + RRNotify_OutputChange, xrandr14_device_change_handler,
+-                                   "XRandR OutputChange" );
+-    X11DRV_register_event_handler( event_base + RRNotify_ProviderChange, xrandr14_device_change_handler,
+-                                   "XRandR ProviderChange" );
++    pXRRSelectInput( display, root_window, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
++                     RROutputChangeNotifyMask | RRProviderChangeNotifyMask );
++    X11DRV_register_event_handler( event_base + RRScreenChangeNotify, xrandr14_device_change_handler,
++                                   "XRandR ScreenChange" );
++    X11DRV_register_event_handler( event_base + RRNotify, xrandr14_device_change_handler, "XRandR Notify" );
+ }
+ 
+ /* XRandR 1.4 display settings handler */
+@@ -1366,7 +1395,7 @@ static BOOL xrandr14_get_modes( x11drv_settings_id id, DWORD flags, struct x11dr
+     if (!screen_resources)
+         goto done;
+ 
+-    output_info = pXRRGetOutputInfo( gdi_display, screen_resources, output );
++    output_info = get_output_info( screen_resources, output );
+     if (!output_info)
+         goto done;
+ 
+@@ -1382,7 +1411,7 @@ static BOOL xrandr14_get_modes( x11drv_settings_id id, DWORD flags, struct x11dr
+     if (!crtc)
+         crtc = get_output_free_crtc( screen_resources, output_info );
+     if (crtc)
+-        crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, crtc );
++        crtc_info = get_crtc_info( screen_resources, crtc );
+ 
+     /* If the output is connected to a CRTC, use rotations reported by the CRTC */
+     if (crtc_info)
+@@ -1483,13 +1512,13 @@ static BOOL xrandr14_get_current_mode( x11drv_settings_id id, DEVMODEW *mode )
+     if (!screen_resources)
+         goto done;
+ 
+-    output_info = pXRRGetOutputInfo( gdi_display, screen_resources, output );
++    output_info = get_output_info( screen_resources, output );
+     if (!output_info)
+         goto done;
+ 
+     if (output_info->crtc)
+     {
+-        crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, output_info->crtc );
++        crtc_info = get_crtc_info( screen_resources, output_info->crtc );
+         if (!crtc_info)
+             goto done;
+     }
+@@ -1580,7 +1609,7 @@ static LONG xrandr14_set_current_mode( x11drv_settings_id id, const struct x11dr
+     if (!screen_resources)
+         return ret;
+ 
+-    output_info = pXRRGetOutputInfo( gdi_display, screen_resources, output );
++    output_info = get_output_info( screen_resources, output );
+     if (!output_info || output_info->connection != RR_Connected)
+         goto done;
+ 
+@@ -1617,7 +1646,7 @@ static LONG xrandr14_set_current_mode( x11drv_settings_id id, const struct x11dr
+             goto done;
+     }
+ 
+-    crtc_info = pXRRGetCrtcInfo( gdi_display, screen_resources, crtc );
++    crtc_info = get_crtc_info( screen_resources, crtc );
+     if (!crtc_info)
+         goto done;
+ 
+@@ -1679,6 +1708,7 @@ void X11DRV_XRandR_Init(void)
+ 
+     /* see if Xrandr is available */
+     if (!pXRRQueryExtension( gdi_display, &event_base, &error_base )) return;
++    xrandr_error_base = error_base;
+     X11DRV_expect_error( gdi_display, XRandRErrorHandler, NULL );
+     ok = pXRRQueryVersion( gdi_display, &major, &minor );
+     if (X11DRV_check_error() || !ok) return;
+@@ -1707,7 +1737,7 @@ void X11DRV_XRandR_Init(void)
+ 
+         for (i = 0; i < screen_resources->noutput; ++i)
+         {
+-            output_info = pXRRGetOutputInfo( gdi_display, screen_resources, screen_resources->outputs[i] );
++            output_info = get_output_info( screen_resources, screen_resources->outputs[i] );
+             if (!output_info)
+                 continue;
+ 
+diff --git a/server/user.h b/server/user.h
+index 3e4523b518e6..751f176e4107 100644
+--- a/server/user.h
++++ b/server/user.h
+@@ -26,6 +26,7 @@
+ #include "unicode.h"
+ 
+ struct thread;
++struct message;
+ struct region;
+ struct window;
+ struct msg_queue;
+@@ -85,6 +86,7 @@ struct desktop
+     struct key_repeat    key_repeat;       /* key auto-repeat */
+     unsigned int         clip_flags;       /* last cursor clip flags */
+     user_handle_t        cursor_win;       /* window that contains the cursor */
++    struct message      *cursor_msg;       /* cursor update awaiting native completion */
+     desktop_shm_t       *shared;           /* desktop session shared memory */
+ };
+ 
+@@ -92,6 +94,7 @@ struct desktop
+ 
+ extern user_handle_t alloc_user_handle( void *ptr, volatile void *shared, unsigned short type );
+ extern void *get_user_object( user_handle_t handle, unsigned short type );
++extern process_id_t get_user_object_process( user_handle_t handle, unsigned short type );
+ extern void *get_user_object_handle( user_handle_t *handle, unsigned short type );
+ extern user_handle_t get_user_full_handle( user_handle_t handle );
+ extern void *free_user_handle( user_handle_t handle );
+@@ -234,7 +237,7 @@ static inline int point_in_rect( const struct rectangle *rect, int x, int y )
+ 
+ static inline int scale_dpi( int val, unsigned int dpi_from, unsigned int dpi_to )
+ {
+-    unsigned int num = dpi_to, den = dpi_from;
++    __int64 num = dpi_to, den = dpi_from;
+     if (val >= 0) return (val * num + (den / 2)) / den;
+     return ((__int64)val * num - (den / 2)) / den;
+ }
+diff --git a/server/window.c b/server/window.c
+index a35a4036da42..fbe6871e4c6c 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -74,6 +74,7 @@ struct window
+     struct region   *update_region;   /* update region (relative to window rect) */
+     unsigned int     is_linked : 1;   /* is it linked into the parent z-order list? */
+     unsigned int     is_layered : 1;  /* has layered info been set? */
++    unsigned int     input_transparent : 1; /* excluded from hit testing by the window driver */
+     unsigned int     is_orphan : 1;   /* is window orphaned */
+     unsigned int     set_foreground : 1;/* has window been foreground once */
+     unsigned int     color_key;       /* color key for a layered window */
+@@ -440,37 +441,32 @@ static int link_window( struct window *win, struct window *previous )
+     return old_prev != win->entry.prev;
+ }
+ 
+-static void sync_parent_monitor_dpi( struct window *win )
++static void update_window_monitor_dpi( struct window *win, unsigned int dpi, struct ratio scale )
+ {
+     struct window *child;
+ 
++    if (win->shared->dpi == dpi && win->shared->scale.num == scale.num && win->shared->scale.den == scale.den) return;
+     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+     {
+-        shared->dpi         = win->parent->shared->dpi;
+-        shared->scale       = win->parent->shared->scale;
++        shared->dpi     = dpi;
++        shared->scale   = scale;
+     }
+     SHARED_WRITE_END;
+ 
++    /* A top-level window selects its own monitor. Its children use that monitor's DPI. */
++    if (!win->parent) return;
+     LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+-        sync_parent_monitor_dpi( child );
++        update_window_monitor_dpi( child, dpi, scale );
++    LIST_FOR_EACH_ENTRY( child, &win->unlinked, struct window, entry )
++        update_window_monitor_dpi( child, dpi, scale );
+ }
+ 
+ static void set_window_monitor_dpi( struct window *win )
+ {
+     struct monitor_info *info;
+-    struct window *child;
+-
+-    if (!(info = get_monitor_from_rect( win->desktop->winstation, &win->window_rect, false ))) return;
+-
+-    SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+-    {
+-        shared->dpi     = info->dpi;
+-        shared->scale   = info->scale;
+-    }
+-    SHARED_WRITE_END;
+ 
+-    LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+-        sync_parent_monitor_dpi( child );
++    if ((info = get_monitor_from_rect( win->desktop->winstation, &win->window_rect, false )))
++        update_window_monitor_dpi( win, info->dpi, info->scale );
+ }
+ 
+ /* attach or detach the parent window thread input if necessary */
+@@ -509,7 +505,7 @@ static int set_parent_window( struct window *win, struct window *parent )
+         link_window( win, WINPTR_TOP );
+ 
+         if (is_desktop_window( parent )) set_window_monitor_dpi( win );
+-        else sync_parent_monitor_dpi( win );
++        else update_window_monitor_dpi( win, parent->shared->dpi, parent->shared->scale );
+ 
+         if (win->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))
+             update_pixel_format_flags( win );
+@@ -741,6 +737,7 @@ static struct window *create_window( struct window *parent, struct window *owner
+     win->update_region  = NULL;
+     win->is_linked      = 0;
+     win->is_layered     = 0;
++    win->input_transparent = 0;
+     win->is_orphan      = 0;
+     win->set_foreground = 0;
+     win->text           = NULL;
+@@ -956,7 +953,7 @@ int is_window_visible( struct window *win )
+ 
+ int is_window_transparent( struct window *win )
+ {
+-    return win && is_layered( win ) && is_transparent( win );
++    return win && (win->input_transparent || (is_layered( win ) && is_transparent( win )));
+ }
+ 
+ static bool is_window_using_parent_dc( struct window *win )
+@@ -979,7 +976,7 @@ static int is_point_in_window( struct window *win, int *x, int *y, unsigned int
+ {
+     if (!is_visible( win )) return 0;
+     if (is_disabled( win ) && is_child( win )) return 0;
+-    if (is_layered( win ) && is_transparent( win )) return 0;
++    if (is_window_transparent( win )) return 0;
+     map_dpi_point( win, x, y, dpi, get_window_dpi( win ) );
+     if (!point_in_rect( &win->visible_rect, *x, *y ))
+         return 0;  /* not in window */
+@@ -1574,6 +1571,9 @@ static void crop_children_update_region( struct window *win, struct rectangle *r
+     struct region *tmp;
+     struct rectangle child_rect;
+ 
++    /* Top-level update regions are independent of the desktop bounds, just like their visible regions. */
++    if (is_desktop_window( win )) return;
++
+     LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+     {
+         if (!is_visible( child )) continue;
+@@ -2567,6 +2567,13 @@ DECL_HANDLER(set_window_info)
+         return;
+     }
+ 
++    if (req->offset == WINE_GWL_INPUT_TRANSPARENT && req->internal)
++    {
++        if (!win->thread || win->thread->process != current->process) set_error( STATUS_ACCESS_DENIED );
++        else win->input_transparent = !!req->new_info;
++        return;
++    }
++
+     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+     {
+         switch (req->offset)

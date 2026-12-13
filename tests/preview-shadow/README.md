@@ -1,24 +1,15 @@
-# 图片预览阴影输入回归
+# 附属装饰层输入回归
 
-`policy.c` 在独立 Wine prefix 中创建真实窗口并运行实际的 `titlebar-managed.exe`，不模拟 Wine API。
-ImagePreview 是无 owner 的普通顶层窗口；它的 PerryShadowWnd 才是 owned popup，避免把预览错误建成对话框。
+[正式回归](../README.md#选择范围)中的 `preview-shadow` 组使用 `policy.c` 在独立的 Wine 用户目录中创建主窗口、阴影和标题栏。
+驱动按 `WINE_X11_FRAME_DECORATION_CLASSES` 声明的装饰角色同时处理 X11 输入形状和 Win32 命中测试，应用样式保持原值。
+回归检查附着关系、输入形状、正文与标题层点击，以及独立窗口的输入行为。
+用 `WindowFromPoint` 检查阴影露在主体之外的区域。挂接和更换所有者时应穿透，解除挂接后应能命中自身。
+点击前等待目标外框和正文可见，并确认原生鼠标命中目标外框。
+私有 GNOME 会话保留窗口动画。点击前确认目标的映射动画已结束、变换恢复原值。
+解除所有者关系后以一次点击检查输入投递，并要求其他窗口的点击计数保持不变。
 
-```bash
-python3 run.py --runtime /path/to/wine --candidate /path/to/titlebar-managed.exe \
-  --baseline /path/to/old/titlebar-managed.exe --output /path/to/new-result-directory
+单独运行时，在 `tests/preview-shadow/` 目录执行以下命令。
+
+```sh
+python3 run.py --runtime /path/to/wine --output /path/to/new-result-directory
 ```
-
-需要 MinGW、Xvfb、xauth 和 xwininfo。已有 `policy.c` 编译结果时可用 `--fixture` 传入。
-测试使用自己的 Xvfb、Xauthority、XDG runtime 目录和无账号 prefix，不连接宿主桌面。
-
-两种 `WINE_X11_OWNED_FRAME` 模式都检查：主窗口阴影仍然穿透，新增的预览阴影也穿透；
-其他 owner、非 layered 阴影、交互窗口、预览标题栏、子窗口以及跨进程 owner/阴影均不修改。
-窗口普通 style 和矩形必须保持不变。批量创建 24 个独立预览阴影，核对全部处理且诊断结束摘要完整。
-watch 模式还检查新建预览阴影在下一次一秒轮询前被 SHOW hook 处理。
-随后连续创建 32 个可见阴影，让应用线程在首次 `WM_STYLECHANGING` 中停留 750 毫秒，
-覆盖助手等待跨进程窗口调用时再次进入 SHOW 回调的路径。
-持续读取输出管道，核对所有阴影均完成处理、33 组诊断完整，并逐窗口检查前后记录配对。
-33 组包含前面的单窗口 SHOW 用例；修复前的逐窗口 flush 版本会在此丢失、混杂日志。
-
-真实客户端另需验证：OCR 文字可用鼠标选择并复制，最大化/恢复、标题栏拖动、边缘缩放和关闭仍正常。
-隔离策略测试不等价于 reporter 的 niri/Mutter 环境已完整复现。

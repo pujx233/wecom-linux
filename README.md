@@ -1,44 +1,50 @@
 # 企业微信 Linux 适配版
 
-## 版本
+在 Linux 上使用企业微信 **5.0.13.8035**。本项目是非官方适配版，内置 Wine 12.0-rc2，支持 X11 和 Wayland（通过 XWayland），无需另装 Wine。
 
-企业微信 **5.0.13.8035**，内置私有 **Wine 11.20**（amd64，glibc >= 2.38，wineserver 协议 964）。
-当前测试版为 **5.0.13.8035-8~rc12**（预发布）。
+**[下载 5.0.13.8035-10 预发布版](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-10)**　本版支持在 Wayland 下选择显示器截图，修复了邮件添加附件后关窗卡死、XFCE 任务栏无法恢复主窗口等问题。[查看完整变更](CHANGELOG.md)
 
-## 主要修复
+## 下载安装
 
-- **输入法**：修复聊天/搜索串词、快速输入提交旧词、候选框抖动、邮件正文输入及 IBus 重启重连。
-- **窗口与交互**：修复主窗四角缩放、菜单/阴影显示、niri 黑斑、切工作区误最小化、锁屏覆盖 Dock、WeMail 辅助窗抢焦点及托盘黑块。
-- **文件与剪贴板**：接入 XDG 原生文件对话框与文件管理器，修复附件另存为、手输路径选择、图片复制及 32/64 位剪贴板兼容。
-- **会议与稳定性**：修复会议启动、视频设置崩溃、高 DPI 二次缩放及 GNOME 46 X11 截图错屏；降低后台 CPU 与内存占用，支持无感升级与前缀自动维护。
+适用于使用 DEB 包的 amd64（x86-64）系统，要求 glibc 2.38 或更高版本。Wayland 会话还需安装 XWayland。
+
+从发布页下载 `com.qq.wecom.spark_5.0.13.8035-10_amd64.deb` 和 `SHA256SUMS`，放在同一目录。升级时请先完全退出企业微信。
+
+在下载目录打开终端，校验通过后安装。
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS &&
+  sudo apt install ./com.qq.wecom.spark_5.0.13.8035-10_amd64.deb
+```
+
+安装后从应用菜单打开“企业微信”。升级会保留账号和聊天数据。默认用户目录为 `~/.local/share/wecom/prefix`，日志位置和配置方法见[使用说明](UBUNTU.md#运行配置与用户目录)。
+
+## 主要功能
+
+- **聊天与邮件**　使用系统中文输入法。在聊天框中更换字体会保留未选定的拼音，切到搜索框时会取消这次输入。
+- **文件与剪贴板**　用系统文件对话框选择附件，在文件管理器中定位文件，在企业微信和其他应用之间复制文件或图片。
+- **窗口与缩放**　拖动窗口边角调整大小，在主窗口、邮件、微盘和图片预览之间切换。启动时自动读取桌面缩放，也可[手动设置 DPI](UBUNTU.md#显示缩放)。
+- **截图**　在 Wayland 下点击截图工具，先在系统对话框中选择显示器，再回到企业微信框选并保存。[查看截图依赖和操作步骤](UBUNTU.md#wayland-截图)
+- **会议**　从主屏或副屏发起会议。会议窗口首次在发起屏幕上打开，隐藏后再打开时保留上次位置。
 
 ## 已知限制
 
-- Wayland 屏幕共享和部分 XWayland 截图仍为黑屏（待接入 Portal/PipeWire 采集后端）。
-- 从副屏发起快速会议仍可能打开在主屏。已开的每显示器 DPI 感知窗口和分数缩放仍待完善。
-- 更改分辨率并切换主屏后，普通主窗口偶发保留切屏过程中的异常尺寸。
-- 双屏 200% 下显式跨屏/横跨双屏全屏受原版 Mutter 索引问题限制；托盘“更多操作”菜单可能居中。
-- 聊天框未提交拼音直接切搜索偶发误提交组合文本；退出“显示桌面”后主窗可能保持最小化，需从托盘唤回。
-- 快速最大化、还原或拖动时偶发短暂旧画面；少数旧硬件 GPU 故障（#4）及特定环境拖动抖动（#12）尚未复现定位。
+- 展开文件类型列表后连按两次 Esc 取消，键盘焦点可能转到其他应用。
+- 会议中更改分辨率或缩放，窗口可能移位或放大。双屏间拖动窗口时，输入法候选框偶尔会留在原屏。
+- 会议共享时直接切到未授权的屏幕，预览可能变黑。请退出选择器，重新发起共享并授权目标屏幕。部分 Linux 原生窗口可能不在列表中，接收端画面仍待验证。
+- 部分桌面上，新消息可能没有系统通知或任务栏提醒。长时间空闲时的 CPU 占用仍在排查。
+- KDE 混合缩放下有窗口黑边或闪黑的报告，GNOME 46 X11 下拖动窗口时标题栏可能抖动。部分 AMD 显卡用户还报告了图形故障。
 
-## 安装
+各桌面环境的具体症状见[问题处理进度](docs/issue-review.md)，打包与回归情况见[验证记录](docs/wine-validation.md)。
 
-从 [GitHub Releases](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-8-rc12) 下载 DEB 和 `SHA256SUMS`：
+## 问题反馈与文档
 
-```sh
-sha256sum -c SHA256SUMS
-sudo apt install ./com.qq.wecom.spark_5.0.13.8035-8.rc12_amd64.deb
-```
+遇到问题可先查[已有反馈](https://github.com/pujx233/wecom-linux/issues)。提交问题时请附上安装包版本、发行版、桌面环境、X11 或 Wayland 会话类型和复现步骤。涉及多屏时，请注明主副屏布局及各屏缩放比例。
 
-在应用菜单启动“企业微信”。升级保留原账号和聊天数据，用户目录位于 `~/.local/share/wecom/prefix`。
+- [使用与构建](UBUNTU.md) · [设计说明](docs/design-notes.md) · [Wine 补丁](patches/wine/README.md)
+- [隔离回归](tests/README.md) · [实机回归](tests/REAL-CLIENT.md)
 
-## 文档
-
-- [使用与构建](UBUNTU.md) · [变更日志](CHANGELOG.md) · [设计说明](docs/design-notes.md)
-- [Wine 补丁说明](patches/wine/README.md) · [回归测试](tests/README.md) · [验证摘要](packaging/validation.json) · [第三方许可](THIRD-PARTY.md)
-
-企业微信和图标属于腾讯，基础适配来自 [tbsangel/archlinux-wine-wecom-setup](https://github.com/tbsangel/archlinux-wine-wecom-setup)。
-问题反馈请提交至 [GitHub Issues](https://github.com/pujx233/wecom-linux/issues)。
+企业微信、商标和图标属于腾讯。基础适配来自 [tbsangel/archlinux-wine-wecom-setup](https://github.com/tbsangel/archlinux-wine-wecom-setup)。组件来源及许可见[第三方声明](THIRD-PARTY.md)。
 
 ## 支持项目
 

@@ -1,64 +1,198 @@
-# 设计说明与关键约束
+# 企业微信 Linux 适配设计
 
-本文记录企业微信 5.0.13.8035 在私有 Wine 11.20（X11/XWayland）上的实现原理与适用条件。
+企业微信通过包内的 Wine 运行。窗口由 `winex11.drv` 管理，在 Wayland 会话中通过 XWayland 显示。
+桌面文件选择和选屏授权使用系统 Portal。版本、补丁及接口见 [Wine 补丁说明](../patches/wine/README.md)，实际覆盖范围见[验证说明](wine-validation.md)。
 
-## 1. 窗口合成、原生外框与窗口状态
+## 窗口与绘制
 
-### 共享原生外框（Owned Frame）
-- 企微主窗口与装饰层（`PerryShadowWnd`、`TitleBarWindow`）在 Win32 侧是多个独立 HWND。开启 `WINE_X11_OWNED_FRAME=1` 后，Wine 为 owner 创建单个 ARGB 原生外框窗口，通过环境变量显式声明附属类（`WINE_X11_FRAME_ATTACHED_CLASSES`）和后方装饰类（`WINE_X11_FRAME_DECORATION_CLASSES`），避免把普通弹窗误并入外框。
-- 附属层必须按 owner 的同一 Win32 逻辑坐标快照提交；若主体取新原生坐标、阴影取旧逻辑坐标，会在拖动或缩放时出现位移叠加与撕裂。
-- 手工合成使用 XComposite + XRender + XDamage + Shape：
-  - `XDamageSubtract` 后必须 `XSync`，否则另一条 GDI 连接上的绘制会被延迟到达的清除吞掉，导致 `XDamageReportNonEmpty` 不再触发。
-  - 跨连接对子窗口调用 `XCompositeNameWindowPixmap` 必须包在局部错误作用域内并同步确认成功，防止子窗口同时隐藏/销毁导致后续 `XRenderCreatePicture` 触发致命 `BadPixmap`/`BadMatch`；`Shape` 查询失败时释放资源跳过。
-  - 重定向子窗口会裁剪外框背景，因此在 resize/Expose 时需用 `IncludeInferiors` 主动提交已完成缓冲；目标大于已有缓冲时使用 `PictOpSrc` 整幅提交，让超出部分保持透明而非黑边。
-  - 嵌套 `WS_CHILD` 绘制完成时通过 `GA_ROOT` 通知顶层外框，外进程提交先 `XSync(gdi_display)` 再异步通知所有者。
-  - 容器在直接绘制与内存表面间切换时，需在更换 DC backing 前保存有效像素，切换后通过 `move_window_bits_surface` 恢复，避免首次切文档出现侧栏白屏。
+[共享外框设计](window-management-refactor.md)说明了窗口分组、位置请求、宿主回执和输入处理。主体、标题栏和阴影共用一个原生外框，各个 Win32 窗口仍独立接收消息。
+外框布局按同一次位置快照提交，纯绘制只使用已经提交的布局。
 
-### 四角缩放命中与服务端协议 964
-- 主窗口的顶角常被 `TitleBarWindow` 覆盖，底角常被圆角 Shape 裁掉。对 `WINE_X11_FRAME_RESIZE_CLASSES` 对应的外框开放四个小角输入区域，在 `init_win_context` 和 `alloc_win_data` 缓存类别匹配，仅当 owner 的 `WM_NCHITTEST` 返回四角 `HT*` 时将输入路由给 owner。
-- 命中码复用现有硬件鼠标消息标志位的高字节（`HWMSG_NC_HIT_MASK`），并在投递 `WH_MOUSE_LL` 前清除。这样无需扩展 wineserver 协议（保持 **964**），确保新版启动器在旧实例运行期间仍能正常唤回与剪贴板互通。
+### 合成与跨进程绘制
 
-### 最大化、全屏与工作区状态
-- **工作区切换**：GNOME 对非当前工作区设置 `WM_STATE=IconicState` 但不设 `_NET_WM_STATE_HIDDEN`。Wine 区分只读 `HIDDEN` 状态与客户端请求，避免将切工作区误转成 `WS_MINIMIZE`。
-- **首次最大化与锁屏恢复**：窗口直接以 `WS_MAXIMIZE` 映射时，先按保存的普通几何映射、待映射确认后再请求最大化，确保 WM 保存正确的还原尺寸；`sync_window_position` 按当前 Win32 `WS_MINIMIZE` 而非上一轮 Iconic 状态判断是否跳过同步；`WM_SIZE` 中重报当前矩形不凭整屏尺寸误判为全屏。
-- **非受管弹窗焦点**：`_NET_ACTIVE_WINDOW` 只跟踪受 WM 管理的窗口。`X11DRV_GetWindowStateUpdates` 在发现同线程非受管弹窗实际持有 `XGetInputFocus` 时保留其前台身份，避免会议菜单等 Qt override-redirect 弹窗被立即关闭。
-- **Mutter 200% 全屏选屏限制**：原版 Mutter 50.1 在 200% 缩放下比较逻辑矩形与 Xinerama 协议像素会算错索引。Wine 在窗口已位于目标单屏且此前未指定屏号时改发默认全屏消息以规避；显式跨屏/横跨双屏全屏仍受宿主 Mutter 限制。
-- **96 DPI 奇数尺寸菜单**：200% 缩放下奇数逻辑尺寸会被 Mutter 取整为偶数。需先消费宿主接受的尺寸回执再合并附属边距，避免外框固定尺寸提示在奇偶间震荡卡死 XSync。
+构建时需要 XComposite、XRender、XDamage 和 Shape。缺少 XDamage 时，附属阴影无法随主体合成，可能出现副屏阴影偏移和边缘输入失效。
 
-### 动态桌面 DPI
+- `XDamageSubtract` 后执行 `XSync`。否则，较晚到达的清除操作可能吞掉另一条 GDI 连接上的绘制，使 `XDamageReportNonEmpty` 不再触发。
+- 跨连接调用 `XCompositeNameWindowPixmap` 时，局部捕获错误并同步确认结果。子窗口同时隐藏或销毁时，继续调用 `XRenderCreatePicture` 可能触发 `BadPixmap` 或 `BadMatch`。查询形状失败时释放资源并跳过该层。
+- 重定向子窗口会裁剪外框背景。尺寸变化和 `Expose` 到达时，用 `IncludeInferiors` 提交已完成缓冲。目标大于缓冲时用 `PictOpSrc` 整幅提交，超出部分保持透明。
+- 嵌套子窗口完成绘制后通过 `GA_ROOT` 通知顶层外框。跨进程提交先执行 `XSync(gdi_display)`，再异步通知所有者。
+- 文档容器在直接绘制和内存表面之间切换时，先保存有效像素，切换后通过 `move_window_bits_surface` 恢复，避免侧栏白屏。
 
-- XRandR 布局与 `RESOURCE_MANAGER` 中的 `Xft.dpi` 分别到达。Wine 发布显示器表后通知窗口线程按当前原生位置重算坐标，系统 DPI 感知窗口保留自己的 Win32 逻辑尺寸。
-- 顶层窗口切换显示器 DPI 时，wineserver 同步更新其子窗的有效及物理 DPI。输入转换和客户区原点使用同一比例。
-- Mutter 在逻辑尺寸等价时可能发送 synthetic `ConfigureNotify`，原生 drawable 仍停在旧尺寸。共享外框用 X11 实际尺寸确认请求。若合成器保留旧尺寸，借助 XSync 挂起呈现，等原生尺寸确认后提交目标外框和新缓冲。
-- 缩放表面可能先把像素转存到目标缓冲，首帧同步推迟目标上传。绘制完成后补交该目标缓冲，避免客户区变黑。
+微盘最大化时，宿主可能先确认状态、后返回尺寸。外框保留目标矩形，避免向应用反馈旧的普通窗口尺寸。
+跨进程网页子窗可能在换帧时才知道目标大小。`X11DRV_client_surface_present()` 按源窗口实际分配的宽高复制已完成的画面，再为下一帧调整离屏窗口和设备上下文。提前改变源窗口尺寸会丢失刚画好的一帧。直接使用 GDI 的窗口仍能在释放设备上下文时提交。
 
-## 2. 输入法（XIM / IMM32 / CEF / RichEdit）
+### 命中、层级与焦点
 
-- **跨进程组合输入（邮件 CEF 107）**：正文 `Chrome_WidgetWin_0` 与外层 Qt 主窗分属不同进程，原生 XIC 在外层线程。Wine 将 UTF-16 组合载荷按当前焦点转发至同 `GA_ROOT` 的外进程子窗，候选坐标回到 XIC 所属线程设置；启动器传 `--disable-features=TSFImeSupport` 让 CEF 107 走 IMM32 路径。
-- **独立 XIC 状态与重连**：每个 XIC 独立持有 `comp_str`、游标与重置标志并做引用计数，失焦或切窗口时重置旧 XIC 避免串词。取消使用 Xlib 进程级 `XRegisterIMInstantiateCallback`（会跨线程回调并引发 `_XAllocID` 崩溃），改为各线程监听自己显示连接的 `XIM_SERVERS` 属性变化重连。
-- **GNOME Wayland `ibus-x11` 生命周期**：桌面自带的 `ibus-x11` 随 IBus 退出后不会自动拉起。启动器通过 `runtime/compat/ibus-xim.py` 为企微维护具名 XIM 前端并在 IBus 重启时自动恢复。
-- **聊天与搜索同窗串词**：两者共用同一个 HWND 和 HIMC，DuiLib 的 `CRichEditUI` 仅在 `IsFixRichEditImeContext` 开启时发送 `WM_KILLFOCUS` 与提供 host HIMC。`msftedit` 仅在 `AppDefaults\WXWork.exe\RichEdit\DuiLibIMEContext=1` 时通过 COM 聚合调用 DuiLib 导出的 `SetFixRichEditImeContext(TRUE)`。
-- **私有 `libX11` 同步派发回调**：系统 libX11 在同步 `SetICValues`/`ResetIC` 期间会把预编辑回调留在 `pending_callbacks` 队列，直到下一次输入到达才派发，导致快速输入切焦点时提交旧词。私有 `libX11` 在同步请求返回前排空队列，并用栈上 `alive` 标记防回调重入销毁 IC 导致 UAF。
-- **候选框定位优先级**：应用可先后调用 `ImmSetCandidateWindow`、`ImmSetCompositionWindow` 与 `SetCaretPos`。`win32u` 通过 USER32 dispatch callback 读取当前 HIMC 的显式 `CANDIDATEFORM`，优先于后续 composition/caret 通知；无显式 candidate 时使用当前焦点线程的真实光标高度；`CFS_RECT` 遵循 Windows 规范按 `rcArea` 定位。
+`set_frame_owner` 同时更新 X11 装饰角色和 Wine 服务端的输入透明标志。`ShapeInput` 控制原生事件，`WindowFromPoint` 和没有原生目标的鼠标消息还需按 Win32 层级命中。
+两条路径都跳过已挂接的装饰，解绑后恢复。驱动复用 `set_window_info` 的内部字段，保留应用的扩展样式和请求布局。
 
-## 3. 文件对话框、剪贴板与托盘通知
+可调整大小的窗口使用连续的系统边框。圆角缺口和边缘命中进入 `WM_SETCURSOR`、`WM_NCLBUTTONDOWN`、`WM_SYSCOMMAND(SC_SIZE)`。
+最大化、最小化、全屏或禁用时不补充缩放命中，已有鼠标捕获优先。
 
-- **原生文件对话框（XDG Portal）**：`comdlg32` 补齐初始目录通知，当 COM 回调请求 `IShellBrowser`（如企微图片选择）或使用旧式接口时自动回退 Wine 窗口；普通 `IFileDialog` 走 `org.freedesktop.portal.FileChooser`。保存对话框同时带 `FOS_PICKFOLDERS` 时保留文件名并在目录内导航。
-- **OLE 剪贴板跨位数兼容**：`CF_BITMAP` 同时声明多个介质时固定按 `TYMED_GDI` 渲染；`Ole Private Data` 解码同时识别 32/64 位 `FORMATETC` 布局与发布端对象窗口句柄宽度。
-- **原生 SNI 托盘与通知**：`winex11.drv` 内置独立 D-Bus 线程实现 `StatusNotifierItem` 与 `org.freedesktop.Notifications`。空图标句柄输出透明像素避免黑块；菜单文案依据 `setlocale(LC_MESSAGES, NULL)` 选择中英文；GUI 事件通过独立 `worker_display` 的 `InputOnly` 窗口桥接回 Explorer 线程。
+Xfwm4 切换任务时，原生层级变化可能早于前台通知。若按旧 Win32 顺序重新排列，已获焦点的微盘会被主窗遮挡。
+独立任务窗口跟随桌面层级。应用主动调用 `SetWindowPos(HWND_TOP)` 时，驱动向原生外框提交相对顺序，`SWP_NOACTIVATE` 保留原来的焦点。预览、资料卡和工具窗仍按组内关系排序。
+`HWND_NOTOPMOST` 先确定置顶层边界，再约束弹窗与 owner 的顺序，避免插入到自身之后却没有清除 `WS_EX_TOPMOST`。
 
-## 4. 会议组件、WeMail 与共享内存
+从任务栏恢复时，桌面已报告 `NormalState`，焦点变化引起的刷新仍可能带有 `WS_MINIMIZE`。纯刷新保留当前映射状态，避免再次请求 `IconicState`。
+`_NET_ACTIVE_WINDOW` 只跟踪受管窗口。同线程非受管弹窗持有 `XGetInputFocus` 时，`X11DRV_GetWindowStateUpdates` 保留其前台身份，避免会议菜单刚打开就关闭。
 
-- **会议（WeMeet）加载与 DPI**：补充双架构内建 `slwga.dll`（导出 `SLIsGenuineLocal` 返回 `E_NOTIMPL`）解决 `wemeet_platform.dll` 静态导入失败；`qcap/v4l.c` 补齐 32 位 `AM_MEDIA_TYPE.pUnk` 初始化修复视频设置崩溃；User32 通过 IFEO `wineInitialThreadDpiAwareness` 让 `wwmapp.exe` 在建首窗前处于正确 DPI 上下文，避免 200% 下二次缩放；`server/user.h` 用 64 位有符号整数修复负坐标 DPI 缩放溢出；`win32u` 补齐 `WM_DPICHANGED` 跨进程矩形封送。
-- **WeMail 焦点补丁**：`WeMail.exe` 的 1×1 `MonitorWidget` 未设不接受焦点标志。`patch-wemail.py` 校验 `WeMail.exe` 与 `platforms/qwindows.dll` 指纹后注入 `Qt::WindowDoesNotAcceptFocus` → `WS_EX_NOACTIVATE`，空闲启动时扫描所有版本号缓存目录并以 `renameat2(RENAME_EXCHANGE)` 原子替换。因 `WeMail.exe` 导入 `WinVerifyTrust`，补丁暂不清除其 PE 签名目录。
-- **PE/CEF 共享只读缓存**：`server/mapping.c` 将 `libcef.dll` 及未页对齐只读 PE 节重定位后封存为只读缓存共享给各进程以 COW 映射。磁盘缓存（`O_TMPFILE`）在建立可写映射前必须用 `posix_fallocate` 预留缓存头与所有只读节空间（含零填充），避免空间不足时写入稀疏页触发 `SIGBUS` 拖垮 wineserver。
+### 最大化、全屏和工作区
 
-## 5. 升级、前缀隔离与已知未解根因
+面板隐藏后，工作区可能与整个显示器大小相同。窗口请求最大化时，先通过 `_MOTIF_WM_HINTS` 公布允许的操作，再提交 `_NET_WM_STATE`。
+这样即使窗口没有 `WS_MAXIMIZEBOX`，宿主也能接受应用主动发起的最大化。
 
-- **前缀升级机制**：`prefix-state.py` 区分企微客户端进程与残留 Wine 后台服务；客户端运行时保留会话延后升级，退出后先结束残留后台再同步。`package.py` 从 `release.json` 生成 `wine-prefix-files.json`（26 个 PE 路径），新装模板与 `configure-prefix.py` 老前缀升级共用同一份清单。
-- **当前仍待解决的场景**：
-  1. **切屏/变分辨率后主窗尺寸漂移**：100% 阶段外框按原像素重提交几何后，切回 200% 并降分辨率时原版 GNOME Shell/Mutter 会向共享外框发出错误的 `4464×2240` `ConfigureNotify`，隔离复现中外框事件先于窗口线程收到 RandR 通知，Wine 随即把变化写回客户窗口。布局过渡与用户主动缩放仍需可靠区分。
-  2. **副屏发起会议仍落主屏**：WeMeet 内部存在 `QPointFromNative → screenAt → primaryScreen` 回退，实机中复用的 `wwmapp` 调用 `GetHomeScreenRect` 得到无效矩形，`wemeet_migration.dll` 随即取主屏工作区。稍后的 `screenAt(1440, 210)` 调用成功。
-  3. **会中动态切换缩放**：已开的每显示器 DPI 感知会议窗需要 DPI 通知和真实 drawable 同步。
-     GNOME Wayland 登录态采样中，切回 200% 时窗口先读到旧的 96 DPI，合成器保留 `1924×1284` drawable。
-  4. **Wayland 屏幕共享黑屏**：正式采集已确认走 32 位 `xcast.dll` 的 `IDXGIOutput1::DuplicateOutput`（缩略图走 `BitBlt`/`PrintWindow`），需后续单独立项接入 ScreenCast Portal / PipeWire 采集后端。
+首次显示就带 `WS_MAXIMIZE` 的窗口先按普通尺寸映射，待映射确认后再最大化，让 WM 保存正确的还原尺寸。
+宿主确认最大化后，Wine 仍更新子窗口和堆叠顺序，避免重复提交位置和尺寸使 Mutter 把无边框窗口判为全屏。
+应用仍可在保留最大化样式时主动请求全屏。还原时提交完整的位置和宽高，直到宿主确认前保留目标，避免过渡期的 `ConfigureNotify` 覆盖正常尺寸。
+
+- GNOME 切换工作区时可能设置 `WM_STATE=IconicState`，却没有设置 `_NET_WM_STATE_HIDDEN`。驱动区分隐藏和最小化，`sync_window_position` 按当前 `WS_MINIMIZE` 判断是否同步位置。
+- “显示桌面”期间保留普通或最大化状态，避免额外的最小化消息激活其他窗口。
+- 原版 Mutter 50.1 在 200% 缩放下比较逻辑矩形和 Xinerama 像素时可能选错屏幕。窗口已位于目标单屏且未指定屏号时使用默认全屏消息。显式跨屏和横跨双屏的全屏仍受限制。
+- 96 DPI 的奇数尺寸菜单在 200% 缩放下可能被取整成偶数。先处理宿主接受的尺寸，再合并附属边距，避免外框尺寸提示在奇偶之间反复变化。
+
+## 显示缩放
+
+### 启动 DPI 与工作区变化
+
+默认情况下，企业微信启动时读取桌面 DPI 或使用手动设置的值，运行期间保持不变。
+`configure-prefix.py` 同时检查 WeMail、Flutter 和会议的固定 DPI 设置，只有配置变化时才批量导入。
+
+**为什么 DPI 没变，窗口却可能突然变大？** 在 GNOME Wayland 下切换桌面缩放时，Mutter 可能先放大 XWayland 窗口，随后才通过 RandR 和工作区属性公布新的桌面布局。
+如果 Wine 立即把临时尺寸传给应用，应用就可能把铺满屏幕的大小记成普通窗口的大小。
+
+`update_frame_work_area()` 保存窗口所在的显示器和工作区。新分配的宽、高都变大，至少一边达到工作区边界，而原窗口仍放得下时，驱动根据工作区判断如何处理这次变化。
+
+- 工作区已经改变时，驱动恢复原来的普通窗口尺寸。
+- 工作区尚未更新且 WM 支持 `_NET_WM_FRAME_DRAWN` 时，驱动等这一帧显示后再读一次工作区。等待期间仍处理位置回执，暂缓向 Win32 传递新尺寸。如果工作区没有变化，就接受 WM 分配的尺寸。
+
+桌面线程收到 `_GTK_WORKAREAS_D0` 更新后刷新显示设备缓存。单屏下工作区缩小时，若原尺寸仍放得下，驱动会把越界的普通窗口移到工作区中央，保留焦点和层级。
+面板尚未重新占位时，驱动沿用原先的面板边距。多屏切换主屏时只换算虚拟桌面原点。最大化和全屏窗口由 WM 布局。
+
+### 运行中跟踪 DPI（实验）
+
+[运行中跟踪](../UBUNTU.md#显示缩放)仅在 GNOME Wayland 的自动 DPI 模式下生效，需要显式开启。
+此时窗口既可能移动到另一块屏幕，也可能在同一块屏幕上改变缩放比例。
+
+**重新计算位置。** XRandR 的布局通知和 `RESOURCE_MANAGER` 中的 `Xft.dpi` 可能先后到达。Wine 先更新显示器表，再通知窗口线程以当前原生位置为基准换算坐标。
+系统 DPI 感知窗口保留 Win32 逻辑尺寸。对于按显示器感知 DPI 的窗口，Wine 先更新窗口及其子窗口的 DPI，再发送 `WM_DPICHANGED`，由应用按建议矩形调整布局。
+窗口单独记录创建时或上次通知的 DPI，因为显示器表更新时，应用可能还没收到消息。逻辑 DPI 使用整数，绘制坐标按独立的比例换算。
+
+**区分回执尺寸和绘图尺寸。** 在 Mutter 50.1 下，把桌面缩放从 200% 调到 100% 时，原生 X11 小窗口曾收到 `220×170` 的合成回执，实际绘图区域仍为 `440×340`。
+不用 Wine 也能复现。单次 `XConfigureWindow` 或 `_NET_MOVERESIZE_WINDOW` 请求未能改变这次分配。
+
+外框记录 WM 确认的尺寸，正文的可用大小则取实际绘图区域减去 `frame_extents`。
+两种尺寸不同本身不会触发重新布局。例如，1×1 的辅助窗口收到 2×2 的回执时，只要正文与外框的实际尺寸相符，就无需再发一次请求。
+正文改变大小时，驱动重新计算 `frame_padding`，避免把标题栏提前变宽时的临时边距算进新尺寸。
+
+**完成尺寸调整。** 如果 WM 已经确认移动，绘图区域却仍是旧大小，驱动在同一次帧同步中先请求相邻宽度，再请求目标宽度。
+中间尺寸只在外框内使用。驱动根据实际分配或 WM 对最终尺寸的约束结束本次调整，迟到的旧回执不会覆盖目标。
+应用只要求改变大小时，驱动接受 WM 给出的新位置，继续保留待提交的宽高。
+
+最大化和最小化窗口都会换算保存的还原尺寸。最小化窗口按正常位置选屏，把尺寸调整推迟到恢复时。此时驱动用 `SWP_NOSIZE` 通知 `win32u` 接受宿主位置并保留逻辑还原尺寸。最大化窗口沿用当前显示器的尺寸约束。
+
+**显示新画面。** 缩放时，像素可能已写入新缓冲，首帧同步却还在等待上传。绘制结束后，驱动补交这份缓冲。
+如果只有子窗口重画，`EndPaint` 会先通知实际接收像素的父窗口，再结束子窗口的绘制。
+
+## 中文输入
+
+### 输入上下文与候选位置
+
+- 邮件正文的 `Chrome_WidgetWin_0` 与外层 Qt 窗口分属不同进程，X11 输入上下文（XIC）位于外层线程。Wine 将 UTF-16 组合文本转发给同一 `GA_ROOT` 下持有焦点的子窗，候选位置交给 XIC 所在线程。启动器传入 `--disable-features=TSFImeSupport`，使 CEF 107 使用 IMM32。
+- 每个 XIC 独立保存 `comp_str`、游标、重置标志和引用计数。失焦或切窗时重置旧上下文。各线程监听自己连接上的 `XIM_SERVERS` 变化来重连。进程级 `XRegisterIMInstantiateCallback` 曾跨线程回调并导致 `_XAllocID` 崩溃。
+- 在符合启动条件的 GNOME Wayland 会话中，[私有 XIM 前端](../runtime/compat/ibus-xim.py)负责在 IBus 重启后恢复连接。[私有 Xlib](../patches/xlib/README.md)在同步请求返回前派发滞留的预编辑回调，避免切换焦点时提交旧词。
+- 应用显式设置的 `CANDIDATEFORM` 优先于后续组合窗口和插入符通知。`win32u` 通过 USER32 回调读取当前 HIMC 的设置。没有显式位置时，使用当前焦点线程的实际插入符高度。`CFS_RECT` 按 `rcArea` 定位。
+
+### 切换编辑区与跨屏移动
+
+聊天和搜索共用同一个窗口句柄（HWND）和输入上下文（HIMC）。换字体也会让编辑器重建插入符。如果一销毁插入符就取消组合串，用户在原地输入的拼音也会消失。
+
+对启动器指定的 `WeWorkWindow`，只有在鼠标左键按下、当前编辑区仍有组合串时，输入法才在销毁插入符时记住原位置。
+应用下一次通过 `CFS_POINT` 指定位置时，`consume_editor_change()` 取出并清除这条记录。只有焦点和插入符仍属于同一窗口、新位置与当前插入符一致且确实离开了原位置，才会取消组合串。
+原地重建插入符、普通编辑框换字体或移动窗口都会保留正在输入的拼音。
+
+窗口跨屏时，即使插入点相对窗口的坐标没变，它在屏幕上的位置也变了。`xim_update_position()` 会立即把相对坐标重新发给 XIM。
+GNOME Shell 有时仍按上一帧的位置排列候选框。因此，在使用私有 IBus 前端且仍有组合串时，收到原生窗口移动通知后，驱动会按当前显示器的刷新周期再发一次位置。
+连续移动共用一个计时器。到期时驱动重新读取焦点、输入上下文和组合串，避免把旧位置发给另一个编辑区。
+
+## 文件、剪贴板与通知
+
+### 文件选择器
+
+普通 `IFileDialog` 通过 `org.freedesktop.portal.FileChooser` 打开系统文件选择器。旧式对话框、带自定义控件的对话框，以及需要 `IShellBrowser` 的 COM 回调使用 Wine 自带的文件视图。
+
+`comdlg32` 先发送初始目录通知，再由工作线程等待桌面返回选择结果。等待期间，窗口线程仍处理应用消息。
+应用拒绝所选文件时，用户可以重新选择。用户主动取消时，对话框直接结束。如果收到 `WM_QUIT`，窗口线程先取消请求，等工作线程退出并清理对话框后，再投递退出消息。
+
+即使调用者放弃结果，`take_native_dialog_result()` 也会通知 Unix 端释放路径缓冲。保存对话框即使带有 `FOS_PICKFOLDERS`，仍会保留文件名。
+
+### 剪贴板
+
+应用为 `CF_BITMAP` 声明多种介质时，Wine 按 `TYMED_GDI` 渲染。读取 `Ole Private Data` 时，Wine 分别判断 `FORMATETC` 的布局和发布端对象窗口的句柄宽度，使 32 位与 64 位应用可以交换数据。
+
+### 托盘与桌面通知
+
+`winex11.drv` 在独立的 D-Bus 线程中处理托盘图标和系统通知，借助 `worker_display` 上的 `InputOnly` 窗口把用户操作送回 Explorer 线程。
+空图标使用透明像素，菜单文字按 `LC_MESSAGES` 选择语言。
+
+桌面既能单独读取一个属性（`Get`），也能一次读取全部属性（`GetAll`）。两种请求共用同一份属性定义，但属性类型取决于接口。
+例如，`IconThemePath` 在托盘图标接口中是字符串，在菜单接口中是字符串数组。
+
+桌面通知依赖应用发送 `NIF_INFO`。普通来信时尚未观察到这个调用，因此托盘图标闪烁不代表桌面会弹出通知。详见[消息提醒与邮件](issue-review.md#消息提醒与邮件)。
+
+## 会议与邮件
+
+双架构内建的 `slwga.dll` 导出 `SLIsGenuineLocal` 并返回 `E_NOTIMPL`，满足 `wemeet_platform.dll` 的静态导入。
+`qcap/v4l.c` 初始化 32 位 `AM_MEDIA_TYPE.pUnk`，避免打开视频设置时崩溃。
+User32 从 IFEO 读取 `wineInitialThreadDpiAwareness`，在 `wwmapp.exe` 创建首窗前设置线程 DPI，避免 200% 下二次缩放。
+负坐标换算使用有符号 64 位中间值，`win32u` 负责跨进程传递 `WM_DPICHANGED` 矩形。
+
+复用会议进程时，`GetHomeScreenRect` 可能返回无效矩形，Qt 随即在主屏工作区居中。
+启动器为 `wwmapp.exe` 声明会议主窗类。首次显示且前台为企业微信主窗时，驱动将能完整放下的默认居中窗口移至发起屏。
+窗口一旦显示，隐藏后再显示也沿用应用位置。其他进程的同名 Qt 窗口和显式偏离中心的矩形保留原位置。最大化或还原时，驱动收起仍持有鼠标捕获的会议弹出菜单。
+
+WeMail 的 1×1 辅助窗口 `MonitorWidget` 可能抢占焦点。[邮件补丁](../runtime/patch-wemail.py)核对 `WeMail.exe` 和 `platforms/qwindows.dll` 的指纹，让 `Qt::WindowDoesNotAcceptFocus` 映射到 `WS_EX_NOACTIVATE`。
+启动器在客户端未运行时扫描版本缓存目录，以 `renameat2(RENAME_EXCHANGE)` 原子替换文件对。由于 `WeMail.exe` 导入 `WinVerifyTrust`，补丁保留 PE 签名目录。
+
+## Wayland 取帧路径
+
+在 Wayland 桌面上，截图工具能读到整屏画面，并不意味着会议接收端也能看到画面。截图、选择器预览和会议共享各有自己的取帧入口。当前进展见[问题 #23](issue-review.md#wayland-截图与会议共享)。
+
+### 整屏截图
+
+`X11DRV_GetImage` 根据读取对象和范围选择路径。从根窗口读取完整显示器时，`desktop_capture.c` 通过系统选屏对话框请求授权。普通窗口、离屏位图与取色沿用 X11。等待授权期间，驱动释放 X11 错误处理锁。
+
+私有套接字连接 Wine 与 `screencast.py`。请求包含 XRandR 像素坐标和宽高，成功时返回状态字节与 BGRx 数据。
+辅助进程在发起请求前订阅 Portal 响应，使用用户选择的一台显示器。在 XRandR 中找不到唯一位置时放弃取帧。
+画面只填充授权区域与请求矩形的交集。停止读取 2 秒后释放流和会话，连续请求期间取消或撤销授权会阻止重复弹窗。
+助手在首次取帧时连接会话总线。总线连接失败与本轮拒绝授权走相同的失败路径。
+套接字断开和进程退出的先后顺序不固定。启动方在独立线程中等待对应 PID，最后一次读取失败后也能回收子进程。
+GNOME 确认选屏后仍能读到对话框退场动画，首次取帧等待动画结束后再读最新画面。
+
+### 会议预览与实际共享
+
+选择器可以用 `PrintWindow` 获取单个窗口的位图。Wine 尚未实现 DWM 缩略图注册，所以启动器只对 `wwmapp.exe` 关闭合成能力声明，让选择器使用已有的窗口位图。
+
+发送画面时，32 位 `xcast.dll` 曾调用 `IDXGIOutput1::DuplicateOutput`。[当前上游实现](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/dxgi/output.c#L542-L548)返回 `E_NOTIMPL`，后续从哪里取帧还不清楚。因此，即使本机能看到缩略图和共享边框，实际共享效果仍要看接收端的画面是否持续更新。
+
+## 运行库、缓存与升级
+
+### 共享只读缓存
+
+多个进程加载同一个 PE 文件时，可以复用已经完成重定位的只读节。可重定位的 EXE 和 DLL 先取得映射基址，`relocate_cached_sections()` 再按这个地址修正缓存中的引用。各进程以写时复制方式映射这些页面。
+
+`server/mapping.c` 分两步选择缓存方式。
+
+1. **判断是否启用。** `libcef.dll` 使用 `WECOM_SHARED_CEF_IMAGE`，其他 PE 文件使用 `WECOM_SHARED_PE_IMAGE`。关闭 CEF 缓存时，通用 PE 开关不会把它重新打开。
+2. **选择存储位置。** 两类映像都先尝试磁盘上的匿名文件（`O_TMPFILE`）。只有 CEF 在无法准备磁盘文件时才尝试带封印的 `memfd`。加载器按实际存储方式检查文件，磁盘上的 CEF 映像也使用普通 PE 缓存头。
+
+创建可写映射前，`posix_fallocate` 为缓存头和只读节预留磁盘空间，包括零填充部分。这样可以在写入前发现空间不足，避免进程访问映射时收到 `SIGBUS`。
+
+### 启动和中断恢复
+
+[装配器](../packaging/assemble-wine.py)从同一份 Wine 源码安装完整运行库。[打包脚本](../packaging/package.py)核对文件内容、权限和符号链接。基包提供未登录模板和图标，模板中的 Wine 文件按新运行库同步。
+
+1. [启动器](../runtime/start.sh)获取 `setup.lock`，通过 `prefix_processes.py` 区分客户端与残留后台进程。只在确认用户目录中仅剩后台服务时请求退出，进程信息不可读时停止升级。
+2. 首次启动或恢复缺失的 `system.reg` 时，先从模板补齐文件并清除 Wine 的更新时间戳。首次执行 Wine 命令前，`prepare-startup.py` 按适配器地址核对 BlueZ 清单，通过 `ParentIdPrefix` 清理失效的 WineBth 设备实例，保留有效设备和其他适配器的记录。
+3. 恢复注册表后，显式执行 `wineboot --init`。初始化时禁用 Mono、Gecko 和菜单集成，避免弹出可选组件安装器。
+4. [配置脚本](../runtime/configure-prefix.py)按清单核对私有 PE，修复同版内容不一致的文件。修改组件、字体或应用前使对应的完成标记失效。全部更新成功后原子替换标记，中断后在下次空闲启动继续，并保留手动 DPI。
+5. [进程状态脚本](../runtime/prefix-state.py)在首次启动交接期间持有锁，识别到企业微信进程后释放。启动的 Wine 进程和辅助程序不继承锁，避免再次启动一直等待。

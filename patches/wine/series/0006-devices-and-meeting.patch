@@ -1,0 +1,477 @@
+diff --git a/dlls/cfgmgr32/cfgmgr32.c b/dlls/cfgmgr32/cfgmgr32.c
+index 88b53b21665b..aeab04f425b8 100644
+--- a/dlls/cfgmgr32/cfgmgr32.c
++++ b/dlls/cfgmgr32/cfgmgr32.c
+@@ -709,10 +709,87 @@ static const struct property_desc device_properties[] =
+     { &DEVPKEY_Device_SafeRemovalRequiredOverride,  DEVPROP_TYPE_BOOLEAN },
+ };
+ 
++/* Siblings are a view of the parent's current children, not a per-device copy of that list. */
++static LSTATUS query_device_siblings( HKEY hkey, const struct device *dev, struct property *prop )
++{
++    WCHAR parent_id[MAX_PATH], instance_id[MAX_PATH], *children = NULL, *src, *dst, *end;
++    struct property relation;
++    struct device parent;
++    DEVPROPTYPE type;
++    DWORD size = sizeof(parent_id), len;
++    BOOL found = FALSE;
++    HKEY parent_key;
++    LSTATUS err;
++
++    init_property( &relation, &DEVPKEY_Device_Parent, &type, parent_id, &size, TRUE );
++    if ((err = query_property( hkey, L"Properties\\", DEVPROP_TYPE_STRING, &relation )))
++        return err == ERROR_MORE_DATA ? ERROR_INVALID_DATA : err;
++    if (!size || size % sizeof(WCHAR) || parent_id[size / sizeof(WCHAR) - 1]) return ERROR_INVALID_DATA;
++    if ((err = init_device( &parent, parent_id ))) return err;
++    if ((err = open_device_key( HKEY_LOCAL_MACHINE, &parent, KEY_QUERY_VALUE, TRUE, &parent_key )))
++        return err == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : err;
++
++    size = 0;
++    init_property( &relation, &DEVPKEY_Device_Children, &type, NULL, &size, TRUE );
++    err = query_property( parent_key, L"Properties\\", DEVPROP_TYPE_STRING_LIST, &relation );
++    if (err == ERROR_MORE_DATA)
++    {
++        if (!(children = malloc( size ))) err = ERROR_NOT_ENOUGH_MEMORY;
++        else
++        {
++            relation.buffer = children;
++            err = query_property( parent_key, L"Properties\\", DEVPROP_TYPE_STRING_LIST, &relation );
++            if (err == ERROR_MORE_DATA)
++            {
++                /* The list grew. Its full size is sufficient for a caller retry, without spinning here. */
++                *prop->size = size;
++                *prop->type = DEVPROP_TYPE_STRING_LIST;
++            }
++        }
++    }
++    RegCloseKey( parent_key );
++    if (err) goto done;
++    if (!size || size % sizeof(WCHAR) || children[size / sizeof(WCHAR) - 1])
++    {
++        err = ERROR_INVALID_DATA;
++        goto done;
++    }
++
++    len = swprintf( instance_id, ARRAY_SIZE(instance_id), L"%s\\%s", dev->enumerator, dev->device );
++    if (*dev->instance) swprintf( instance_id + len, ARRAY_SIZE(instance_id) - len, L"\\%s", dev->instance );
++    end = children + size / sizeof(WCHAR);
++    for (src = dst = children; *src; src += len)
++    {
++        len = wcslen( src ) + 1;
++        if (!wcsicmp( src, instance_id )) found = TRUE;
++        else
++        {
++            memmove( dst, src, len * sizeof(WCHAR) );
++            dst += len;
++        }
++        if (src + len == end)
++        {
++            err = ERROR_INVALID_DATA;
++            goto done;
++        }
++    }
++    if (!found) err = ERROR_NOT_FOUND;
++    else
++    {
++        *dst = 0;
++        err = return_property( prop, DEVPROP_TYPE_STRING_LIST, children, (dst - children + 1) * sizeof(WCHAR) );
++    }
++done:
++    free( children );
++    return err;
++}
++
+ static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
+ {
+     if (!memcmp( &DEVPKEY_Device_InstanceId, &prop->key, sizeof(prop->key) ))
+         return return_property_string( prop, dev->instance );
++    if (!memcmp( &DEVPKEY_Device_Siblings, &prop->key, sizeof(prop->key) ))
++        return query_device_siblings( hkey, dev, prop );
+ 
+     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
+     {
+@@ -751,9 +828,22 @@ LSTATUS enum_device_property_keys( HKEY hkey, const struct device *dev, DEVPROPK
+     ULONG capacity = *size, count = 0;
+     LSTATUS err = ERROR_SUCCESS;
+     HKEY props_key;
++    struct property prop;
++    DEVPROPTYPE type;
++    DWORD bytes = 0;
++    LSTATUS siblings;
++
++    init_property( &prop, &DEVPKEY_Device_Siblings, &type, NULL, &bytes, TRUE );
++    siblings = query_device_siblings( hkey, dev, &prop );
++    if (siblings != ERROR_MORE_DATA && siblings != ERROR_NOT_FOUND) return siblings;
+ 
+     if (capacity < ++count || !buffer) err = ERROR_MORE_DATA;
+     else buffer[count - 1] = DEVPKEY_Device_InstanceId;
++    if (siblings == ERROR_MORE_DATA)
++    {
++        if (capacity < ++count || !buffer) err = ERROR_MORE_DATA;
++        else buffer[count - 1] = DEVPKEY_Device_Siblings;
++    }
+ 
+     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
+     {
+@@ -770,8 +860,12 @@ LSTATUS enum_device_property_keys( HKEY hkey, const struct device *dev, DEVPROPK
+         WCHAR name[MAX_PATH];
+         for (ULONG i = 0, len = ARRAY_SIZE(name); !RegEnumValueW( props_key, i, name, &len, 0, NULL, NULL, NULL ); i++, len = ARRAY_SIZE(name))
+         {
++            DEVPROPKEY key;
++            LSTATUS status = propkey_from_string( name, &key );
++            if (status) { err = status; break; }
++            if (!memcmp( &key, &DEVPKEY_Device_Siblings, sizeof(key) )) continue;
+             if (capacity < ++count || !buffer) err = ERROR_MORE_DATA;
+-            else err = propkey_from_string( name, buffer + count - 1 );
++            else buffer[count - 1] = key;
+         }
+         RegCloseKey( props_key );
+     }
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 49e05cd207e7..60688f028870 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -39,6 +39,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+ HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
+ {
+     RTL_OSVERSIONINFOEXW version;
++    WCHAR name[MAX_PATH];
++    DWORD len;
+ 
+     TRACE("%p\n", enabled);
+ 
+@@ -46,6 +48,12 @@ HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
+         return E_INVALIDARG;
+ 
+     *enabled = FALSE;
++    /* DWM thumbnails are not implemented. Let the selected application use
++     * its own non-composited preview without changing the OS version. */
++    len = GetEnvironmentVariableW( L"WINE_DWM_DISABLE_COMPOSITION_EXE", name, ARRAY_SIZE(name) );
++    if (len && len < ARRAY_SIZE(name) && GetModuleHandleW( name ) == GetModuleHandleW( NULL ))
++        return S_OK;
++
+     version.dwOSVersionInfoSize = sizeof(version);
+     if (!RtlGetVersion(&version))
+         *enabled = (version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3));
+diff --git a/dlls/mountmgr.sys/dbus.c b/dlls/mountmgr.sys/dbus.c
+index 7d0f542c9756..f04838d6bacf 100644
+--- a/dlls/mountmgr.sys/dbus.c
++++ b/dlls/mountmgr.sys/dbus.c
+@@ -543,9 +543,13 @@ void run_dbus_loop(void)
+                                        "sender='org.freedesktop.UDisks'";
+     static const char udisks2_match_interfaces[] = "type='signal',"
+                                                    "interface='org.freedesktop.DBus.ObjectManager',"
++                                                   "sender='org.freedesktop.UDisks2',"
+                                                    "path='/org/freedesktop/UDisks2'";
+     static const char udisks2_match_properties[] = "type='signal',"
+-                                                   "interface='org.freedesktop.DBus.Properties'";
++                                                   "interface='org.freedesktop.DBus.Properties',"
++                                                   "member='PropertiesChanged',"
++                                                   "sender='org.freedesktop.UDisks2',"
++                                                   "path_namespace='/org/freedesktop/UDisks2'";
+ 
+ 
+     DBusError error;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 96a596eb2085..dd8d5e359992 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -122,6 +122,7 @@ struct wine_device
+     DEVOBJ_EXTENSION devobj_ext;
+     DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
++    BOOL removed; /* Protected by invalidated_devices_cs. */
+ 
+     /* Combination of device_id and instance_id. Only set on PDO devices. */
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index e0372a09b90d..048c1deb9691 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -694,6 +694,24 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+ 
+     TRACE( "Removing device %p, code %x.\n", device, code );
+ 
++    if (code == IRP_MN_REMOVE_DEVICE)
++    {
++        BOOL pending = FALSE;
++        size_t i;
++
++        EnterCriticalSection( &invalidated_devices_cs );
++        wine_device->removed = TRUE;
++        for (i = 0; i < invalidated_devices_count; ++i)
++        {
++            if (invalidated_devices[i] != device) continue;
++            invalidated_devices[i] = invalidated_devices[--invalidated_devices_count];
++            pending = TRUE;
++            break;
++        }
++        LeaveCriticalSection( &invalidated_devices_cs );
++        if (pending) ObDereferenceObject( device );
++    }
++
+     if (wine_device->children)
+     {
+         ULONG i;
+@@ -733,7 +751,6 @@ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *d
+ static void handle_bus_relations( DEVICE_OBJECT *parent )
+ {
+     struct wine_device *wine_parent = CONTAINING_RECORD(parent, struct wine_device, device_obj);
+-    SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     SP_DEVINFO_DATA parent_sp = {sizeof(parent_sp)};
+     WCHAR parent_id[MAX_DEVICE_ID_LEN];
+     WCHAR (*child_ids)[MAX_DEVICE_ID_LEN] = NULL;
+@@ -812,7 +829,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+     for (i = 0; i < count; ++i)
+         get_device_instance_id( relations->Objects[i], child_ids[i] );
+ 
+-    if (count && !get_device_instance_id( parent, parent_id )
++    if (!get_device_instance_id( parent, parent_id )
+             && SetupDiOpenDeviceInfoW( set, parent_id, NULL, 0, &parent_sp ))
+     {
+         DWORD multi_len = 1;
+@@ -835,34 +852,6 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+         free( children_multi );
+     }
+ 
+-    for (i = 0; i < count; ++i)
+-    {
+-        SP_DEVINFO_DATA child_sp = {sizeof(child_sp)};
+-        if (SetupDiOpenDeviceInfoW( set, child_ids[i], NULL, 0, &child_sp ))
+-        {
+-            DWORD sib_len = 1, j;
+-            WCHAR *siblings_multi, *p;
+-
+-            for (j = 0; j < count; ++j)
+-                if (j != i) sib_len += wcslen( child_ids[j] ) + 1;
+-
+-            siblings_multi = malloc( sib_len * sizeof(WCHAR) );
+-            p = siblings_multi;
+-            for (j = 0; j < count; ++j)
+-            {
+-                if (j != i)
+-                {
+-                    wcscpy( p, child_ids[j] );
+-                    p += wcslen( child_ids[j] ) + 1;
+-                }
+-            }
+-            *p = 0;
+-            SetupDiSetDevicePropertyW( set, &child_sp, &DEVPKEY_Device_Siblings,
+-                    DEVPROP_TYPE_STRING_LIST, (BYTE *)siblings_multi,
+-                    sib_len * sizeof(WCHAR), 0 );
+-            free( siblings_multi );
+-        }
+-    }
+     free( child_ids );
+ 
+     SetupDiDestroyDeviceInfoList( set );
+@@ -878,13 +867,37 @@ void WINAPI IoInvalidateDeviceRelations( DEVICE_OBJECT *device_object, DEVICE_RE
+     switch (type)
+     {
+         case BusRelations:
++        {
++            struct wine_device *device = CONTAINING_RECORD(device_object, struct wine_device, device_obj);
++            DEVICE_OBJECT **devices;
++            size_t i;
++
+             EnterCriticalSection( &invalidated_devices_cs );
+-            invalidated_devices = realloc( invalidated_devices,
+-                    (invalidated_devices_count + 1) * sizeof(*invalidated_devices) );
++            if (device->removed)
++            {
++                LeaveCriticalSection( &invalidated_devices_cs );
++                return;
++            }
++            for (i = 0; i < invalidated_devices_count; ++i)
++            {
++                if (invalidated_devices[i] != device_object) continue;
++                LeaveCriticalSection( &invalidated_devices_cs );
++                return;
++            }
++            if (!(devices = realloc( invalidated_devices,
++                    (invalidated_devices_count + 1) * sizeof(*invalidated_devices) )))
++            {
++                LeaveCriticalSection( &invalidated_devices_cs );
++                ERR( "Failed to queue device invalidation.\n" );
++                return;
++            }
++            invalidated_devices = devices;
++            ObReferenceObject( device_object );
+             invalidated_devices[invalidated_devices_count++] = device_object;
+             LeaveCriticalSection( &invalidated_devices_cs );
+             WakeConditionVariable( &invalidated_devices_cv );
+             break;
++        }
+ 
+         default:
+             FIXME("Unhandled relation %#x.\n", type);
+@@ -1781,6 +1794,7 @@ static DWORD CALLBACK device_enum_thread_proc(void *arg)
+         LeaveCriticalSection( &invalidated_devices_cs );
+ 
+         handle_bus_relations( device );
++        ObDereferenceObject( device );
+     }
+ 
+     return 0;
+diff --git a/dlls/qcap/v4l.c b/dlls/qcap/v4l.c
+index a963372b7bf3..4806c080d918 100644
+--- a/dlls/qcap/v4l.c
++++ b/dlls/qcap/v4l.c
+@@ -698,6 +698,7 @@ static void put_media_type( const AM_MEDIA_TYPE *mt, struct am_media_type32 *mt3
+     mt32->bTemporalCompression = mt->bTemporalCompression;
+     mt32->lSampleSize          = mt->lSampleSize;
+     mt32->formattype           = mt->formattype;
++    mt32->pUnk                 = 0;
+ }
+ 
+ static NTSTATUS wow64_v4l_device_create( void *args )
+diff --git a/dlls/setupapi/devinst.c b/dlls/setupapi/devinst.c
+index 58699d1eedd7..c49c851553ca 100644
+--- a/dlls/setupapi/devinst.c
++++ b/dlls/setupapi/devinst.c
+@@ -2631,7 +2631,8 @@ BOOL WINAPI SetupDiGetDeviceInterfaceDetailW(HDEVINFO devinfo, SP_DEVICE_INTERFA
+     return ret;
+ }
+ 
+-static DWORD get_device_reg_properties( HKEY base_key, DEVPROPKEY *buf, DWORD buf_len, DWORD *req_len )
++static DWORD get_device_reg_properties( HKEY base_key, DEVPROPKEY *buf, DWORD buf_len, DWORD *req_len,
++                                         const DEVPROPKEY *skip )
+ {
+     HKEY properties;
+     DEVPROPKEY *keys;
+@@ -2688,6 +2689,7 @@ static DWORD get_device_reg_properties( HKEY base_key, DEVPROPKEY *buf, DWORD bu
+                 break;
+             }
+             swscanf( key_name, L"%04X", &pid );
++            if (skip && pid == skip->pid && IsEqualGUID( &prop_guid, &skip->fmtid )) continue;
+             if (++count <= buf_len)
+             {
+                 keys[count - 1].fmtid = prop_guid;
+@@ -2735,7 +2737,7 @@ BOOL WINAPI SetupDiGetDeviceInterfacePropertyKeys( HDEVINFO devinfo, SP_DEVICE_I
+         return FALSE;
+     }
+ 
+-    ret = get_device_reg_properties( iface->refstr_key, buf, buf_len, &required );
++    ret = get_device_reg_properties( iface->refstr_key, buf, buf_len, &required, NULL );
+     if (!ret || ret == ERROR_INSUFFICIENT_BUFFER)
+     {
+         required += ARRAY_SIZE( default_props );
+@@ -4299,6 +4301,10 @@ BOOL WINAPI SetupDiGetDevicePropertyKeys( HDEVINFO devinfo, PSP_DEVINFO_DATA dev
+ {
+     struct device *device;
+     LSTATUS ret;
++    CONFIGRET cr;
++    DEVPROPTYPE type;
++    DWORD bytes = 0, count = 0;
++    BOOL siblings;
+ 
+     TRACE( "%p, %p, %p, %lu, %p, %#lx\n", devinfo, device_data, prop_keys, prop_keys_len,
+            required_prop_keys, flags);
+@@ -4317,7 +4323,24 @@ BOOL WINAPI SetupDiGetDevicePropertyKeys( HDEVINFO devinfo, PSP_DEVINFO_DATA dev
+     device = get_device( devinfo, device_data );
+     if (!device)
+         return FALSE;
+-    ret = get_device_reg_properties( device->key, prop_keys, prop_keys_len, required_prop_keys );
++    cr = CM_Get_DevNode_PropertyW( device->devnode, &DEVPKEY_Device_Siblings, &type, NULL, &bytes, 0 );
++    if (cr != CR_BUFFER_SMALL && cr != CR_NO_SUCH_VALUE)
++    {
++        SetLastError( CM_MapCrToWin32Err( cr, ERROR_INVALID_DATA ) );
++        return FALSE;
++    }
++    siblings = cr == CR_BUFFER_SMALL;
++    ret = get_device_reg_properties( device->key, prop_keys, prop_keys_len - (siblings && prop_keys_len),
++                                     &count, &DEVPKEY_Device_Siblings );
++    if (!ret || ret == ERROR_INSUFFICIENT_BUFFER)
++    {
++        if (siblings)
++        {
++            if (!ret && count < prop_keys_len) prop_keys[count] = DEVPKEY_Device_Siblings;
++            if (++count > prop_keys_len) ret = ERROR_INSUFFICIENT_BUFFER;
++        }
++        if (required_prop_keys) *required_prop_keys = count;
++    }
+     SetLastError( ret );
+     return !ret;
+ }
+@@ -4387,6 +4410,15 @@ static DWORD get_device_property( struct device *device, HDEVINFO devinfo, PSP_D
+         if (req_size)
+             *req_size = size;
+     }
++    else if (IsEqualDevPropKey( *prop_key, DEVPKEY_Device_Siblings ))
++    {
++        DWORD size = buf_size;
++        CONFIGRET cr = CM_Get_DevNode_PropertyW( device->devnode, prop_key, prop_type, buf, &size, 0 );
++
++        ret = CM_MapCrToWin32Err( cr, ERROR_INVALID_DATA );
++        if (ret != ERROR_SUCCESS && ret != ERROR_INSUFFICIENT_BUFFER) *prop_type = DEVPROP_TYPE_EMPTY;
++        if (req_size) *req_size = size;
++    }
+     else if (IsEqualDevPropKey( *prop_key, DEVPKEY_Device_ContainerId ))
+         ret = get_device_property( device, devinfo, device_data, &DEVPKEY_Device_BaseContainerId, prop_type, buf,
+                                     buf_size, req_size, flags );
+diff --git a/dlls/winebth.sys/unixlib.c b/dlls/winebth.sys/unixlib.c
+index cda33695bbbb..40b98c61e264 100644
+--- a/dlls/winebth.sys/unixlib.c
++++ b/dlls/winebth.sys/unixlib.c
+@@ -93,6 +93,7 @@ void unix_name_free( struct unix_name *name )
+     if (name->refcnt == 0)
+     {
+         rb_remove( &names, &name->entry );
++        free( name->str );
+         free( name );
+     }
+     pthread_mutex_unlock( &names_mutex );
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 65b402eb5e39..05ca9e3d7f38 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -846,6 +846,35 @@ static void create_dynamic_registry_keys(void)
+         RegCloseKey( key );
+ }
+ 
++/* Older PnP implementations persisted a full sibling list on every device instance. */
++static void remove_device_siblings_cache( HKEY key, unsigned int depth )
++{
++    WCHAR name[MAX_PATH];
++    DWORD index;
++    HKEY child;
++    LSTATUS status;
++
++    if (!depth)
++    {
++        status = RegDeleteTreeW( key, L"Properties\\{4340A6C5-93FA-4706-972C-7B648008A5A7}\\000A" );
++        if (status && status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
++            WARN( "Failed to remove cached device siblings, error %ld.\n", status );
++        return;
++    }
++
++    for (index = 0; !(status = RegEnumKeyW( key, index, name, ARRAY_SIZE(name) )); ++index)
++    {
++        if (!(status = RegOpenKeyExW( key, name, 0, KEY_ALL_ACCESS, &child )))
++        {
++            remove_device_siblings_cache( child, depth - 1 );
++            RegCloseKey( child );
++        }
++        else WARN( "Failed to open device registry key, error %ld.\n", status );
++    }
++    if (status != ERROR_NO_MORE_ITEMS)
++        WARN( "Failed to enumerate device registry keys, error %ld.\n", status );
++}
++
+ /* create the ComputerName registry keys */
+ static void create_computer_name_keys(void)
+ {
+@@ -1954,6 +1983,13 @@ int __cdecl main( int argc, char *argv[] )
+ 
+     if (init || (kill && !restart))
+     {
++        HKEY devices;
++
++        if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Enum", 0, KEY_ALL_ACCESS, &devices ))
++        {
++            remove_device_siblings_cache( devices, 3 );
++            RegCloseKey( devices );
++        }
+         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
+         start_services_process();
+     }

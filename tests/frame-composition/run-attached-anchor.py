@@ -18,17 +18,21 @@ from isolated import desktop
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--bits', type=int, choices=(32, 64), default=64)
 args = parser.parse_args()
 qa = args.output.resolve()
 qa.mkdir(parents=True, exist_ok=False)
+(qa / 'tmp').mkdir()
+os.environ['TMPDIR'] = str(qa / 'tmp')
 (qa / '.wecom-frame-qa').touch()
 (qa / 'wine').symlink_to(args.runtime.resolve(), target_is_directory=True)
 os.environ['WECOM_QA_ROOT'] = str(qa)
 source = Path(__file__).with_name('attached-anchor.c')
 fixture = qa / 'attached-anchor.exe'
-subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', str(source),
+compiler = 'i686' if args.bits == 32 else 'x86_64'
+subprocess.run([compiler + '-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', str(source),
                 '-o', str(fixture), '-lgdi32', '-luser32'], check=True)
-report = {'host_desktop_used': False, 'account_data_used': False, 'cases': {}, 'passed': False,
+report = {'bits': args.bits, 'host_desktop_used': False, 'account_data_used': False, 'cases': {}, 'passed': False,
           'runtime_sha256': {name: hashlib.sha256((qa / 'wine/lib/wine/x86_64-unix' / name).read_bytes()).hexdigest()
                              for name in ('win32u.so', 'winex11.so')},
           'test_sha256': {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -73,7 +77,7 @@ with desktop(qa) as env:
         os.environ['XAUTHORITY'] = saved
     assert display
 
-    for mode in ('before', 'after', 'native', 'popup'):
+    for mode in ('before', 'before-reentrant', 'after', 'after-reentrant', 'native', 'popup'):
         case = report['cases'][mode] = {'events': [], 'passed': False}
         with (qa / (mode + '.log')).open('w') as log:
             app = subprocess.Popen([str(qa / 'wine/bin/wine'), str(fixture), mode], env=env,
@@ -104,11 +108,16 @@ with desktop(qa) as env:
                 case['initial'] = snapshot(state)
                 assert case['initial']['frame']['size'] == [392, 312], case['initial']
                 assert case['initial']['body']['relative'] == [36, 36], case['initial']
-                if mode in ('before', 'after'):
+                if mode.startswith(('before', 'after')):
                     send('move')
                     state = wait('callback')
                     case['inside_callback'] = snapshot(state)
                     send('continue')
+                    if mode.endswith('-reentrant'):
+                        state = wait('reentered')
+                        case['inside_reentry'] = snapshot(state)
+                        assert case['inside_reentry'] == case['initial'], 'Layout committed during the owner callback'
+                        send('continue')
                     state = wait('move')
                     case['after_commit'] = snapshot(state)
                     expected_owner = [500, 300, 820, 540]

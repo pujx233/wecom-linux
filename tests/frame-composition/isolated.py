@@ -64,7 +64,7 @@ def record_compositor(qa, xwayland_pid):
 
 @contextmanager
 def desktop(qa, size='1600x1000', bare=False, second_monitor=None, software=True, allow_eval=False,
-            boot_wine=True, keyboard=False):
+            boot_wine=True, keyboard=False, fractional=False):
     qa = qa.resolve()
     if os.environ.get('WECOM_QA_SCALE') == '2':
         size = '3200x2000'
@@ -93,6 +93,9 @@ def desktop(qa, size='1600x1000', bare=False, second_monitor=None, software=True
         env.update(LIBGL_ALWAYS_SOFTWARE='1', LP_NUM_THREADS='2', MESA_SHADER_CACHE_DISABLE='true')
     subprocess.run(['gsettings', 'set', 'org.gnome.desktop.interface', 'enable-hot-corners', 'false'],
                    env=env, check=True)
+    if fractional:
+        subprocess.run(['gsettings', 'set', 'org.gnome.mutter', 'experimental-features',
+                        "['scale-monitor-framebuffer']"], env=env, check=True)
     shell_log = (qa / 'gnome-shell.log').open('a')
     pipewire_log = (qa / 'pipewire.log').open('a')
     shell = subprocess.Popen(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()),

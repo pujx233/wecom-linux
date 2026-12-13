@@ -1,42 +1,68 @@
-# Wine 11.20 补丁说明
+# Wine 12.0-rc2 补丁说明
 
-本目录维护企业微信私有 Wine 11.20 运行库的构建脚本与累计补丁（当前对应 `5.0.13.8035-8~rc12`，GDI ABI 112，wineserver 协议 964）。
+企业微信使用基于 Wine 12.0-rc2 的私有运行库。补丁按功能分组，涉及多组的同一个源码文件集中在一处修改。
 
-- 正式构建仅应用累计补丁 `wine-11.20-x11-popups.patch`（88 个文件段，零 fuzz、零偏移）。
-- `server-signed-dpi.patch` 与 `win32u-dpi-message.patch` 为已并入累计补丁的独立补丁文件，供上游提交审阅。
-- 详细机制与设计权衡见 [设计说明](../../docs/design-notes.md)，组件指纹见 [release.json](../../packaging/release.json)，验证摘要见 [validation.json](../../packaging/validation.json)。
+## 补丁分工
 
-## 子系统改动概览
+下表按[应用顺序](series.txt)列出生成[累计补丁](wine-12.0-rc2-x11-popups.patch)的 13 组补丁。
 
-### 1. 窗口合成与状态管理（`winex11.drv` / `win32u` / `server`）
-- **共享原生外框**：将主窗与附属层（`PerryShadowWnd`、`TitleBarWindow`）合并到单个 ARGB 原生外框，统一通过 XComposite/XRender/XDamage/Shape 合成，并将几何确认、像素上传与 XSync 完成计数纳入同一绘制事务。
-- **四角缩放路由**：对配置的外框开放四角命中区域，命中码复用硬件鼠标消息标志位，保持服务端协议 964。
-- **绘制切换与子窗提交**：嵌套子窗通过 `GA_ROOT` 通知顶层外框重合成；直接绘制与内存表面切换时保留有效像素；resize/Expose 时直接提交完整合成缓冲。
-- **状态同步**：区分工作区 `IconicState` 与真实 `_NET_WM_STATE_HIDDEN`；修复首次最大化还原尺寸、锁屏恢复工作区、非受管弹窗焦点保留、全屏显示器约束及 96 DPI 奇数尺寸菜单震荡。
+| 补丁 | 主要改动 | 相关说明 |
+| --- | --- | --- |
+| [0001](series/0001-build-and-driver-interfaces.patch) | 构建选项、驱动接口和内部头文件 | [基线与接口](#基线与接口) |
+| [0002](series/0002-input-methods.patch) | IMM32、XIM、插入符和候选框 | [中文输入](../../docs/design-notes.md#中文输入) |
+| [0003](series/0003-desktop-integration.patch) | 文件选择器、文件打开方式和剪贴板 | [文件与剪贴板](../../docs/design-notes.md#文件剪贴板与通知) |
+| [0004](series/0004-status-notifier.patch) | 托盘图标、菜单和桌面通知 | [托盘与桌面通知](../../docs/design-notes.md#托盘与桌面通知) |
+| [0005](series/0005-image-cache.patch) | PE 与 CEF 只读映像缓存 | [共享只读缓存](../../docs/design-notes.md#共享只读缓存) |
+| [0006](series/0006-devices-and-meeting.patch) | 设备发现与移除、摄像头初始化和会议窗口预览 | [会议与邮件](../../docs/design-notes.md#会议与邮件)、[会议预览](../../docs/design-notes.md#会议预览与实际共享) |
+| [0007](series/0007-sta-proxy-release.patch) | 单线程单元中的 COM 代理释放 | [同步消息与代理释放](#同步消息与代理释放) |
+| [0008](series/0008-input-and-dispatch.patch) | 线程输入队列、消息分发和光标更新 | [同步消息与代理释放](#同步消息与代理释放) |
+| [0009](series/0009-dpi-and-position.patch) | 显示器、DPI 和 Win32 窗口位置 | [显示缩放](../../docs/design-notes.md#显示缩放) |
+| [0010](series/0010-surface-and-drawing.patch) | 绘图表面、外框合成和桌面取帧 | [窗口与绘制](../../docs/design-notes.md#窗口与绘制)、[Wayland 取帧](../../docs/design-notes.md#wayland-取帧路径) |
+| [0011](series/0011-x11-host-events.patch) | X11 事件和鼠标输入 | [边缘命中](../../docs/window-management-refactor.md#边缘命中) |
+| [0012](series/0012-x11-window-management.patch) | X11 窗口状态、共享外框和首帧显示 | [任务栏与窗口状态](#任务栏与窗口状态)、[位置请求与状态更新](../../docs/window-management-refactor.md#位置请求与状态更新) |
+| [0013](series/0013-process-exit.patch) | 终止目标进程时，调用线程也可能随作业退出。服务端此时跳过回复 | [进程退出用例](../../tests/process-exit.py) |
 
-### 2. 输入法与 XIM（`winex11.drv` / `win32u` / `imm32` / `msftedit` / 私有 `libX11`）
-- **跨进程组合输入**：将外层原生 XIC 的 UTF-16 组合输入转发至同 `GA_ROOT` 外进程子窗（支持 CEF 107 IMM32 模式），候选锚点回到 XIC 线程更新；`win32u` 优先读取当前 HIMC 的显式 `CANDIDATEFORM`。
-- **生命周期与重连**：每 XIC 独立维护缓冲与引用计数；改为监听各自显示连接的 `XIM_SERVERS` 属性重连，避免跨线程调用 Xlib；排空 Xlib 内部已缓存事件防止消息泵停顿。
-- **同窗 RichEdit 串词**：`msftedit` 在开启 `DuiLibIMEContext=1` 时通过 COM 聚合启用 DuiLib 导出的 `SetFixRichEditImeContext`；配套私有 `libX11`（`patches/xlib/`）在同步 XIM 请求返回前及时派发排队回调。
+## 基线与接口
 
-### 3. 文件对话框、剪贴板与托盘通知（`comdlg32` / `shell32` / `ole32` / `winex11.drv`）
-- **文件接口**：接入 `org.freedesktop.portal.FileChooser` 与默认文件管理器定位；当调用方请求 `IShellBrowser` 或使用旧式接口时自动回退 Wine 窗口；修复保存目录导航与手输路径选择契约。
-- **剪贴板**：支持文件 URI 粘贴，修复 OLE `CF_BITMAP` 多介质选择与 32/64 位 `Ole Private Data` 跨架构解码。
-- **托盘与通知**：原生实现 D-Bus `StatusNotifierItem` 与 `org.freedesktop.Notifications`，修复空图标黑块，菜单文案按 `LC_MESSAGES` 切换中英文。
+[源码基线](base-revision)是上游 `wine-12.0-rc2` 标签对应的 [a2dbe4e6354d](https://github.com/wine-mirror/wine/commit/a2dbe4e6354dfa797077a08d9674ddd274530a98)。
+Unix 模块、服务端以及 32 位和 64 位 Windows 组件使用同一份源码。私有输入法回调使用 GDI ABI 113，服务端协议为 993。
 
-### 4. 会议、设备与共享内存缓存（`slwga` / `user32` / `qcap` / `winebth` / `mountmgr` / `server`）
-- 新增双架构内建 `slwga.dll`（导出 `SLIsGenuineLocal`）；修复 `qcap` 32 位摄像头枚举崩溃、`winebth` 名称缓存泄漏、重复 PnP/UDisks 通知及负坐标 DPI 缩放溢出。
-- `user32` 支持 IFEO `wineInitialThreadDpiAwareness` 提早设置会议初始化线程 DPI；`win32u` 补齐 `WM_DPICHANGED` 跨进程矩形封送。
-- `server/mapping.c` 为 `libcef.dll` 及未页对齐只读 PE 节提供服务端共享只读缓存（`WECOM_SHARED_CEF_IMAGE` / `WECOM_SHARED_PE_IMAGE`），磁盘缓存使用 `O_TMPFILE` + `posix_fallocate` 预留空间。
+上游已调整裁剪和物理坐标转换，驱动与 `win32u` 共用新的 `pSetDeviceClipping` 签名。窗口的逻辑 DPI 使用整数，绘制比例单独传递。更新显示器参数时，父子窗口和待挂接的附属窗口都要跟着更新。
 
-## 构建
+RichEdit 沿用上游的转发方式，`msftedit.CreateTextServices` 调用 `riched20.CreateTextServices`。装配时提供原始 `msftedit.dll`，启动时清除旧的 `DuiLibIMEContext` 配置。
+
+## 同步消息与代理释放
+
+跨进程销毁子窗口时，调用方正在等窗口线程处理同步消息。如果窗口线程又在释放 COM 代理时等待对方响应，两边就可能互相等待。[邮件添加附件后立即关窗](../../docs/issue-review.md#消息提醒与邮件)涉及这条路径。
+
+单线程单元（STA）先摘下引用归零的代理，把远端释放交给本线程的 COM 消息窗口。嵌套消息循环可能提前取到这条消息，因此窗口还要等同步调用结束，才真正释放代理。
+
+代理入队和发送消息是两个步骤。消息窗口创建失败、投递失败或计时器设置失败时，代理仍留在队列中。下一个代理入队时会再次尝试投递。单元退出时清理剩余代理。
+
+驱动内部消息可以独立于普通输入分发。这样，即使另一线程还没取走排在前面的输入，当前线程也能处理驱动消息，避免反复唤醒。光标更新沿用桌面已有的串行机制。
+
+## 任务栏与窗口状态
+
+**任务栏提醒。** 窗口管理器（WM）管理的是原生外框，附属窗口借用所属窗口的外框发出提醒。
+`FLASHW_TRAY` 同时设置 `XUrgencyHint` 和 `_NET_WM_STATE_DEMANDS_ATTENTION`。仅闪烁标题栏的请求由 Win32 非客户区处理。停止闪烁或重新激活窗口时，驱动清除紧急标志。
+
+**弹窗首次显示。** [启动器](../../runtime/launch.sh)启用了三项设置。`WINE_WECOM_FIRST_PRESENT_ARGB` 让符合条件的非激活工具弹窗在正文画好前保持透明。`WINE_X11_FIXED_TRANSIENT_ARGB` 对带有所有者（owner）的固定大小浮窗启用同样的处理。
+`WINE_X11_FIXED_TRANSIENT_UTILITY` 单独控制哪些浮窗向 WM 声明为工具窗口。像素上传和外框合成的先后关系见[首帧何时可以显示](../../docs/window-management-refactor.md#首帧何时可以显示)。
+
+**再次显示。** 重复调用 `SW_SHOWNA` 时，Wine 仍按标准流程提交显示和堆叠顺序。独立浮窗使用自己的同步计数器。最大化窗口隐藏后原位重显时，驱动保留全屏标志和几何归属。
+
+## 构建与维护
+
+[构建脚本](build.sh)编译 WoW64 和[私有 Xlib](../xlib/README.md)。[装配器](../../packaging/assemble-wine.py)核对源码树，在独立目录安装整套运行库。
+准备材料、编译和打包的命令见[使用与构建](../../UBUNTU.md#准备构建材料)。
+
+修改系列后，在项目根目录导出累计补丁。`--source` 指向包含基线提交并已应用私有补丁的 Wine Git 工作区。
+`--verify-source` 比较该工作区与补丁重放结果。只导出差异时可以省略这个选项。
 
 ```sh
-docker build -t wecom-wine-sdk patches/wine
-docker run --rm --network none --user "$(id -u):$(id -g)" \
-  -v "$PWD:/adapter:ro" -v /absolute/build-area:/work \
-  wecom-wine-sdk sh /adapter/patches/wine/build.sh \
-  /work/wine-11.20.tar.gz /work/new-output
+python3 patches/wine/export-series.py \
+  --source /absolute/wine-source --work-dir /absolute/build-area/patch-replay \
+  --output patches/wine/wine-12.0-rc2-x11-popups.patch --verify-source
 ```
 
-打包步骤见 [UBUNTU.md](../../UBUNTU.md)，回归测试入口见 [tests/README.md](../../tests/README.md)。
+只调整补丁分组时，导出前后应得到相同的 Wine 源码。[构建清单](../../packaging/release.json)记录源码与运行库指纹，受测安装包的结果见[验证说明](../../docs/wine-validation.md)。

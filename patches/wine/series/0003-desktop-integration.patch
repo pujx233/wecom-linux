@@ -1,0 +1,2043 @@
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index 4de12ae3487c..a527a8740dfa 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -1,5 +1,7 @@
+ EXTRADEFS = -D_COMDLG32_
+ MODULE    = comdlg32.dll
++UNIXLIB   = comdlg32.so
++UNIX_CFLAGS = $(DBUS_CFLAGS)
+ IMPORTLIB = comdlg32
+ IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
+ DELAYIMPORTS = ole32 winspool
+@@ -18,6 +20,7 @@ SOURCES = \
+ 	finddlg.c \
+ 	fontdlg.c \
+ 	itemdlg.c \
++	native.c \
+ 	pd32_collate.svg \
+ 	pd32_landscape.svg \
+ 	pd32_nocollate.svg \
+diff --git a/dlls/comdlg32/cdlg32.c b/dlls/comdlg32/cdlg32.c
+index b31156503022..084fa566a924 100644
+--- a/dlls/comdlg32/cdlg32.c
++++ b/dlls/comdlg32/cdlg32.c
+@@ -32,6 +32,7 @@
+ #include "commdlg.h"
+ #include "cderr.h"
+ #include "wine/debug.h"
++#include "wine/unixlib.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
+ 
+@@ -63,6 +64,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD Reason, LPVOID Reserved)
+ 		ACTCTXW actctx = {0};
+ 
+ 		COMDLG32_hInstance = hInstance;
++		__wine_init_unix_call();
+ 		DisableThreadLibraryCalls(hInstance);
+ 
+ 		actctx.cbSize = sizeof(actctx);
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index d8c64a2d802d..bd396df325d1 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -19,8 +19,11 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #define COBJMACROS
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winuser.h"
+@@ -34,6 +37,7 @@
+ 
+ #include "wine/debug.h"
+ #include "wine/list.h"
++#include "unixlib.h"
+ 
+ #define IDC_NAV_TOOLBAR      200
+ #define IDC_NAVBACK          201
+@@ -114,12 +118,18 @@ typedef struct FileDialogImpl {
+     DWORD events_next_cookie;
+ 
+     IShellItemArray *psia_selection;
++    BOOL save_folder_selected;
++    BOOL filename_from_selection;
+     IShellItemArray *psia_results;
+     IShellItem *psi_defaultfolder;
+     IShellItem *psi_setfolder;
+     IShellItem *psi_folder;
+ 
+     HWND dlg_hwnd;
++    struct native_dialog_params *native_params;
++    HRESULT native_result;
++    BOOL native_requires_view;
++    BOOL native_folder_requested;
+     IExplorerBrowser *peb;
+     DWORD ebevents_cookie;
+ 
+@@ -193,7 +203,7 @@ static HRESULT events_OnFolderChanging(FileDialogImpl *This, IShellItem *folder)
+     {
+         TRACE("Notifying %p\n", cursor);
+         hr = IFileDialogEvents_OnFolderChanging(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface, folder);
+-        if(FAILED(hr) && hr != E_NOTIMPL)
++        if(hr != S_OK && hr != E_NOTIMPL)
+             break;
+     }
+ 
+@@ -263,7 +273,7 @@ static void events_OnTypeChange(FileDialogImpl *This)
+         DeactivateActCtx(0, ctx_cookie);
+ }
+ 
+-static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
++static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem, BOOL confirmed)
+ {
+     ULONG_PTR ctx_cookie = 0;
+     events_client *cursor;
+@@ -291,7 +301,7 @@ static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
+ 
+     if(SUCCEEDED(hr))
+     {
+-        if (response == FDEOR_DEFAULT)
++        if (response == FDEOR_DEFAULT && !confirmed)
+         {
+             WCHAR buf[100];
+             int answer;
+@@ -471,6 +481,7 @@ static void set_current_filter(FileDialogImpl *This, LPCWSTR str)
+ 
+ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
+ {
++    This->filename_from_selection = FALSE;
+     if(This->set_filename)
+         LocalFree(This->set_filename);
+ 
+@@ -482,6 +493,12 @@ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
+     return SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename);
+ }
+ 
++/* FOS_PICKFOLDERS describes an Open dialog. A Save dialog still edits a filename. */
++static BOOL is_folder_picker(const FileDialogImpl *This)
++{
++    return This->dlg_type == ITEMDLG_TYPE_OPEN && (This->options & FOS_PICKFOLDERS);
++}
++
+ static void fill_filename_from_selection(FileDialogImpl *This)
+ {
+     IShellItem *psi;
+@@ -510,12 +527,16 @@ static void fill_filename_from_selection(FileDialogImpl *This)
+             DWORD attr;
+ 
+             hr = IShellItem_GetAttributes(psi, SFGAO_FOLDER, &attr);
+-            if(SUCCEEDED(hr) &&
+-               (( (This->options & FOS_PICKFOLDERS) && !(attr & SFGAO_FOLDER)) ||
+-                (!(This->options & FOS_PICKFOLDERS) &&  (attr & SFGAO_FOLDER))))
++            if (SUCCEEDED(hr) && is_folder_picker(This) != !!(attr & SFGAO_FOLDER))
++            {
++                /* Activating a directory in a Save dialog navigates without losing the name. */
++                if (This->dlg_type == ITEMDLG_TYPE_SAVE && item_count == 1)
++                    This->save_folder_selected = TRUE;
++                IShellItem_Release(psi);
+                 continue;
++            }
+ 
+-            hr = IShellItem_GetDisplayName(psi, (This->options & FOS_PICKFOLDERS) ? SIGDN_FILESYSPATH : SIGDN_PARENTRELATIVEPARSING, &names[valid_count]);
++            hr = IShellItem_GetDisplayName(psi, is_folder_picker(This) ? SIGDN_FILESYSPATH : SIGDN_PARENTRELATIVEPARSING, &names[valid_count]);
+             if(SUCCEEDED(hr))
+             {
+                 len_total += lstrlenW(names[valid_count]) + 3;
+@@ -551,6 +572,7 @@ static void fill_filename_from_selection(FileDialogImpl *This)
+         free(string);
+     }
+ 
++    This->filename_from_selection = valid_count != 0;
+     free(names);
+     return;
+ }
+@@ -607,8 +629,21 @@ static HRESULT on_default_action(FileDialogImpl *This)
+     LPWSTR fn_iter, files = NULL, tmp_files, filter = NULL;
+     UINT file_count = 0, len, i;
+     int open_action;
++    BOOL typed_directory = FALSE;
+     HRESULT hr, ret = E_FAIL;
+ 
++    if (This->save_folder_selected)
++    {
++        IShellItem *folder;
++
++        if (SUCCEEDED(IShellItemArray_GetItemAt(This->psia_selection, 0, &folder)))
++        {
++            IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)folder, SBSP_DEFBROWSER);
++            IShellItem_Release(folder);
++        }
++        return E_FAIL; /* Keep the dialog open for the filename. */
++    }
++
+     len = get_file_name(This, &tmp_files);
+     if(len)
+     {
+@@ -700,6 +735,8 @@ static HRESULT on_default_action(FileDialogImpl *This)
+             }
+         } else if (open_action == ONOPEN_SEARCH) {
+             filter = fn_iter;
++        } else if (open_action == ONOPEN_BROWSE && This->dlg_type == ITEMDLG_TYPE_SAVE) {
++            typed_directory = PathIsDirectoryW(canon_filename);
+         }
+ 
+         pidla[i] = SHSimpleIDListFromPath(canon_filename);
+@@ -711,7 +748,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+     }
+ 
+ 
+-    if((This->options & FOS_PICKFOLDERS) && open_action == ONOPEN_BROWSE)
++    if(is_folder_picker(This) && open_action == ONOPEN_BROWSE)
+         open_action = ONOPEN_OPEN; /* FIXME: Multiple folders? */
+ 
+     switch(open_action)
+@@ -724,6 +761,9 @@ static HRESULT on_default_action(FileDialogImpl *This)
+         hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
+         if(FAILED(hr))
+             ERR("Failed to browse to directory: %08lx\n", hr);
++        else if (typed_directory)
++            SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME,
++                            This->set_filename && lstrcmpiW(This->set_filename, files) ? This->set_filename : L"");
+ 
+         IShellFolder_Release(psf_parent);
+         break;
+@@ -746,7 +786,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+             if(FAILED(hr))
+                 break;
+ 
+-            if(This->options & FOS_PICKFOLDERS)
++            if(is_folder_picker(This))
+             {
+                 SFGAOF attributes;
+                 hr = IShellItemArray_GetAttributes(This->psia_results, SIATTRIBFLAGS_AND, SFGAO_FOLDER, &attributes);
+@@ -773,7 +813,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+                     if (SUCCEEDED(hr))
+                     {
+                         if (shell_item_exists(shellitem))
+-                            hr = events_OnOverwrite(This, shellitem);
++                            hr = events_OnOverwrite(This, shellitem, FALSE);
+ 
+                         IShellItem_Release(shellitem);
+                     }
+@@ -2346,6 +2386,13 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
+     case psh1:                return on_command_opendropdown(This, wparam, lparam);
+     case IDC_NAVBACK:         return on_browse_back(This);
+     case IDC_NAVFORWARD:      return on_browse_forward(This);
++    case IDC_FILENAME:
++        if (HIWORD(wparam) == EN_CHANGE)
++        {
++            This->save_folder_selected = FALSE;
++            This->filename_from_selection = FALSE;
++        }
++        break;
+     case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
+     case IDC_NAVUP:           return on_browse_up(This);
+     default:                  TRACE("Unknown command.\n");
+@@ -2524,13 +2571,379 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
+     return ref;
+ }
+ 
++static char *native_utf8(const WCHAR *text)
++{
++    char *ret;
++    int size;
++    if (!text) return NULL;
++    size = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
++    if ((ret = malloc(size))) WideCharToMultiByte(CP_UTF8, 0, text, -1, ret, size, NULL, NULL);
++    return ret;
++}
++
++static DWORD WINAPI native_dialog_thread(void *args)
++{
++    return WINE_UNIX_CALL(native_dialog_run, args);
++}
++
++static LRESULT CALLBACK native_dialog_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
++{
++    FileDialogImpl *This = (FileDialogImpl *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
++    if ((msg == WM_CLOSE || msg == WM_DESTROY) && This)
++    {
++        This->native_result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++        InterlockedExchange(&This->native_params->cancelled, 1);
++        return 0;
++    }
++    return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++static void set_native_folder(FileDialogImpl *This, IShellItem *folder)
++{
++    if (folder) IShellItem_AddRef(folder);
++    if (This->psi_folder) IShellItem_Release(This->psi_folder);
++    This->psi_folder = folder;
++}
++
++static HRESULT native_dialog_selection(FileDialogImpl *This, char *paths)
++{
++    IShellItem *item, *folder = NULL;
++    IShellItemArray *results;
++    PIDLIST_ABSOLUTE *pidls;
++    WCHAR *path, *extended, extension_buf[MAX_PATH];
++    const WCHAR *extension;
++    char *p;
++    unsigned int count = 0, i;
++    HRESULT hr = S_OK;
++    BOOL extension_added = FALSE;
++    DWORD attributes;
++
++    for (p = paths; *p; p += strlen(p) + 1) count++;
++    if (count > 1 && !(This->options & FOS_ALLOWMULTISELECT)) return E_FAIL;
++    if (!(pidls = calloc(count, sizeof(*pidls)))) return E_OUTOFMEMORY;
++    for (i = 0, p = paths; i < count; i++, p += strlen(p) + 1)
++    {
++        if (!(path = wine_get_dos_file_name(p))) { hr = E_FAIL; break; }
++        if (This->dlg_type == ITEMDLG_TYPE_SAVE && !*PathFindExtensionW(path))
++        {
++            extension = This->current_filter ? get_first_ext_from_spec(extension_buf, This->current_filter) : NULL;
++            if (!extension) extension = This->default_ext;
++            if (extension && *extension)
++            {
++                size_t len = wcslen(path) + wcslen(extension) + 2;
++                if (!(extended = HeapAlloc(GetProcessHeap(), 0, len * sizeof(WCHAR))))
++                { HeapFree(GetProcessHeap(), 0, path); hr = E_OUTOFMEMORY; break; }
++                lstrcpyW(extended, path);
++                if (*extension != '.') lstrcatW(extended, L".");
++                lstrcatW(extended, extension);
++                HeapFree(GetProcessHeap(), 0, path);
++                path = extended;
++                extension_added = TRUE;
++            }
++        }
++        if (This->dlg_type == ITEMDLG_TYPE_SAVE)
++        {
++            attributes = GetFileAttributesW(path);
++            if ((This->options & FOS_NOREADONLYRETURN) && attributes != INVALID_FILE_ATTRIBUTES &&
++                (attributes & FILE_ATTRIBUTE_READONLY))
++            { HeapFree(GetProcessHeap(), 0, path); hr = E_ACCESSDENIED; break; }
++            hr = (pidls[i] = SHSimpleIDListFromPath(path)) ? S_OK : E_FAIL;
++        }
++        else hr = SHParseDisplayName(path, NULL, &pidls[i], 0, NULL);
++        if (!i) set_file_name(This, PathFindFileNameW(path));
++        HeapFree(GetProcessHeap(), 0, path);
++        if (FAILED(hr)) break;
++    }
++    if (SUCCEEDED(hr)) hr = SHCreateShellItemArrayFromIDLists(count, (PCIDLIST_ABSOLUTE *)pidls, &results);
++    for (i = 0; i < count; i++) ILFree(pidls[i]);
++    free(pidls);
++    if (FAILED(hr)) return hr;
++    IShellItemArray_GetItemAt(results, 0, &item);
++    if (This->dlg_type == ITEMDLG_TYPE_SAVE && (This->options & FOS_OVERWRITEPROMPT) && shell_item_exists(item))
++        hr = events_OnOverwrite(This, item, !extension_added);
++    if (FAILED(hr))
++    {
++        IShellItem_Release(item);
++        IShellItemArray_Release(results);
++        return S_FALSE;
++    }
++    IShellItem_GetParent(item, &folder);
++    IShellItem_Release(item);
++    if (folder && SUCCEEDED(hr))
++    {
++        hr = events_OnFolderChanging(This, folder);
++        /* Portal navigation has already ended. A redirect needs a fresh request. */
++        if (This->native_folder_requested) hr = S_FALSE;
++        if (hr == S_OK)
++        {
++            set_native_folder(This, folder);
++            events_OnFolderChange(This);
++        }
++    }
++    if (folder) IShellItem_Release(folder);
++    if (hr != S_OK || This->native_folder_requested || This->native_params->cancelled)
++    {
++        IShellItemArray_Release(results);
++        return This->native_params->cancelled ? This->native_result : S_FALSE;
++    }
++    if (This->native_requires_view)
++    {
++        IShellItemArray_Release(results);
++        return E_NOTIMPL;
++    }
++    if (SUCCEEDED(hr))
++    {
++        if (This->psia_selection) IShellItemArray_Release(This->psia_selection);
++        if (This->psia_results) IShellItemArray_Release(This->psia_results);
++        This->psia_selection = results;
++        IShellItemArray_AddRef(results);
++        This->psia_results = results;
++        IShellItemArray_AddRef(results);
++        events_OnSelectionChange(This);
++        hr = This->native_params->cancelled ? This->native_result :
++             This->native_requires_view ? E_NOTIMPL : events_OnFileOk(This);
++        if (hr != S_OK)
++        {
++            IShellItemArray_Release(This->psia_results);
++            This->psia_results = NULL;
++            if (!This->native_params->cancelled && !This->native_requires_view) hr = S_FALSE;
++        }
++    }
++    IShellItemArray_Release(results);
++    return hr;
++}
++
++/* The portal owns navigation. COM notifications describe the committed selection;
++ * OnFileOk/OnFolderChanging can reject it and request another native selection.
++ * Win32 custom controls and options without a portal equivalent use the Wine UI. */
++static BOOL native_dialog_supported(FileDialogImpl *This)
++{
++    DWORD supported = FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
++    char enabled[2];
++
++    if (This->dlg_type == ITEMDLG_TYPE_OPEN) supported |= FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST;
++    else supported |= FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN;
++    if (!GetEnvironmentVariableA("WINE_NATIVE_FILE_DIALOGS", enabled, sizeof(enabled)) || enabled[0] != '1' ||
++        !__wine_unixlib_handle || This->options & ~supported || !list_empty(&This->cctrls) || This->dlg_hwnd)
++        return FALSE;
++    if (This->dlg_type == ITEMDLG_TYPE_OPEN && !(This->options & (FOS_FILEMUSTEXIST | FOS_PICKFOLDERS)))
++        return FALSE;
++    return TRUE;
++}
++
++static char *native_dialog_filters(FileDialogImpl *This)
++{
++    DWORD size = 0, len;
++    char *filters, *out;
++    unsigned int i;
++
++    for (i = 0; i < This->filterspec_count; i++)
++    {
++        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
++        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
++    }
++    if (!size || !(filters = malloc(size))) return NULL;
++
++    out = filters;
++    for (i = 0; i < This->filterspec_count; i++)
++    {
++        len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
++        WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, out, len, NULL, NULL);
++        out += len;
++        len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
++        WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, out, len, NULL, NULL);
++        out += len;
++    }
++    return filters;
++}
++
++static DWORD wait_for_native_dialog(HANDLE thread, struct native_dialog_params *params, MSG *quit)
++{
++    DWORD status;
++    MSG msg;
++
++    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
++    {
++        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                /* Repost only after the worker has stopped using the dialog parameters. */
++                *quit = msg;
++                InterlockedExchange(&params->cancelled, 1);
++            }
++            else
++            {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++    }
++    GetExitCodeThread(thread, &status);
++    return status;
++}
++
++/* The Unix side frees the result even when the caller discards it. */
++static void take_native_dialog_result(struct native_dialog_params *params, char *paths)
++{
++    struct native_dialog_result result = {params->result, (UINT_PTR)paths};
++
++    WINE_UNIX_CALL(native_dialog_get_result, &result);
++    params->result = 0;
++}
++
++static HRESULT show_native_dialog(FileDialogImpl *This, HWND owner, BOOL *use_shell_dialog)
++{
++    struct native_dialog_params params = {0};
++    char *title, *label, *name = NULL, *filters, *folder = NULL, *paths;
++    WCHAR *folder_path = NULL, default_title[64];
++    IShellItem *initial_folder;
++    HANDLE thread;
++    MSG quit = {0};
++    DWORD status;
++    HRESULT hr = E_NOTIMPL;
++    BOOL disabled = owner && IsWindowEnabled(owner);
++    ULONG_PTR actctx_cookie = 0;
++
++    *use_shell_dialog = TRUE;
++    if (!native_dialog_supported(This)) return E_NOTIMPL;
++
++    *use_shell_dialog = FALSE;
++    LoadStringW(COMDLG32_hInstance, This->dlg_type == ITEMDLG_TYPE_SAVE ? IDS_SAVE_AS : IDS_OPEN_FILE,
++                default_title, ARRAY_SIZE(default_title));
++    title = native_utf8(This->custom_title ? This->custom_title : default_title);
++    label = native_utf8(This->custom_okbutton);
++    filters = native_dialog_filters(This);
++    if (!title || (This->filterspec_count && !filters) || (This->custom_okbutton && !label))
++    { hr = E_OUTOFMEMORY; goto done; }
++    params.title = (UINT_PTR)title;
++    params.label = (UINT_PTR)label;
++    params.filters = (UINT_PTR)filters;
++    params.filter_count = This->filterspec_count;
++    params.options = This->options;
++    if (This->dlg_type == ITEMDLG_TYPE_SAVE) params.options |= NATIVE_DIALOG_SAVE;
++    params.parent_xid = (UINT_PTR)GetPropW(owner, L"__wine_x11_wm_window");
++    if (!params.parent_xid) params.parent_xid = (UINT_PTR)GetPropW(owner, L"__wine_x11_whole_window");
++
++    /* A private HWND supplies IOleWindow/Close lifetime without exposing the
++     * application's owner HWND as the native dialog's Win32 surrogate. */
++    This->dlg_hwnd = CreateWindowExW(0, L"STATIC", This->custom_title, WS_POPUP, 0, 0, 0, 0,
++                                   owner, NULL, COMDLG32_hInstance, NULL);
++    if (!This->dlg_hwnd) { hr = E_FAIL; goto done; }
++    This->native_params = &params;
++    This->native_result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    This->native_requires_view = FALSE;
++    This->native_folder_requested = FALSE;
++    SetWindowLongPtrW(This->dlg_hwnd, GWLP_USERDATA, (LONG_PTR)This);
++    SetWindowLongPtrW(This->dlg_hwnd, GWLP_WNDPROC, (LONG_PTR)native_dialog_proc);
++    if (GetCurrentActCtx(&This->user_actctx) && This->user_actctx != INVALID_HANDLE_VALUE)
++        ActivateActCtx(This->user_actctx, &actctx_cookie);
++    if (disabled) EnableWindow(owner, FALSE);
++    if (This->psi_setfolder) set_native_folder(This, This->psi_setfolder);
++    else if (!This->psi_folder) set_native_folder(This, This->psi_defaultfolder);
++    /* Clients initialize their selection handling from the initial folder,
++     * before any user selection or confirmation notification. */
++    events_OnFolderChange(This);
++    if (!params.cancelled && !This->native_requires_view) events_OnTypeChange(This);
++    if (!params.cancelled && This->native_requires_view)
++    {
++        hr = E_NOTIMPL;
++        goto native_done;
++    }
++    do
++    {
++        if (params.cancelled) { hr = This->native_result; break; }
++        if (This->native_folder_requested)
++        {
++            set_native_folder(This, This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder);
++            This->native_folder_requested = FALSE;
++        }
++        free(name);
++        name = native_utf8(This->set_filename);
++        if (This->set_filename && !name) { hr = E_OUTOFMEMORY; break; }
++        params.name = (UINT_PTR)name;
++        params.filter_index = This->filetypeindex;
++        initial_folder = This->psi_folder;
++        if (initial_folder && SUCCEEDED(IShellItem_GetDisplayName(initial_folder, SIGDN_FILESYSPATH, &folder_path)))
++            folder = wine_get_unix_file_name(folder_path);
++        CoTaskMemFree(folder_path);
++        folder_path = NULL;
++        params.folder = (UINT_PTR)folder;
++        thread = CreateThread(NULL, 0, native_dialog_thread, &params, 0, NULL);
++        if (!thread) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
++        status = wait_for_native_dialog(thread, &params, &quit);
++        CloseHandle(thread);
++        HeapFree(GetProcessHeap(), 0, folder);
++        folder = NULL;
++        if (params.cancelled) { hr = This->native_result; break; }
++        if (status)
++        {
++            *use_shell_dialog = status == STATUS_NOT_SUPPORTED;
++            hr = status == STATUS_NOT_SUPPORTED ? E_NOTIMPL : status == STATUS_CANCELLED ?
++                 HRESULT_FROM_WIN32(ERROR_CANCELLED) : HRESULT_FROM_WIN32(RtlNtStatusToDosError(status));
++            break;
++        }
++        paths = malloc(params.result_size);
++        take_native_dialog_result(&params, paths);
++        if (!paths) { hr = E_OUTOFMEMORY; break; }
++        if (This->filetypeindex != params.filter_index)
++        {
++            IFileDialog2_SetFileTypeIndex(&This->IFileDialog2_iface, params.filter_index + 1);
++            events_OnTypeChange(This);
++        }
++        hr = native_dialog_selection(This, paths);
++        free(paths);
++    } while (hr == S_FALSE && !params.cancelled && !This->native_requires_view);
++native_done:
++    if (params.cancelled)
++    {
++        hr = This->native_result;
++        *use_shell_dialog = FALSE;
++    }
++    else if (This->native_requires_view)
++    {
++        *use_shell_dialog = TRUE;
++        if (!This->native_folder_requested && This->psi_folder)
++            IFileDialog2_SetFolder(&This->IFileDialog2_iface, This->psi_folder);
++    }
++    if (disabled) EnableWindow(owner, TRUE);
++    if (owner) SetActiveWindow(owner);
++    DestroyWindow(This->dlg_hwnd);
++    This->dlg_hwnd = NULL;
++    This->native_params = NULL;
++    if (actctx_cookie) DeactivateActCtx(0, actctx_cookie);
++    if (This->user_actctx != INVALID_HANDLE_VALUE) ReleaseActCtx(This->user_actctx);
++    This->user_actctx = INVALID_HANDLE_VALUE;
++    if (quit.message == WM_QUIT) PostQuitMessage(quit.wParam);
++done:
++    HeapFree(GetProcessHeap(), 0, folder);
++    if (params.result) take_native_dialog_result(&params, NULL);
++    free(title);
++    free(label);
++    free(name);
++    free(filters);
++    return hr;
++}
++
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    BOOL use_shell_dialog;
++    HRESULT hr;
+     TRACE("%p (%p)\n", iface, hwndOwner);
+ 
++    if (This->dlg_hwnd) return E_UNEXPECTED;
++    if (This->psia_results) IShellItemArray_Release(This->psia_results);
++    if (This->psia_selection) IShellItemArray_Release(This->psia_selection);
++    This->psia_results = This->psia_selection = NULL;
++    This->save_folder_selected = FALSE;
+     This->opendropdown_has_selection = FALSE;
+ 
++    hr = show_native_dialog(This, hwndOwner, &use_shell_dialog);
++    if (!use_shell_dialog) return hr;
++    if (This->psia_results) IShellItemArray_Release(This->psia_results);
++    if (This->psia_selection) IShellItemArray_Release(This->psia_selection);
++    This->psia_results = This->psia_selection = NULL;
+     return create_dialog(This, hwndOwner);
+ }
+ 
+@@ -2678,7 +3091,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
+         return E_INVALIDARG;
+     }
+ 
+-    if( !(This->options & FOS_PICKFOLDERS) && (fos & FOS_PICKFOLDERS) )
++    if (This->dlg_type == ITEMDLG_TYPE_OPEN && !(This->options & FOS_PICKFOLDERS) && (fos & FOS_PICKFOLDERS))
+     {
+         WCHAR buf[30];
+         LoadStringW(COMDLG32_hInstance, IDS_SELECT_FOLDER, buf, ARRAY_SIZE(buf));
+@@ -2722,13 +3135,13 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+     TRACE("%p (%p)\n", This, psi);
+-    if(This->psi_setfolder)
+-        IShellItem_Release(This->psi_setfolder);
+-
+-    This->psi_setfolder = psi;
+-
+-    if(This->psi_setfolder)
+-        IShellItem_AddRef(This->psi_setfolder);
++    if (psi != This->psi_setfolder)
++    {
++        if (psi) IShellItem_AddRef(psi);
++        if (This->psi_setfolder) IShellItem_Release(This->psi_setfolder);
++        This->psi_setfolder = psi;
++        if (This->native_params) This->native_folder_requested = TRUE;
++    }
+ 
+     return S_OK;
+ }
+@@ -2760,23 +3173,85 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
+     return E_FAIL;
+ }
+ 
++static HRESULT get_selected_items(FileDialogImpl *This, IShellItemArray **items)
++{
++    IShellItemArray *selection;
++    IShellFolder *desktop;
++    LPITEMIDLIST folder = NULL, *pidls;
++    WCHAR *text = NULL, *names = NULL, *name;
++    UINT length, count, size, i;
++    HRESULT hr;
++
++    if (!items) return E_INVALIDARG;
++    *items = NULL;
++
++    /* The filename edit can name items which are not selected in the shell view. */
++    if (!This->filename_from_selection && This->dlg_hwnd && GetDlgItem(This->dlg_hwnd, IDC_FILENAME) &&
++        (length = get_file_name(This, &text)))
++    {
++        count = COMDLG32_SplitFileNames(text, length, &names, &size);
++        CoTaskMemFree(text);
++        if (!count) return E_FAIL;
++        hr = SHGetIDListFromObject((IUnknown *)This->psi_folder, &folder);
++        if (FAILED(hr))
++        {
++            free(names);
++            return hr;
++        }
++        if (!(pidls = calloc(count, sizeof(*pidls))))
++        {
++            ILFree(folder);
++            free(names);
++            return E_OUTOFMEMORY;
++        }
++        name = names;
++        for (i = 0; i < count; ++i)
++        {
++            WCHAR path[MAX_PATH];
++
++            COMDLG32_GetCanonicalPath(folder, name, path);
++            if (!(pidls[i] = SHSimpleIDListFromPath(path))) break;
++            name += lstrlenW(name) + 1;
++        }
++        hr = i == count ? SHGetDesktopFolder(&desktop) : E_FAIL;
++        if (SUCCEEDED(hr))
++        {
++            hr = SHCreateShellItemArray(NULL, desktop, count, (PCUITEMID_CHILD_ARRAY)pidls, items);
++            IShellFolder_Release(desktop);
++        }
++        for (i = 0; i < count; ++i) ILFree(pidls[i]);
++        free(pidls);
++        ILFree(folder);
++        free(names);
++        return hr;
++    }
++    CoTaskMemFree(text);
++
++    selection = !This->dlg_hwnd && This->psia_results ? This->psia_results : This->psia_selection;
++    if (!selection) return E_FAIL;
++    IShellItemArray_AddRef(selection);
++    *items = selection;
++    return S_OK;
++}
++
+ static HRESULT WINAPI IFileDialog2_fnGetCurrentSelection(IFileDialog2 *iface, IShellItem **ppsi)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    IShellItemArray *items;
+     HRESULT hr;
+     TRACE("%p (%p)\n", This, ppsi);
+ 
+     if(!ppsi)
+         return E_INVALIDARG;
+ 
+-    if(This->psia_selection)
++    *ppsi = NULL;
++    hr = get_selected_items(This, &items);
++    if (SUCCEEDED(hr))
+     {
+-        /* FIXME: Check filename edit box */
+-        hr = IShellItemArray_GetItemAt(This->psia_selection, 0, ppsi);
+-        return hr;
++        hr = IShellItemArray_GetItemAt(items, 0, ppsi);
++        IShellItemArray_Release(items);
+     }
+-
+-    return E_FAIL;
++    return hr;
+ }
+ 
+ static HRESULT WINAPI IFileDialog2_fnSetFileName(IFileDialog2 *iface, LPCWSTR pszName)
+@@ -2891,7 +3366,12 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+     TRACE("%p (0x%08lx)\n", This, hr);
+ 
+-    if(This->dlg_hwnd)
++    if (This->native_params)
++    {
++        This->native_result = hr;
++        InterlockedExchange(&This->native_params->cancelled, 1);
++    }
++    else if(This->dlg_hwnd)
+         EndDialog(This->dlg_hwnd, hr);
+ 
+     return S_OK;
+@@ -3166,14 +3646,7 @@ static HRESULT WINAPI IFileOpenDialog_fnGetSelectedItems(IFileOpenDialog *iface,
+     FileDialogImpl *This = impl_from_IFileOpenDialog(iface);
+     TRACE("%p (%p)\n", This, ppsai);
+ 
+-    if(This->psia_selection)
+-    {
+-        *ppsai = This->psia_selection;
+-        IShellItemArray_AddRef(*ppsai);
+-        return S_OK;
+-    }
+-
+-    return E_FAIL;
++    return get_selected_items(This, ppsai);
+ }
+ 
+ static const IFileOpenDialogVtbl vt_IFileOpenDialog = {
+@@ -3531,6 +4004,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
+     HRESULT hr;
+     TRACE("%p (%p)\n", This, pidlFolder);
+ 
++    This->save_folder_selected = FALSE;
+     if(This->psi_folder)
+         IShellItem_Release(This->psi_folder);
+ 
+@@ -3603,6 +4077,12 @@ static HRESULT WINAPI IServiceProvider_fnQueryService(IServiceProvider *iface,
+     TRACE("%p (%s, %s, %p)\n", This, debugstr_guid(guidService), debugstr_guid(riid), ppv);
+ 
+     *ppv = NULL;
++    /* A portal has no Windows shell view. A client querying that view may use
++     * its selection and HWND messages instead of the IFileDialog results. */
++    if (This->native_params &&
++        ((IsEqualGUID(guidService, &SID_STopLevelBrowser) && IsEqualIID(riid, &IID_IShellBrowser)) ||
++         IsEqualIID(riid, &IID_IFolderView) || IsEqualIID(riid, &IID_IFolderView2)))
++        This->native_requires_view = TRUE;
+     if(IsEqualGUID(guidService, &SID_STopLevelBrowser) && This->peb)
+         hr = IExplorerBrowser_QueryInterface(This->peb, riid, ppv);
+     else if(IsEqualGUID(guidService, &SID_SExplorerBrowserFrame))
+@@ -3681,6 +4161,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
+     switch(uChange)
+     {
+     case CDBOSC_SELCHANGE:
++        This->save_folder_selected = FALSE;
+         if(This->psia_selection)
+         {
+             IShellItemArray_Release(This->psia_selection);
+@@ -3718,7 +4199,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+     ULONG attr;
+     TRACE("%p (%p, %p)\n", This, shv, pidl);
+ 
+-    if(!This->current_filter && !(This->options & FOS_PICKFOLDERS))
++    if(!This->current_filter && !is_folder_picker(This))
+         return S_OK;
+ 
+     hr = SHGetIDListFromObject((IUnknown*)shv, &parent_pidl);
+@@ -3742,7 +4223,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+         return S_OK;
+     }
+ 
+-    if((This->options & FOS_PICKFOLDERS) && !(attr & (SFGAO_FOLDER | SFGAO_LINK)))
++    if(is_folder_picker(This))
+     {
+         IShellItem_Release(psi);
+         return S_FALSE;
+diff --git a/dlls/comdlg32/native.c b/dlls/comdlg32/native.c
+new file mode 100644
+index 000000000000..76bf0c45d0a1
+--- /dev/null
++++ b/dlls/comdlg32/native.c
+@@ -0,0 +1,531 @@
++/*
++ * Native file chooser through org.freedesktop.portal.FileChooser.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma makedep unix
++#include "config.h"
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "shobjidl.h"
++#include "unixlib.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
++
++#ifdef SONAME_LIBDBUS_1
++#include <dbus/dbus.h>
++
++#define DBUS_FUNCS \
++    X(dbus_threads_init_default) \
++    X(dbus_bus_get_private) \
++    X(dbus_bus_add_match) \
++    X(dbus_connection_set_exit_on_disconnect) \
++    X(dbus_connection_send_with_reply) \
++    X(dbus_connection_send) \
++    X(dbus_connection_flush) \
++    X(dbus_connection_read_write) \
++    X(dbus_connection_read_write_dispatch) \
++    X(dbus_connection_add_filter) \
++    X(dbus_connection_remove_filter) \
++    X(dbus_connection_pop_message) \
++    X(dbus_connection_close) \
++    X(dbus_connection_unref) \
++    X(dbus_message_new_method_call) \
++    X(dbus_message_unref) \
++    X(dbus_message_ref) \
++    X(dbus_message_get_path) \
++    X(dbus_message_get_sender) \
++    X(dbus_message_is_signal) \
++    X(dbus_message_has_signature) \
++    X(dbus_message_iter_init) \
++    X(dbus_message_iter_init_append) \
++    X(dbus_message_iter_open_container) \
++    X(dbus_message_iter_close_container) \
++    X(dbus_message_iter_append_basic) \
++    X(dbus_message_iter_append_fixed_array) \
++    X(dbus_message_iter_get_arg_type) \
++    X(dbus_message_iter_get_basic) \
++    X(dbus_message_iter_recurse) \
++    X(dbus_message_iter_next) \
++    X(dbus_pending_call_get_completed) \
++    X(dbus_pending_call_steal_reply) \
++    X(dbus_pending_call_cancel) \
++    X(dbus_pending_call_unref)
++
++#define X(f) static typeof(f) *p_##f;
++DBUS_FUNCS
++#undef X
++static pthread_once_t dbus_once = PTHREAD_ONCE_INIT;
++static BOOL dbus_available;
++struct native_message
++{
++    struct list entry;
++    DBusMessage *message;
++};
++
++struct native_message_queue
++{
++    struct list messages;
++    BOOL out_of_memory;
++    BOOL owner_lost;
++};
++
++static DBusHandlerResult queue_message(DBusConnection *conn, DBusMessage *message, void *data)
++{
++    struct native_message_queue *queue = data;
++    struct native_message *queued;
++    if (!p_dbus_message_is_signal(message, "org.freedesktop.portal.Request", "Response") &&
++        !p_dbus_message_is_signal(message, "org.freedesktop.DBus", "NameOwnerChanged"))
++        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++    if (p_dbus_message_is_signal(message, "org.freedesktop.DBus", "NameOwnerChanged") &&
++        !strcmp(p_dbus_message_get_sender(message), DBUS_SERVICE_DBUS) &&
++        p_dbus_message_has_signature(message, "sss"))
++    {
++        DBusMessageIter iter;
++        const char *name, *old_owner, *new_owner;
++        p_dbus_message_iter_init(message, &iter);
++        p_dbus_message_iter_get_basic(&iter, &name);
++        p_dbus_message_iter_next(&iter);
++        p_dbus_message_iter_get_basic(&iter, &old_owner);
++        p_dbus_message_iter_next(&iter);
++        p_dbus_message_iter_get_basic(&iter, &new_owner);
++        if (!strcmp(name, "org.freedesktop.portal.Desktop") && *old_owner && strcmp(old_owner, new_owner))
++            queue->owner_lost = TRUE;
++    }
++    if (!(queued = malloc(sizeof(*queued))))
++    {
++        queue->out_of_memory = TRUE;
++        return DBUS_HANDLER_RESULT_NEED_MEMORY;
++    }
++    queued->message = p_dbus_message_ref(message);
++    list_add_tail(&queue->messages, &queued->entry);
++    return DBUS_HANDLER_RESULT_HANDLED;
++}
++
++static void load_dbus(void)
++{
++    void *handle = dlopen(SONAME_LIBDBUS_1, RTLD_NOW);
++    if (!handle) return;
++#define X(f) if (!(p_##f = dlsym(handle, #f))) goto failed;
++    DBUS_FUNCS
++#undef X
++    if ((dbus_available = p_dbus_threads_init_default())) return;
++
++failed:
++    dlclose(handle);
++}
++
++static BOOL append_option(DBusMessageIter *options, const char *key, const char *signature, void *value)
++{
++    DBusMessageIter entry, variant, array;
++    BOOL ret;
++    if (!p_dbus_message_iter_open_container(options, DBUS_TYPE_DICT_ENTRY, NULL, &entry)) return FALSE;
++    if (!p_dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key)) return FALSE;
++    if (!p_dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, signature, &variant)) return FALSE;
++    if (!strcmp(signature, "ay"))
++    {
++        const char *str = value;
++        if (!p_dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "y", &array)) return FALSE;
++        ret = p_dbus_message_iter_append_fixed_array(&array, DBUS_TYPE_BYTE, &str, strlen(str) + 1);
++        ret = ret && p_dbus_message_iter_close_container(&variant, &array);
++    }
++    else ret = p_dbus_message_iter_append_basic(&variant, signature[0], value);
++    return ret && p_dbus_message_iter_close_container(&entry, &variant) &&
++           p_dbus_message_iter_close_container(options, &entry);
++}
++
++/* Windows globs are case insensitive, and *.* also matches files without a dot. */
++static char *native_pattern(const char *spec, unsigned int len)
++{
++    char *pattern = malloc(4 * len + 1), *out = pattern;
++    unsigned int i;
++    if (!pattern) return NULL;
++    if (len == 3 && !memcmp(spec, "*.*", 3)) len = 1;
++    for (i = 0; i < len; i++)
++    {
++        char c = spec[i];
++        if (c >= 'a' && c <= 'z') { *out++ = '['; *out++ = c; *out++ = c - 32; *out++ = ']'; }
++        else if (c >= 'A' && c <= 'Z') { *out++ = '['; *out++ = c + 32; *out++ = c; *out++ = ']'; }
++        else *out++ = c;
++    }
++    *out = 0;
++    return pattern;
++}
++
++static BOOL append_filter(DBusMessageIter *parent, const char *name, const char *spec)
++{
++    DBusMessageIter filter, patterns, item;
++    const char *end;
++    dbus_uint32_t type = 0;
++    char *pattern;
++    BOOL ret;
++    if (!p_dbus_message_iter_open_container(parent, DBUS_TYPE_STRUCT, NULL, &filter)) return FALSE;
++    if (!p_dbus_message_iter_append_basic(&filter, DBUS_TYPE_STRING, &name)) return FALSE;
++    if (!p_dbus_message_iter_open_container(&filter, DBUS_TYPE_ARRAY, "(us)", &patterns)) return FALSE;
++    while (*spec)
++    {
++        end = strchr(spec, ';');
++        if (!(pattern = native_pattern(spec, end ? end - spec : strlen(spec)))) return FALSE;
++        ret = p_dbus_message_iter_open_container(&patterns, DBUS_TYPE_STRUCT, NULL, &item) &&
++              p_dbus_message_iter_append_basic(&item, DBUS_TYPE_UINT32, &type) &&
++              p_dbus_message_iter_append_basic(&item, DBUS_TYPE_STRING, &pattern) &&
++              p_dbus_message_iter_close_container(&patterns, &item);
++        free(pattern);
++        if (!ret) return FALSE;
++        if (!end) break;
++        spec = end + 1;
++    }
++    return p_dbus_message_iter_close_container(&filter, &patterns) &&
++           p_dbus_message_iter_close_container(parent, &filter);
++}
++
++static BOOL append_filters(DBusMessageIter *options, struct native_dialog_params *params)
++{
++    DBusMessageIter entry, variant, filters;
++    const char *key = "filters", *name = (const char *)(UINT_PTR)params->filters, *spec;
++    unsigned int i;
++    if (!params->filter_count) return TRUE;
++    if (!p_dbus_message_iter_open_container(options, DBUS_TYPE_DICT_ENTRY, NULL, &entry) ||
++        !p_dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key) ||
++        !p_dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "a(sa(us))", &variant) ||
++        !p_dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "(sa(us))", &filters)) return FALSE;
++    for (i = 0; i < params->filter_count; i++)
++    {
++        spec = name + strlen(name) + 1;
++        if (!append_filter(&filters, name, spec)) return FALSE;
++        name = spec + strlen(spec) + 1;
++    }
++    if (!p_dbus_message_iter_close_container(&variant, &filters) ||
++        !p_dbus_message_iter_close_container(&entry, &variant) ||
++        !p_dbus_message_iter_close_container(options, &entry)) return FALSE;
++    name = (const char *)(UINT_PTR)params->filters;
++    for (i = 0; i < params->filter_index; i++) name += strlen(name) + strlen(name + strlen(name) + 1) + 2;
++    key = "current_filter";
++    return p_dbus_message_iter_open_container(options, DBUS_TYPE_DICT_ENTRY, NULL, &entry) &&
++           p_dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key) &&
++           p_dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "(sa(us))", &variant) &&
++           append_filter(&variant, name, name + strlen(name) + 1) &&
++           p_dbus_message_iter_close_container(&entry, &variant) &&
++           p_dbus_message_iter_close_container(options, &entry);
++}
++
++static int unhex(char c)
++{
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++static char *path_from_uri(const char *uri)
++{
++    char *path, *p;
++    int hi, lo;
++    if (!strncmp(uri, "file://localhost/", 17)) uri += 16;
++    else if (!strncmp(uri, "file:///", 8)) uri += 7;
++    else return NULL;
++    if (!(path = p = malloc(strlen(uri) + 1))) return NULL;
++    while (*uri)
++    {
++        if (*uri == '%')
++        {
++            if (!uri[1] || !uri[2] || (hi = unhex(uri[1])) < 0 || (lo = unhex(uri[2])) < 0 || !(hi | lo))
++            { free(path); return NULL; }
++            *p++ = (hi << 4) | lo;
++            uri += 3;
++        }
++        else *p++ = *uri++;
++    }
++    *p = 0;
++    return path;
++}
++
++static BOOL read_uris(DBusMessageIter *array, struct native_dialog_params *params)
++{
++    DBusMessageIter item;
++    const char *uri;
++    char *path, *result = NULL, *new_result;
++    unsigned int size = 0, len;
++    p_dbus_message_iter_recurse(array, &item);
++    while (p_dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRING)
++    {
++        p_dbus_message_iter_get_basic(&item, &uri);
++        if (!(path = path_from_uri(uri))) { free(result); return FALSE; }
++        len = strlen(path) + 1;
++        new_result = realloc(result, size + len + 1);
++        if (!new_result) { free(path); free(result); return FALSE; }
++        result = new_result;
++        memcpy(result + size, path, len);
++        size += len;
++        free(path);
++        p_dbus_message_iter_next(&item);
++    }
++    if (!size) return FALSE;
++    result[size++] = 0;
++    params->result = (UINT_PTR)result;
++    params->result_size = size;
++    return TRUE;
++}
++
++static void read_filter(DBusMessageIter *variant, struct native_dialog_params *params)
++{
++    DBusMessageIter filter, patterns, pattern;
++    const char *name, *spec, *expected = (const char *)(UINT_PTR)params->filters, *end, *str;
++    unsigned int i;
++    dbus_uint32_t type;
++    char *glob;
++    p_dbus_message_iter_recurse(variant, &filter);
++    if (p_dbus_message_iter_get_arg_type(&filter) != DBUS_TYPE_STRING) return;
++    p_dbus_message_iter_get_basic(&filter, &name);
++    if (!p_dbus_message_iter_next(&filter) ||
++        p_dbus_message_iter_get_arg_type(&filter) != DBUS_TYPE_ARRAY) return;
++    for (i = 0; i < params->filter_count; i++)
++    {
++        spec = expected + strlen(expected) + 1;
++        if (!strcmp(name, expected))
++        {
++            p_dbus_message_iter_recurse(&filter, &patterns);
++            while (*spec && p_dbus_message_iter_get_arg_type(&patterns) == DBUS_TYPE_STRUCT)
++            {
++                p_dbus_message_iter_recurse(&patterns, &pattern);
++                if (p_dbus_message_iter_get_arg_type(&pattern) != DBUS_TYPE_UINT32) return;
++                p_dbus_message_iter_get_basic(&pattern, &type);
++                if (!p_dbus_message_iter_next(&pattern) ||
++                    p_dbus_message_iter_get_arg_type(&pattern) != DBUS_TYPE_STRING) return;
++                p_dbus_message_iter_get_basic(&pattern, &str);
++                end = strchr(spec, ';');
++                glob = native_pattern(spec, end ? end - spec : strlen(spec));
++                if (!glob) return;
++                if (type || strcmp(glob, str)) { free(glob); break; }
++                free(glob);
++                spec = end ? end + 1 : spec + strlen(spec);
++                p_dbus_message_iter_next(&patterns);
++            }
++            if (!*spec && p_dbus_message_iter_get_arg_type(&patterns) == DBUS_TYPE_INVALID)
++            { params->filter_index = i; return; }
++        }
++        expected += strlen(expected) + strlen(expected + strlen(expected) + 1) + 2;
++    }
++}
++
++static NTSTATUS read_response(DBusMessage *msg, struct native_dialog_params *params)
++{
++    DBusMessageIter iter, dict, entry, value, variant;
++    dbus_uint32_t response;
++    const char *key;
++    if (!p_dbus_message_has_signature(msg, "ua{sv}")) return STATUS_UNSUCCESSFUL;
++    p_dbus_message_iter_init(msg, &iter);
++    p_dbus_message_iter_get_basic(&iter, &response);
++    if (response) return response == 1 ? STATUS_CANCELLED : STATUS_UNSUCCESSFUL;
++    if (!p_dbus_message_iter_next(&iter) ||
++        p_dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_ARRAY) return STATUS_UNSUCCESSFUL;
++    p_dbus_message_iter_recurse(&iter, &dict);
++    while (p_dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY)
++    {
++        p_dbus_message_iter_recurse(&dict, &entry);
++        p_dbus_message_iter_get_basic(&entry, &key);
++        p_dbus_message_iter_next(&entry);
++        p_dbus_message_iter_recurse(&entry, &value);
++        if (!strcmp(key, "uris") && p_dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_ARRAY)
++        {
++            if (params->result || !read_uris(&value, params)) return STATUS_UNSUCCESSFUL;
++        }
++        else if (!strcmp(key, "current_filter") && p_dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRUCT)
++        {
++            variant = value;
++            read_filter(&variant, params);
++        }
++        p_dbus_message_iter_next(&dict);
++    }
++    return params->result ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS run_dialog(void *args)
++{
++    struct native_dialog_params *params = args;
++    const char *title = (const char *)(UINT_PTR)params->title;
++    const char *label = (const char *)(UINT_PTR)params->label;
++    const char *folder = (const char *)(UINT_PTR)params->folder;
++    const char *name = (const char *)(UINT_PTR)params->name;
++    const char *token = "wine", *request_path;
++    char parent[32], *path = NULL, *owner = NULL;
++    struct native_message_queue queue;
++    struct native_message *queued;
++    DBusConnection *conn;
++    DBusMessage *msg, *reply;
++    DBusPendingCall *pending = NULL;
++    DBusMessageIter iter, options;
++    dbus_bool_t yes = TRUE, multiple = !!(params->options & FOS_ALLOWMULTISELECT);
++    dbus_bool_t directory = !!(params->options & FOS_PICKFOLDERS);
++    BOOL save = !!(params->options & NATIVE_DIALOG_SAVE), appended, filter_installed = FALSE;
++    NTSTATUS status = STATUS_NOT_SUPPORTED;
++
++    list_init(&queue.messages);
++    queue.out_of_memory = FALSE;
++    queue.owner_lost = FALSE;
++    pthread_once(&dbus_once, load_dbus);
++    if (!dbus_available || !(conn = p_dbus_bus_get_private(DBUS_BUS_SESSION, NULL))) return status;
++    p_dbus_connection_set_exit_on_disconnect(conn, FALSE);
++    p_dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.portal.Desktop',"
++                        "interface='org.freedesktop.portal.Request',member='Response'", NULL);
++    p_dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.DBus',"
++                        "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
++                        "arg0='org.freedesktop.portal.Desktop'", NULL);
++    if (!(filter_installed = p_dbus_connection_add_filter(conn, queue_message, &queue, NULL)))
++    { status = STATUS_NO_MEMORY; goto done; }
++    msg = p_dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
++                                       "org.freedesktop.portal.FileChooser", save ? "SaveFile" : "OpenFile");
++    if (!msg) { status = STATUS_NO_MEMORY; goto done; }
++    if (params->parent_xid) snprintf(parent, sizeof(parent), "x11:%llx", (unsigned long long)params->parent_xid);
++    else parent[0] = 0;
++    TRACE("FileChooser %s parent=%s\n", save ? "SaveFile" : "OpenFile", parent);
++    request_path = parent;
++    p_dbus_message_iter_init_append(msg, &iter);
++    appended = p_dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &request_path) &&
++               p_dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &title) &&
++               p_dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &options) &&
++               append_option(&options, "handle_token", "s", &token) &&
++               append_option(&options, "modal", "b", &yes);
++    if (label) appended = appended && append_option(&options, "accept_label", "s", &label);
++    if (folder) appended = appended && append_option(&options, "current_folder", "ay", (void *)folder);
++    if (save && name) appended = appended && append_option(&options, "current_name", "s", &name);
++    if (!save) appended = appended && append_option(&options, "multiple", "b", &multiple) &&
++                                    append_option(&options, "directory", "b", &directory);
++    appended = appended && append_filters(&options, params) && p_dbus_message_iter_close_container(&iter, &options);
++    if (!appended || !p_dbus_connection_send_with_reply(conn, msg, &pending, -1)) status = STATUS_NO_MEMORY;
++    p_dbus_message_unref(msg);
++    if (!pending) goto done;
++
++    /* Dispatch the method reply without blocking cancellation. Signals can
++     * precede the reply, so retain them until its request path and sender are known. */
++    while (!p_dbus_pending_call_get_completed(pending))
++    {
++        if (__atomic_load_n(&params->cancelled, __ATOMIC_ACQUIRE) || queue.out_of_memory || queue.owner_lost) break;
++        if (!p_dbus_connection_read_write_dispatch(conn, 100)) break;
++    }
++    if (__atomic_load_n(&params->cancelled, __ATOMIC_ACQUIRE)) status = STATUS_CANCELLED;
++    else if (queue.out_of_memory) status = STATUS_NO_MEMORY;
++    else if (queue.owner_lost) status = STATUS_UNSUCCESSFUL;
++    else if (p_dbus_pending_call_get_completed(pending))
++    {
++        reply = p_dbus_pending_call_steal_reply(pending);
++        if (reply)
++        {
++            if (p_dbus_message_has_signature(reply, "o"))
++            {
++                p_dbus_message_iter_init(reply, &iter);
++                p_dbus_message_iter_get_basic(&iter, &request_path);
++                path = strdup(request_path);
++                owner = strdup(p_dbus_message_get_sender(reply));
++                if (!path || !owner) status = STATUS_NO_MEMORY;
++            }
++            p_dbus_message_unref(reply);
++        }
++    }
++    p_dbus_pending_call_cancel(pending);
++    p_dbus_pending_call_unref(pending);
++    pending = NULL;
++    p_dbus_connection_remove_filter(conn, queue_message, &queue);
++    filter_installed = FALSE;
++    if (!path || !owner) goto done;
++    status = STATUS_UNSUCCESSFUL;
++    for (;;)
++    {
++        if (__atomic_load_n(&params->cancelled, __ATOMIC_ACQUIRE))
++        {
++            msg = p_dbus_message_new_method_call("org.freedesktop.portal.Desktop", path,
++                                               "org.freedesktop.portal.Request", "Close");
++            if (msg) { p_dbus_connection_send(conn, msg, NULL); p_dbus_message_unref(msg); }
++            p_dbus_connection_flush(conn);
++            status = STATUS_CANCELLED;
++            break;
++        }
++        if (!list_empty(&queue.messages))
++        {
++            queued = LIST_ENTRY(list_head(&queue.messages), struct native_message, entry);
++            list_remove(&queued->entry);
++            msg = queued->message;
++            free(queued);
++        }
++        else if (!(msg = p_dbus_connection_pop_message(conn)))
++        {
++            if (!p_dbus_connection_read_write(conn, 100)) break;
++            continue;
++        }
++        if (p_dbus_message_is_signal(msg, "org.freedesktop.portal.Request", "Response") &&
++            !strcmp(p_dbus_message_get_path(msg), path) && !strcmp(p_dbus_message_get_sender(msg), owner))
++        {
++            status = read_response(msg, params);
++            p_dbus_message_unref(msg);
++            goto done;
++        }
++        if (p_dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged") &&
++            !strcmp(p_dbus_message_get_sender(msg), DBUS_SERVICE_DBUS) && p_dbus_message_has_signature(msg, "sss"))
++        {
++            const char *name, *old_owner, *new_owner;
++            p_dbus_message_iter_init(msg, &iter);
++            p_dbus_message_iter_get_basic(&iter, &name);
++            p_dbus_message_iter_next(&iter);
++            p_dbus_message_iter_get_basic(&iter, &old_owner);
++            p_dbus_message_iter_next(&iter);
++            p_dbus_message_iter_get_basic(&iter, &new_owner);
++            if (!strcmp(name, "org.freedesktop.portal.Desktop") && !strcmp(old_owner, owner) &&
++                strcmp(new_owner, owner))
++            {
++                p_dbus_message_unref(msg);
++                goto done;
++            }
++        }
++        p_dbus_message_unref(msg);
++    }
++done:
++    TRACE("FileChooser completed with status %#x, %u bytes\n", (unsigned int)status, params->result_size);
++    if (pending) { p_dbus_pending_call_cancel(pending); p_dbus_pending_call_unref(pending); }
++    if (filter_installed) p_dbus_connection_remove_filter(conn, queue_message, &queue);
++    while (!list_empty(&queue.messages))
++    {
++        queued = LIST_ENTRY(list_head(&queue.messages), struct native_message, entry);
++        list_remove(&queued->entry);
++        p_dbus_message_unref(queued->message);
++        free(queued);
++    }
++    free(path);
++    free(owner);
++    p_dbus_connection_close(conn);
++    p_dbus_connection_unref(conn);
++    return status;
++}
++#else
++static NTSTATUS run_dialog(void *args) { return STATUS_NOT_SUPPORTED; }
++#endif
++
++static NTSTATUS get_result(void *args)
++{
++    struct native_dialog_result *params = args;
++    char *result = (char *)(UINT_PTR)params->result, *p = result;
++    if (params->buffer)
++    {
++        while (*p) p += strlen(p) + 1;
++        memcpy((void *)(UINT_PTR)params->buffer, result, p - result + 1);
++    }
++    free(result);
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] = { run_dialog, get_result };
++#ifdef _WIN64
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] = { run_dialog, get_result };
++#endif
+diff --git a/dlls/comdlg32/unixlib.h b/dlls/comdlg32/unixlib.h
+new file mode 100644
+index 000000000000..a3a178acee52
+--- /dev/null
++++ b/dlls/comdlg32/unixlib.h
+@@ -0,0 +1,26 @@
++/* Native file chooser interface. All pointers use fixed-width slots for WoW64. */
++#include "wine/unixlib.h"
++
++#define NATIVE_DIALOG_SAVE 0x80000000
++
++struct native_dialog_params
++{
++    UINT64 title, label, folder, name, filters;
++    UINT64 parent_xid, result;
++    UINT result_size, filter_index, filter_count, options;
++    LONG cancelled;
++};
++
++struct native_dialog_result
++{
++    UINT64 result, buffer;
++};
++
++C_ASSERT(sizeof(struct native_dialog_params) == 80);
++C_ASSERT(FIELD_OFFSET(struct native_dialog_params, cancelled) == 72);
++
++enum native_dialog_funcs
++{
++    native_dialog_run,
++    native_dialog_get_result,
++};
+diff --git a/dlls/ole32/clipboard.c b/dlls/ole32/clipboard.c
+index 749dd03c3e66..198219fc6fba 100644
+--- a/dlls/ole32/clipboard.c
++++ b/dlls/ole32/clipboard.c
+@@ -99,6 +99,27 @@ typedef struct
+     /* then follows any DVTARGETDEVICE structures referenced in the FORMATETCs */
+ } ole_priv_data;
+ 
++/* Ole Private Data can have been published by either Windows architecture. */
++typedef struct
++{
++    WORD cfFormat, pad;
++    DWORD ptd, dwAspect;
++    LONG lindex;
++    DWORD tymed, first_use, unk[2];
++} ole_priv_data_entry32;
++
++typedef struct
++{
++    WORD cfFormat, pad[3];
++    ULONGLONG ptd;
++    DWORD dwAspect;
++    LONG lindex;
++    DWORD tymed, pad2, first_use, unk[2], pad3;
++} ole_priv_data_entry64;
++
++C_ASSERT(sizeof(ole_priv_data_entry32) == 32);
++C_ASSERT(sizeof(ole_priv_data_entry64) == 48);
++
+ /*****************************************************************************
+  *           td_offs_to_ptr
+  *
+@@ -988,6 +1009,7 @@ static HRESULT get_data_from_bitmap(IDataObject *data, FORMATETC *fmt, HBITMAP *
+ static HRESULT render_format(IDataObject *data, LPFORMATETC fmt)
+ {
+     HANDLE clip_data = NULL;  /* HGLOBAL unless otherwise specified */
++    DWORD tymed = fmt->tymed;
+     HRESULT hr;
+ 
+     /* Embed source hack */
+@@ -996,28 +1018,31 @@ static HRESULT render_format(IDataObject *data, LPFORMATETC fmt)
+         return render_embed_source_hack(data, fmt);
+     }
+ 
+-    if(fmt->tymed & TYMED_ISTORAGE)
++    /* CF_BITMAP is an HBITMAP even when the data object advertises other media too. */
++    if (fmt->cfFormat == CF_BITMAP) tymed &= TYMED_GDI;
++
++    if(tymed & TYMED_ISTORAGE)
+     {
+         hr = get_data_from_storage(data, fmt, &clip_data);
+     }
+-    else if(fmt->tymed & TYMED_ISTREAM)
++    else if(tymed & TYMED_ISTREAM)
+     {
+         hr = get_data_from_stream(data, fmt, &clip_data);
+     }
+-    else if(fmt->tymed & TYMED_HGLOBAL)
++    else if(tymed & TYMED_HGLOBAL)
+     {
+         hr = get_data_from_global(data, fmt, &clip_data);
+     }
+-    else if(fmt->tymed & TYMED_ENHMF)
++    else if(tymed & TYMED_ENHMF)
+     {
+         hr = get_data_from_enhmetafile(data, fmt, &clip_data);
+     }
+-    else if(fmt->tymed & TYMED_MFPICT)
++    else if(tymed & TYMED_MFPICT)
+     {
+         /* Returns global handle to METAFILEPICT, containing a copied HMETAFILE */
+         hr = get_data_from_metafilepict(data, fmt, &clip_data);
+     }
+-    else if(fmt->tymed & TYMED_GDI)
++    else if(tymed & TYMED_GDI)
+     {
+         /* Returns HBITMAP not HGLOBAL */
+         hr = get_data_from_bitmap(data, fmt, (HBITMAP *)&clip_data);
+@@ -1033,9 +1058,9 @@ static HRESULT render_format(IDataObject *data, LPFORMATETC fmt)
+         if ( !SetClipboardData(fmt->cfFormat, clip_data) )
+         {
+             WARN("() : Failed to set rendered clipboard data into clipboard!\n");
+-            if(fmt->tymed & TYMED_MFPICT)
++            if(tymed & TYMED_MFPICT)
+                 free_metafilepict(clip_data);
+-            else if(fmt->tymed & TYMED_GDI)
++            else if(tymed & TYMED_GDI)
+                 DeleteObject(clip_data);
+             else
+                 GlobalFree(clip_data);
+@@ -1136,12 +1161,17 @@ static HWND get_current_ole_clip_window(void)
+ {
+     HGLOBAL h;
+     HWND *ptr, wnd;
++    SIZE_T size;
+ 
+     h = GetClipboardData(dataobject_clipboard_format);
+     if(!h) return NULL;
++    if ((size = GlobalSize(h)) < sizeof(ULONG)) return NULL;
+     ptr = GlobalLock(h);
+     if(!ptr) return NULL;
+-    wnd = *ptr;
++    if (sizeof(HWND) > sizeof(ULONG) && size == sizeof(ULONG))
++        wnd = ULongToHandle(*(ULONG *)ptr);
++    else
++        wnd = *ptr;
+     GlobalUnlock(h);
+     return wnd;
+ }
+@@ -1210,6 +1240,99 @@ static DWORD get_tymed_from_nonole_cf(UINT cf)
+     }
+ }
+ 
++static UINT priv_data_entry_size(const ole_priv_data *data, SIZE_T available)
++{
++    const SIZE_T header = FIELD_OFFSET(ole_priv_data, entries);
++    UINT entry_size, i;
++    SIZE_T start, end, used;
++
++    if (available < header || data->size < header || data->size > available) return 0;
++    for (entry_size = 32; entry_size <= 48; entry_size += 16)
++    {
++        if (data->size < header + 2 * entry_size ||
++            data->count > (data->size - header) / entry_size - 2) continue;
++        start = header + (data->count + 1) * entry_size;
++        end = data->size - entry_size;
++        used = start;
++        for (i = 0; i < data->count; i++)
++        {
++            const BYTE *entry = (const BYTE *)data + header + i * entry_size;
++            ULONGLONG offset;
++            DWORD size;
++
++            if (entry_size == sizeof(ole_priv_data_entry32))
++            {
++                const ole_priv_data_entry32 *src = (const void *)entry;
++                if (!src->cfFormat || src->first_use > 1 || src->unk[0] || src->unk[1]) break;
++                offset = src->ptd;
++            }
++            else
++            {
++                const ole_priv_data_entry64 *src = (const void *)entry;
++                if (!src->cfFormat || src->first_use > 1 || src->unk[0] || src->unk[1]) break;
++                offset = src->ptd;
++            }
++            if (!offset) continue;
++            if (offset < start || offset > end || end - offset < sizeof(DWORD)) break;
++            memcpy(&size, (const BYTE *)data + offset, sizeof(size));
++            if (size < FIELD_OFFSET(DVTARGETDEVICE, tdData) || size > end - offset) break;
++            if (offset + size > used) used = offset + size;
++        }
++        if (i == data->count && used == end) return entry_size;
++    }
++    return 0;
++}
++
++static HRESULT unpack_priv_data(const ole_priv_data *src, SIZE_T available, ole_priv_data **result)
++{
++    const SIZE_T header = FIELD_OFFSET(ole_priv_data, entries);
++    SIZE_T source_start, target_start, target_size;
++    ULONGLONG size;
++    ole_priv_data *ret;
++    UINT entry_size, i;
++
++    if (!(entry_size = priv_data_entry_size(src, available))) return DV_E_FORMATETC;
++    source_start = header + (src->count + 1) * entry_size;
++    target_size = src->size - source_start - entry_size;
++    size = header + (ULONGLONG)(src->count + 2) * sizeof(ret->entries[0]) + target_size;
++    if (size > MAXDWORD) return DV_E_FORMATETC;
++    if (!(ret = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size))) return E_OUTOFMEMORY;
++    memcpy(ret, src, header);
++    ret->size = size;
++    target_start = header + (src->count + 1) * sizeof(ret->entries[0]);
++    memcpy((BYTE *)ret + target_start, (const BYTE *)src + source_start, target_size);
++    for (i = 0; i < src->count; i++)
++    {
++        ULONGLONG offset;
++        ole_priv_data_entry *entry = &ret->entries[i];
++        const BYTE *source = (const BYTE *)src + header + i * entry_size;
++
++        if (entry_size == sizeof(ole_priv_data_entry32))
++        {
++            const ole_priv_data_entry32 *from = (const void *)source;
++            entry->fmtetc.cfFormat = from->cfFormat;
++            entry->fmtetc.dwAspect = from->dwAspect;
++            entry->fmtetc.lindex = from->lindex;
++            entry->fmtetc.tymed = from->tymed;
++            entry->first_use = from->first_use;
++            offset = from->ptd;
++        }
++        else
++        {
++            const ole_priv_data_entry64 *from = (const void *)source;
++            entry->fmtetc.cfFormat = from->cfFormat;
++            entry->fmtetc.dwAspect = from->dwAspect;
++            entry->fmtetc.lindex = from->lindex;
++            entry->fmtetc.tymed = from->tymed;
++            entry->first_use = from->first_use;
++            offset = from->ptd;
++        }
++        if (offset) entry->fmtetc.ptd = (DVTARGETDEVICE *)((BYTE *)ret + target_start + offset - source_start);
++    }
++    *result = ret;
++    return S_OK;
++}
++
+ /***********************************************************
+  *     get_priv_data
+  *
+@@ -1229,22 +1352,9 @@ static HRESULT get_priv_data(ole_priv_data **data)
+         ole_priv_data *src = GlobalLock(handle);
+         if(src)
+         {
+-            DWORD i;
+-
+-            /* FIXME: sanity check on size */
+-            ret = HeapAlloc(GetProcessHeap(), 0, src->size);
+-            if(!ret)
+-            {
+-                GlobalUnlock(handle);
+-                return E_OUTOFMEMORY;
+-            }
+-            memcpy(ret, src, src->size);
++            hr = unpack_priv_data(src, GlobalSize(handle), &ret);
+             GlobalUnlock(handle);
+-
+-            /* Fixup any target device offsets to ptrs */
+-            for(i = 0; i < ret->count; i++)
+-                ret->entries[i].fmtetc.ptd =
+-                    td_offs_to_ptr(ret, (DWORD_PTR) ret->entries[i].fmtetc.ptd);
++            if (FAILED(hr)) return hr;
+         }
+     }
+ 
+@@ -1505,6 +1615,8 @@ static HRESULT WINAPI snapshot_GetData(IDataObject *iface, FORMATETC *fmt,
+     else /* non-Ole format */
+         mask = fmt->tymed & get_tymed_from_nonole_cf(fmt->cfFormat);
+ 
++    if (fmt->cfFormat == CF_BITMAP) mask &= TYMED_GDI;
++
+     if(!mask)
+     {
+         hr = DV_E_TYMED;
+diff --git a/dlls/shell32/shell32_main.h b/dlls/shell32/shell32_main.h
+index 299fc1978fe9..d991bd43e5d2 100644
+--- a/dlls/shell32/shell32_main.h
++++ b/dlls/shell32/shell32_main.h
+@@ -272,5 +272,7 @@ typedef struct
+ } CWTESTPATHSTRUCT;
+ 
+ WCHAR *shell_get_resource_string(UINT id);
++BOOL SHELL_use_native_file_manager(void);
++HRESULT SHELL_open_native_folder(const WCHAR *folder, UINT count, const WCHAR **items);
+ 
+ #endif
+diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
+index d2a6d5700d49..40f15a265ae8 100644
+--- a/dlls/shell32/shlexec.c
++++ b/dlls/shell32/shlexec.c
+@@ -1776,6 +1776,14 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
+         sei_tmp.lpDirectory = wszDir = tmp;
+     }
+ 
++    if (SHELL_use_native_file_manager() && PathIsDirectoryW(sei_tmp.lpFile) &&
++        (!sei_tmp.lpVerb || !*sei_tmp.lpVerb || !wcsicmp(sei_tmp.lpVerb, L"open") ||
++         !wcsicmp(sei_tmp.lpVerb, L"explore")))
++    {
++        retval = SUCCEEDED(SHELL_open_native_folder(sei_tmp.lpFile, 0, NULL)) ? 33 : SE_ERR_NOASSOC;
++        goto end;
++    }
++
+     if ( ERROR_SUCCESS == ShellExecute_FromContextMenu( &sei_tmp ) )
+     {
+         sei->hInstApp = (HINSTANCE) 33;
+diff --git a/dlls/shell32/shlfolder.c b/dlls/shell32/shlfolder.c
+index 88eb0ea3f80c..d40a851692dc 100644
+--- a/dlls/shell32/shlfolder.c
++++ b/dlls/shell32/shlfolder.c
+@@ -30,6 +30,7 @@
+ #include "winerror.h"
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "winreg.h"
+ #include "wingdi.h"
+ #include "winuser.h"
+@@ -629,6 +630,99 @@ HRESULT WINAPI SHCreateLinks( HWND hWnd, LPCSTR lpszDir, LPDATAOBJECT lpDataObje
+     return E_NOTIMPL;
+ }
+ 
++BOOL SHELL_use_native_file_manager(void)
++{
++    char enabled[2];
++    return GetEnvironmentVariableA("WINE_NATIVE_FILE_MANAGER", enabled, sizeof(enabled)) && enabled[0] == '1';
++}
++
++HRESULT SHELL_open_native_folder(const WCHAR *folder, UINT count, const WCHAR **items)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    char *path, *uris, *p, *new_uris;
++    const char *open_args[] = {"xdg-open", NULL, NULL};
++    const char *select_args[] = {"gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
++                           "--object-path", "/org/freedesktop/FileManager1", "--method",
++                           "org.freedesktop.FileManager1.ShowItems", NULL, "", NULL};
++    UINT i;
++    size_t size = 1, len;
++    int ret = 1;
++
++    if (!(uris = malloc(size + 2))) return E_OUTOFMEMORY;
++    uris[0] = '[';
++    for (i = 0; i < count; i++)
++    {
++        if (!(path = wine_get_unix_file_name(items[i]))) { free(uris); return E_INVALIDARG; }
++        len = strlen(path);
++        new_uris = realloc(uris, size + len * 3 + 13);
++        if (!new_uris) { HeapFree(GetProcessHeap(), 0, path); free(uris); return E_OUTOFMEMORY; }
++        uris = new_uris;
++        p = uris + size;
++        if (i) *p++ = ',';
++        memcpy(p, "'file://", 8);
++        p += 8;
++        for (len = 0; path[len]; len++)
++        {
++            unsigned char c = path[len];
++            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++                c == '/' || c == '-' || c == '_' || c == '.' || c == '~') *p++ = c;
++            else { *p++ = '%'; *p++ = hex[c >> 4]; *p++ = hex[c & 15]; }
++        }
++        *p++ = '\'';
++        size = p - uris;
++        HeapFree(GetProcessHeap(), 0, path);
++    }
++    uris[size++] = ']';
++    uris[size] = 0;
++    if (count)
++    {
++        select_args[9] = uris;
++        ret = __wine_unix_spawnvp((char **)select_args, TRUE);
++    }
++    free(uris);
++    if (!ret) return S_OK;
++
++    if (!(path = wine_get_unix_file_name(folder))) return E_INVALIDARG;
++    open_args[1] = path;
++    ret = __wine_unix_spawnvp((char **)open_args, FALSE);
++    HeapFree(GetProcessHeap(), 0, path);
++    return ret ? E_FAIL : S_OK;
++}
++
++static HRESULT open_native_selection(PCIDLIST_ABSOLUTE folder, UINT count, PCUITEMID_CHILD_ARRAY children)
++{
++    WCHAR *parent_path = NULL, **paths;
++    PIDLIST_ABSOLUTE parent = NULL, item;
++    UINT i, selected = count ? count : 1;
++    HRESULT hr = E_NOTIMPL;
++
++    if (!count)
++    {
++        parent = ILClone(folder);
++        if (!parent) return E_OUTOFMEMORY;
++        ILRemoveLastID(parent);
++    }
++    hr = SHGetNameFromIDList(parent ? parent : folder, SIGDN_FILESYSPATH, &parent_path);
++    ILFree(parent);
++    if (FAILED(hr)) return E_NOTIMPL;
++    if (!(paths = calloc(selected, sizeof(*paths)))) { CoTaskMemFree(parent_path); return E_OUTOFMEMORY; }
++    for (i = 0; i < selected; i++)
++    {
++        if (!count) item = ILClone(folder);
++        else if (ILIsParent(folder, children[i], FALSE)) item = ILClone(children[i]);
++        else item = ILCombine(folder, children[i]);
++        if (!item) { hr = E_OUTOFMEMORY; break; }
++        hr = SHGetNameFromIDList(item, SIGDN_FILESYSPATH, &paths[i]);
++        ILFree(item);
++        if (FAILED(hr)) break;
++    }
++    if (i == selected) hr = SHELL_open_native_folder(parent_path, selected, (const WCHAR **)paths);
++    CoTaskMemFree(parent_path);
++    for (i = 0; i < selected; i++) CoTaskMemFree(paths[i]);
++    free(paths);
++    return hr;
++}
++
+ /***********************************************************************
+  *  SHOpenFolderAndSelectItems
+  *
+@@ -657,6 +751,11 @@ HRESULT WINAPI SHOpenFolderAndSelectItems(PCIDLIST_ABSOLUTE pidlFolder, UINT cid
+     if (!pidlFolder)
+         return E_INVALIDARG;
+ 
++    if (SHELL_use_native_file_manager() && !flags)
++    {
++        if ((hr = open_native_selection(pidlFolder, cidl, apidl)) != E_NOTIMPL) return hr;
++    }
++
+     if (flags & OFASI_OPENDESKTOP)
+         FIXME("Ignoring unsupported OFASI_OPENDESKTOP flag.\n");
+ 
+diff --git a/dlls/slwga/Makefile.in b/dlls/slwga/Makefile.in
+new file mode 100644
+index 000000000000..0b9d2a5b47cb
+--- /dev/null
++++ b/dlls/slwga/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = slwga.dll
++IMPORTLIB = slwga
++
++SOURCES = \
++	slwga.c
+diff --git a/dlls/slwga/slwga.c b/dlls/slwga/slwga.c
+new file mode 100644
+index 000000000000..7459d396664c
+--- /dev/null
++++ b/dlls/slwga/slwga.c
+@@ -0,0 +1,37 @@
++/*
++ * Software licensing genuine-state queries.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "slpublic.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(slc);
++
++HRESULT WINAPI SLIsGenuineLocal(const SLID *app, SL_GENUINE_STATE *state, SL_NONGENUINE_UI_OPTIONS *options)
++{
++    FIXME("(%p %p %p) unsupported genuine-license query\n", app, state, options);
++
++    if (!app || !state) return E_INVALIDARG;
++
++    /* No genuine-license provider is available. Leave outputs unchanged on failure. */
++    return E_NOTIMPL;
++}
+diff --git a/dlls/slwga/slwga.spec b/dlls/slwga/slwga.spec
+new file mode 100644
+index 000000000000..265e45da6117
+--- /dev/null
++++ b/dlls/slwga/slwga.spec
+@@ -0,0 +1 @@
++@ stdcall SLIsGenuineLocal(ptr ptr ptr)
+diff --git a/dlls/user32/clipboard.c b/dlls/user32/clipboard.c
+index 4a05d40dc1e5..70ddf25a0c49 100644
+--- a/dlls/user32/clipboard.c
++++ b/dlls/user32/clipboard.c
+@@ -55,6 +55,32 @@ struct metafile_pict
+     BYTE       bits[1];
+ };
+ 
++/* Older Wine copies a native BITMAP followed by the pixels. The receiver
++ * cannot assume that the producer used the same pointer size. */
++struct clipboard_bitmap_header
++{
++    LONG type, width, height, stride;
++    WORD planes, bpp;
++};
++
++struct clipboard_bitmap32
++{
++    struct clipboard_bitmap_header header;
++    ULONG dib;
++    BYTE bits[1];
++};
++
++struct clipboard_bitmap64
++{
++    struct clipboard_bitmap_header header;
++    ULONG padding;
++    ULONGLONG dib;
++    BYTE bits[1];
++};
++
++C_ASSERT( offsetof(struct clipboard_bitmap32, bits) == 24 );
++C_ASSERT( offsetof(struct clipboard_bitmap64, bits) == 32 );
++
+ /* get a debug string for a format id */
+ static const char *debugstr_format( UINT id )
+ {
+@@ -107,12 +133,25 @@ static HANDLE marshal_data( UINT format, HANDLE handle, size_t *ret_size )
+     case CF_DSPBITMAP:
+         {
+             BITMAP bitmap, *bm;
++            LONG bits_size;
++
+             if (!GetObjectW( handle, sizeof(bitmap), &bitmap )) return 0;
+-            size = abs( bitmap.bmHeight ) * ((((bitmap.bmWidth * bitmap.bmBitsPixel) + 15) >> 3) & ~1);
+-            *ret_size = sizeof(bitmap) + size;
+-            if (!(bm = GlobalAlloc( GMEM_FIXED, *ret_size ))) return 0;
+-            *bm = bitmap;
+-            GetBitmapBits( handle, size, bm + 1 );
++            if ((bits_size = GetBitmapBits( handle, 0, NULL )) <= 0) return 0;
++            *ret_size = sizeof(*bm) + bits_size;
++            if (!(bm = GlobalAlloc( GMEM_FIXED | GMEM_ZEROINIT, *ret_size ))) return 0;
++            bm->bmType       = bitmap.bmType;
++            bm->bmWidth      = bitmap.bmWidth;
++            bm->bmHeight     = bitmap.bmHeight;
++            bm->bmWidthBytes = bitmap.bmWidthBytes;
++            bm->bmPlanes     = bitmap.bmPlanes;
++            bm->bmBitsPixel  = bitmap.bmBitsPixel;
++            /* This field marks a DIB section. A process-local address is not needed on the wire. */
++            bm->bmBits = bitmap.bmBits ? (void *)1 : NULL;
++            if (GetBitmapBits( handle, bits_size, bm + 1 ) != bits_size)
++            {
++                GlobalFree( bm );
++                return 0;
++            }
+             return bm;
+         }
+     case CF_PALETTE:
+@@ -193,22 +232,55 @@ static HANDLE marshal_data( UINT format, HANDLE handle, size_t *ret_size )
+     }
+ }
+ 
++static HBITMAP unmarshal_bitmap( const void *data, UINT size )
++{
++    const struct clipboard_bitmap_header *bm = data;
++    ULONGLONG stride, bits_size;
++    const BYTE *bits;
++
++    if (size < sizeof(*bm) || bm->type || bm->width <= 0 || bm->height <= 0 || bm->planes != 1) return NULL;
++    switch (bm->bpp)
++    {
++    case 1: case 4: case 8: case 16: case 24: case 32:
++        break;
++    default:
++        return NULL;
++    }
++    stride = (((ULONGLONG)bm->width * bm->bpp + 15) / 16) * 2;
++    bits_size = stride * bm->height;
++    if (bm->stride <= 0 || stride != bm->stride || bits_size > size) return NULL;
++
++    switch (size - bits_size)
++    {
++    case offsetof(struct clipboard_bitmap32, bits):
++        if (((const struct clipboard_bitmap32 *)data)->dib) return NULL;
++        bits = ((const struct clipboard_bitmap32 *)data)->bits;
++        break;
++    case offsetof(struct clipboard_bitmap64, bits):
++        if (((const struct clipboard_bitmap64 *)data)->dib) return NULL;
++        bits = ((const struct clipboard_bitmap64 *)data)->bits;
++        break;
++    default:
++        return NULL;
++    }
++    return CreateBitmap( bm->width, bm->height, bm->planes, bm->bpp, bits );
++}
++
+ /* rebuild the target handle from the data received in GetClipboardData */
+ static HANDLE unmarshal_data( UINT format, void *data, UINT size )
+ {
+-    HANDLE handle = GlobalReAlloc( data, size, GMEM_MOVEABLE );  /* release unused space */
++    HANDLE handle;
++
++    if (format == CF_BITMAP)
++    {
++        handle = unmarshal_bitmap( data, size );
++        GlobalFree( data );
++        return handle;
++    }
++    handle = GlobalReAlloc( data, size, GMEM_MOVEABLE );  /* release unused space */
+ 
+     switch (format)
+     {
+-    case CF_BITMAP:
+-        {
+-            BITMAP *bm = handle;
+-            if (size < sizeof(*bm)) break;
+-            if (size < bm->bmWidthBytes * abs( bm->bmHeight )) break;
+-            if (bm->bmBits) break;  /* DIB sections are not supported across processes */
+-            bm->bmBits = bm + 1;
+-            return CreateBitmapIndirect( bm );
+-        }
+     case CF_DSPBITMAP:  /* not supported across processes */
+         break;
+     case CF_PALETTE:
+diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
+index e2e07a636a43..5e376ae2bc64 100644
+--- a/dlls/winex11.drv/clipboard.c
++++ b/dlls/winex11.drv/clipboard.c
+@@ -1514,13 +1514,17 @@ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target,
+         }
+         lstrcpyA(&textUriList[next], "file:///");
+         next += 8;
+-        /* URL encode everything - unnecessary, but easier/lighter than linking in shlwapi, and can't hurt */
++        /* GLib rejects escaped path separators in file URIs. */
+         for (u = 1; unixFilename[u]; u++)
+         {
+             static const char hex_table[] = "0123456789abcdef";
+-            textUriList[next++] = '%';
+-            textUriList[next++] = hex_table[(unsigned char)unixFilename[u] >> 4];
+-            textUriList[next++] = hex_table[unixFilename[u] & 0xf];
++            if (unixFilename[u] == '/') textUriList[next++] = '/';
++            else
++            {
++                textUriList[next++] = '%';
++                textUriList[next++] = hex_table[(unsigned char)unixFilename[u] >> 4];
++                textUriList[next++] = hex_table[unixFilename[u] & 0xf];
++            }
+         }
+         textUriList[next++] = '\r';
+         textUriList[next++] = '\n';
+diff --git a/include/slpublic.h b/include/slpublic.h
+index 97fa8c798c9c..a832db53ae3c 100644
+--- a/include/slpublic.h
++++ b/include/slpublic.h
+@@ -33,6 +33,21 @@ typedef GUID SLID;
+ 
+ typedef PVOID HSLC;
+ 
++typedef enum _SL_GENUINE_STATE
++{
++    SL_GEN_STATE_IS_GENUINE,
++    SL_GEN_STATE_INVALID_LICENSE,
++    SL_GEN_STATE_TAMPERED,
++    SL_GEN_STATE_LAST
++} SL_GENUINE_STATE;
++
++typedef struct _tagSL_NONGENUINE_UI_OPTIONS
++{
++    DWORD cbSize;
++    const SLID *pComponentId;
++    HRESULT hResultUI;
++} SL_NONGENUINE_UI_OPTIONS;
++
+ typedef enum _tagSLDATATYPE
+ {
+     SL_DATA_NONE     = REG_NONE,
+@@ -66,6 +81,7 @@ SLCAPI HRESULT WINAPI SLGetLicensingStatusInformation(HSLC, const SLID*, const S
+ SLCAPI HRESULT WINAPI SLGetWindowsInformation(LPCWSTR, SLDATATYPE*, UINT*, LPBYTE*);
+ SLCAPI HRESULT WINAPI SLGetWindowsInformationDWORD(LPCWSTR, LPDWORD);
+ SLCAPI HRESULT WINAPI SLOpen(HSLC*);
++HRESULT WINAPI SLIsGenuineLocal(const SLID*, SL_GENUINE_STATE*, SL_NONGENUINE_UI_OPTIONS*);
+ 
+ #ifdef __cplusplus
+ }

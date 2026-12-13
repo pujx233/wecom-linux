@@ -14,6 +14,4 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# The standalone launcher uses this prebuilt Windows helper.
 *.exe
-!/runtime/compat/titlebar-managed.exe

@@ -4,17 +4,22 @@
 #include <string.h>
 
 static HWND owner, shadow, title, popup;
-static BOOL changing, moving, entered;
+static BOOL changing, moving, entered, reentrant;
+
+static void pump(void);
 
 static void state(const char *phase)
 {
-    RECT rect;
+    RECT rect, shadow_rect, title_rect;
     POINT cursor;
     GetWindowRect(owner, &rect);
+    GetWindowRect(shadow, &shadow_rect);
+    GetWindowRect(title, &title_rect);
     GetCursorPos(&cursor);
     printf("{\"phase\":\"%s\",\"owner_rect\":[%ld,%ld,%ld,%ld],\"frame\":%llu,\"body\":%llu,"
            "\"shadow\":%llu,\"title\":%llu,\"shadow_frame\":%llu,\"title_frame\":%llu,"
-           "\"popup\":%llu,\"popup_frame\":%llu,\"cursor\":[%ld,%ld]}\n", phase,
+           "\"popup\":%llu,\"popup_frame\":%llu,\"cursor\":[%ld,%ld],"
+           "\"shadow_rect\":[%ld,%ld,%ld,%ld],\"title_rect\":[%ld,%ld,%ld,%ld]}\n", phase,
            rect.left, rect.top, rect.right, rect.bottom,
            (unsigned long long)(UINT_PTR)GetPropA(owner, "__wine_x11_wm_window"),
            (unsigned long long)(UINT_PTR)GetPropA(owner, "__wine_x11_whole_window"),
@@ -24,7 +29,8 @@ static void state(const char *phase)
            (unsigned long long)(UINT_PTR)GetPropA(title, "__wine_x11_wm_window"),
            popup ? (unsigned long long)(UINT_PTR)GetPropA(popup, "__wine_x11_whole_window") : 0,
            popup ? (unsigned long long)(UINT_PTR)GetPropA(popup, "__wine_x11_wm_window") : 0,
-           cursor.x, cursor.y);
+           cursor.x, cursor.y, shadow_rect.left, shadow_rect.top, shadow_rect.right, shadow_rect.bottom,
+           title_rect.left, title_rect.top, title_rect.right, title_rect.bottom);
     fflush(stdout);
 }
 
@@ -56,6 +62,12 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(7);
         state("callback");
         if (!fgets(command, sizeof(command), stdin) || strcmp(command, "continue\n")) ExitProcess(8);
+        if (reentrant)
+        {
+            pump();
+            state("reentered");
+            if (!fgets(command, sizeof(command), stdin) || strcmp(command, "continue\n")) ExitProcess(8);
+        }
     }
     return DefWindowProcA(hwnd, message, wp, lp);
 }
@@ -77,11 +89,13 @@ int main(int argc, char **argv)
     DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     char command[32], guard[8];
 
-    if (argc != 2 || (strcmp(argv[1], "before") && strcmp(argv[1], "after") &&
+    if (argc != 2 || (strcmp(argv[1], "before") && strcmp(argv[1], "before-reentrant") &&
+                     strcmp(argv[1], "after") && strcmp(argv[1], "after-reentrant") &&
                      strcmp(argv[1], "native") && strcmp(argv[1], "popup"))) return 1;
     if (!GetEnvironmentVariableA("WECOM_ANCHOR_ORDER_FIXTURE", guard, sizeof(guard)) || strcmp(guard, "1"))
         return 2;
-    changing = !strcmp(argv[1], "before");
+    changing = !strncmp(argv[1], "before", 6);
+    reentrant = strstr(argv[1], "-reentrant") != NULL;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (!RegisterClassA(&cls)) return 3;
     owner = CreateWindowExA(0, cls.lpszClassName, "Anchor order fixture", WS_POPUP | WS_THICKFRAME,

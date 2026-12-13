@@ -171,13 +171,18 @@ with desktop(qa, allow_eval=True) as env:
             normal = sample('restore-real-minimize')
             check('explicit restore keeps normal geometry',
                   not normal['minimized'] and normal['rect'] == ready['normal'], normal)
-            x.XIconifyWindow(display, frame, 0)
-            x.XFlush(display)
-            minimized = sample('host-minimize')
-            check('host minimization reaches Win32', minimized['minimized'] and minimized['hidden'], minimized)
-            activate(frame)
-            normal = sample('host-restore')
-            check('host restore reaches Win32', not normal['minimized'] and normal['rect'] == ready['normal'], normal)
+            # Restoring focus can change Z order before the client receives SC_RESTORE.
+            # A refresh carrying the previous WS_MINIMIZE must not send a second iconify.
+            for cycle in range(3):
+                x.XIconifyWindow(display, frame, 0)
+                x.XFlush(display)
+                minimized = sample(f'host-minimize-{cycle}')
+                check('host minimization reaches Win32', minimized['minimized'] and minimized['hidden'], minimized)
+                activate(frame)
+                normal = sample(f'host-restore-{cycle}')
+                check('first activation restores the frame and Win32 window',
+                      not normal['minimized'] and not normal['hidden'] and not normal['iconic'] and
+                      normal['active'] == frame and normal['rect'] == ready['normal'], normal)
 
             workspace(2)
             command('iconify')

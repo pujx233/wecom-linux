@@ -1,0 +1,525 @@
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f974ccbeb404..30326609c048 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -40,6 +40,8 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
++WINE_DECLARE_DEBUG_CHANNEL(systray);
++WINE_DECLARE_DEBUG_CHANNEL(cursor);
+ 
+ #define QS_DRIVER       0x80000000
+ #define QS_HARDWARE     0x40000000
+@@ -398,7 +400,7 @@ static const unsigned int message_pointer_flags[] =
+     /* 0x2c0 - 0x2df */
+     0,
+     /* 0x2e0 - 0x2ff */
+-    0,
++    SET(WM_DPICHANGED),
+     /* 0x300 - 0x31f */
+     SET(WM_ASKCBFORMATNAME)
+ };
+@@ -792,6 +794,10 @@ static BOOL unpack_message( HWND hwnd, UINT message, WPARAM *wparam, LPARAM *lpa
+     case CB_GETDROPPEDCONTROLRECT:
+         if (!get_buffer_space( buffer, sizeof(RECT), buffer_size )) return FALSE;
+         break;
++    case WM_DPICHANGED:
++        if (!*lparam) return !size;
++        minsize = sizeof(RECT);
++        break;
+     case EM_SETRECT:
+     case EM_SETRECTNP:
+         minsize = sizeof(RECT);
+@@ -889,6 +895,22 @@ static BOOL unpack_message( HWND hwnd, UINT message, WPARAM *wparam, LPARAM *lpa
+         memcpy( *buffer, &mcs, sizeof(mcs) );
+         break;
+     }
++    case WM_WINE_NOTIFYICON:
++        minsize = sizeof(struct wine_notify_icon_params);
++        break;
++    case WM_WINE_IME_UPDATE:
++    {
++        const struct wine_ime_update *update = *buffer;
++        size_t count;
++
++        if (size < sizeof(*update) || (size - sizeof(*update)) % sizeof(WCHAR)) return FALSE;
++        count = (size - sizeof(*update)) / sizeof(WCHAR);
++        if (update->comp_len > count || update->result_len != count - update->comp_len) return FALSE;
++        if (update->comp_len && update->buffer[update->comp_len - 1]) return FALSE;
++        if (update->result_len && update->buffer[count - 1]) return FALSE;
++        minsize = size;
++        break;
++    }
+     case WM_WINE_SETWINDOWPOS:
+     {
+         WINDOWPOS wp;
+@@ -1086,6 +1108,16 @@ static size_t pack_message( HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
+         push_data( data, &data->ps.cis, sizeof(data->ps.cis) );
+         return 0;
+     }
++    case WM_WINE_NOTIFYICON:
++        push_data( data, (const void *)lparam, sizeof(struct wine_notify_icon_params) );
++        return 0;
++    case WM_WINE_IME_UPDATE:
++    {
++        const struct wine_ime_update *update = (const void *)lparam;
++        push_data( data, update, offsetof(struct wine_ime_update,
++                                          buffer[(size_t)update->comp_len + update->result_len]) );
++        return 0;
++    }
+     case WM_WINE_SETWINDOWPOS:
+     case WM_WINDOWPOSCHANGING:
+     case WM_WINDOWPOSCHANGED:
+@@ -1192,6 +1224,9 @@ static size_t pack_message( HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
+     case LB_GETITEMRECT:
+     case CB_GETDROPPEDCONTROLRECT:
+         return sizeof(RECT);
++    case WM_DPICHANGED:
++        if (lparam) push_data( data, (const RECT *)lparam, sizeof(RECT) );
++        return 0;
+     case EM_SETRECT:
+     case EM_SETRECTNP:
+         push_data( data, (RECT *)lparam, sizeof(RECT) );
+@@ -1679,6 +1714,9 @@ size_t user_message_size( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
+ 
+     switch (message)
+     {
++    case WM_DPICHANGED:
++        *reply_size = 0;
++        return lparam ? sizeof(RECT) : 0;
+     case WM_NCCREATE:
+     case WM_CREATE:
+     {
+@@ -2186,7 +2224,7 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         return destroy_window( hwnd );
+     case WM_WINE_SETWINDOWPOS:
+         if (is_desktop_window( hwnd )) return 0;
+-        return set_window_pos( (WINDOWPOS *)lparam, 0, 0 );
++        return set_window_pos( (WINDOWPOS *)lparam, 0, 0, 0 );
+     case WM_WINE_SHOWWINDOW:
+         if (is_desktop_window( hwnd )) return 0;
+         return NtUserShowWindow( hwnd, wparam );
+@@ -2224,15 +2262,24 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     case WM_WINE_IME_NOTIFY:
+     {
+         HWND ime_hwnd = get_default_ime_window( hwnd );
+-        if (!ime_hwnd || ime_hwnd == NtUserGetParent( hwnd )) return 0;
+-        return send_message( ime_hwnd, WM_IME_NOTIFY, wparam, lparam );
++        if (ime_hwnd && ime_hwnd == NtUserGetParent( hwnd )) ime_hwnd = NULL;
++        return notify_ime_window( hwnd, ime_hwnd, wparam, lparam );
+     }
++    case WM_WINE_IME_UPDATE:
++        receive_ime_update( hwnd, ULongToHandle(wparam), (const void *)lparam );
++        return 0;
++    case WM_WINE_IME_FOCUS:
++        set_ime_focus( hwnd, wparam );
++        return 0;
++    case WM_WINE_IME_RESET:
++        return user_driver->pWindowMessage( hwnd, msg, wparam, lparam );
+     case WM_WINE_WINDOW_STATE_CHANGED:
+     {
+-        UINT state_cmd, swp_flags;
++        UINT state_cmd, swp_flags, context;
+         RECT window_rect;
+         HWND foreground;
+ 
++        context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
+         if (!user_driver->pGetWindowStateUpdates( hwnd, &state_cmd, &swp_flags, &window_rect, &foreground )) goto unlock;
+         window_rect = map_rect_raw_to_virt( window_rect, get_thread_dpi() );
+ 
+@@ -2248,6 +2295,19 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         case SC_RESTORE:
+             if (HIWORD(state_cmd)) NtUserSetActiveWindow( hwnd );
+ 
++            if ((swp_flags & SWP_NOSIZE) && is_iconic( hwnd ))
++            {
++                WINDOWPLACEMENT placement;
++
++                /* The host can restore an iconic window before allocating its new DPI size. */
++                if (get_window_placement( hwnd, &placement ))
++                {
++                    window_rect.right = window_rect.left + placement.rcNormalPosition.right -
++                                        placement.rcNormalPosition.left;
++                    window_rect.bottom = window_rect.top + placement.rcNormalPosition.bottom -
++                                         placement.rcNormalPosition.top;
++                }
++            }
+             /* make the win32 window restore to the current host window config */
+             set_window_normal_placement( hwnd, window_rect );
+ 
+@@ -2257,13 +2317,13 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+             break;
+         case 0:
+             if (!swp_flags) break;
+-            NtUserSetWindowPos( hwnd, 0, window_rect.left, window_rect.top, window_rect.right - window_rect.left,
+-                                window_rect.bottom - window_rect.top, swp_flags );
++            set_window_pos_for_host( hwnd, &window_rect, swp_flags, 0 );
+             break;
+         }
+ 
+     unlock:
+         user_driver->pGetWindowStateUpdates( hwnd, NULL, NULL, NULL, NULL ); /* unlock the host state */
++        set_thread_dpi_awareness_context( context );
+         return 0;
+     }
+     case WM_WINE_UPDATEWINDOWSTATE:
+@@ -2277,9 +2337,52 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         return destroy_opengl_swapchain( hwnd, wparam );
+     case WM_WINE_SWAPCHAIN_INVALIDATE:
+         return invalidate_opengl_swapchains( hwnd, (HWND)wparam );
++    case WM_WINE_DESKTOP_DPI_CHANGED:
++    {
++        UINT context = get_window_dpi_awareness_context( hwnd );
++        RECT rect;
++
++        if (!context) return 0;
++        if (NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( context ))
++        {
++            update_window_dpi( hwnd );
++            return 0;
++        }
++        /* System-aware and unaware windows keep their size in their own DPI. */
++        if (!user_driver->pWindowMessage( hwnd, msg, 0, (LPARAM)&rect )) return 0;
++        context = set_thread_dpi_awareness_context( context );
++        rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
++        set_window_pos_for_host( hwnd, &rect, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
++                                 SWP_NOCOPYBITS | SWP_FRAMECHANGED, WINE_SWP_DISPLAY_DPI );
++        set_thread_dpi_awareness_context( context );
++        return 0;
++    }
+     case WM_WINE_SETPIXELFORMAT:
+         set_window_pixel_format( hwnd, wparam, lparam );
+         return 0;
++    case WM_WINE_NOTIFYICON:
++    {
++        const struct wine_notify_icon_params *params = (const void *)lparam;
++        struct user_thread_info *thread_info = get_user_thread_info();
++        struct notify_icon_cursor_context context;
++        LRESULT result;
++
++        if (!is_current_thread_window( hwnd ) || !params->callback_message ||
++            (params->callback_message & 0x80000000)) return 0;
++        context.prev = thread_info->notify_icon_cursor;
++        context.point = params->point;
++        context.generation = thread_info->mouse_input_generation;
++        thread_info->notify_icon_cursor = &context;
++        TRACE_(systray)( "tray callback enter hwnd %p msg %x wp %x lp %x point %s generation %s\n",
++                         hwnd, params->callback_message, params->wparam, params->lparam,
++                         wine_dbgstr_point(&context.point), wine_dbgstr_longlong(context.generation) );
++        result = send_message( hwnd, params->callback_message, params->wparam, params->lparam );
++        thread_info->notify_icon_cursor = context.prev;
++        TRACE_(systray)( "tray callback exit hwnd %p msg %x generation %s current %s\n",
++                         hwnd, params->callback_message, wine_dbgstr_longlong(context.generation),
++                         wine_dbgstr_longlong(thread_info->mouse_input_generation) );
++        return result;
++    }
+     case WM_WINE_TRACKMOUSEEVENT:
+     {
+         TRACKMOUSEEVENT info;
+@@ -2633,13 +2736,37 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+         HWND orig = msg->hwnd;
+ 
+         msg->hwnd = window_from_point( msg->hwnd, msg->pt, &hittest, TRUE );
+-        if (!msg->hwnd) /* As a heuristic, try the next window if it's the owner of orig */
++        /* A native frame can extend outside the window region. Its attached
++         * caption can also overlap the resize corners inside that region. */
++        if (is_current_thread_window( orig ) &&
++            ((!msg->hwnd && (hittest == HTNOWHERE || hittest == HTTRANSPARENT)) ||
++             (msg->hwnd == orig && (hittest == HTCLIENT || hittest == HTCAPTION) &&
++              (get_window_long( orig, GWL_STYLE ) & WS_POPUP))))
+         {
+-            HWND next = get_window_relative( orig, GW_HWNDNEXT );
++            RECT rect = {msg->pt.x, msg->pt.y, msg->pt.x, msg->pt.y};
++            HWND target = orig;
++            WPARAM owner = hittest == HTNOWHERE ? 0 : (WPARAM)&target;
++            POINT point;
++            int hit;
++
++            rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
++            point.x = rect.left;
++            point.y = rect.top;
++            hit = user_driver->pWindowMessage( orig, WM_WINE_NCHITTEST, owner, (LPARAM)&point );
++            if (hit != HTNOWHERE && target)
++            {
++                msg->hwnd = target;
++                hittest = hit;
++            }
++        }
++        if (!msg->hwnd && hittest == HTTRANSPARENT)
++        {
++            HWND next;
+ 
+-            if (next && get_window_relative( orig, GW_OWNER ) == next &&
+-                is_current_thread_window( next ))
+-                msg->hwnd = window_from_point( next, msg->pt, &hittest, TRUE );
++            for (next = get_window_relative( orig, GW_HWNDNEXT ); next && !msg->hwnd;
++                 next = get_window_relative( next, GW_HWNDNEXT ))
++                if (is_current_thread_window( next ))
++                    msg->hwnd = window_from_point( next, msg->pt, &hittest, TRUE );
+         }
+     }
+ 
+@@ -2894,6 +3021,15 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+     BOOL ret = FALSE;
+ 
+     if (!thread_info->client_info) return FALSE;
++    if (msg_data->source.device == IMDT_MOUSE ||
++        (msg->message >= WM_POINTERUPDATE && msg->message <= WM_POINTERLEAVE))
++    {
++        thread_info->mouse_input_generation++;
++        if (thread_info->notify_icon_cursor)
++            TRACE_(cursor)( "tray cursor invalidated by hardware msg %x device %u generation %s\n",
++                            msg->message, msg_data->source.device,
++                            wine_dbgstr_longlong(thread_info->mouse_input_generation) );
++    }
+     prev_source = thread_info->client_info->msg_source;
+     thread_info->client_info->msg_source.deviceType = msg_data->source.device;
+     thread_info->client_info->msg_source.originId   = msg_data->source.origin;
+@@ -2915,7 +3051,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+     else if (msg->message == WM_WINE_CLIPCURSOR)
+         process_wine_clipcursor( msg->hwnd, msg->wParam, msg->lParam );
+     else if (msg->message == WM_WINE_SETCURSOR)
++    {
+         process_wine_setcursor( msg->hwnd, (HWND)msg->wParam, (HCURSOR)msg->lParam );
++        accept_hardware_message( hw_id );
++    }
+     else
+         ERR( "unknown message type %x\n", msg->message );
+     set_thread_dpi_awareness_context( context );
+@@ -3355,9 +3494,14 @@ static BOOL check_internal_bits( UINT mask )
+ 
+ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
+ {
++    BOOL driver_signaled = check_internal_bits( QS_DRIVER );
+     BOOL drained = FALSE;
+ 
+-    if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
++    /* Synchronous native requests can buffer events after the driver fd was drained.
++     * A full message pump must check that queue even without a new fd notification. */
++    if (driver_signaled || events_mask == QS_ALLINPUT)
++        drained = user_driver->pProcessEvents( events_mask ) && driver_signaled;
++    else user_driver->pProcessEvents( 0 ); /* flush output even without new driver events */
+ 
+     if (drained || !check_queue_masks( wake_mask, changed_mask ))
+     {
+@@ -4079,6 +4223,11 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+                 toggle_caret( msg->hwnd );
+                 return 0;
+ 
++            case SYSTEM_TIMER_IME_POSITION:
++                if (NtUserKillSystemTimer( msg->hwnd, msg->wParam ))
++                    user_driver->pWindowMessage( msg->hwnd, WM_SYSTIMER, msg->wParam, 0 );
++                return 0;
++
+             case SYSTEM_TIMER_TRACK_MOUSE:
+                 update_mouse_tracking_info( msg->hwnd );
+                 return 0;
+diff --git a/server/queue.c b/server/queue.c
+index 811c0b9cbb4d..ec06589ddbe2 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -92,6 +92,8 @@ struct message
+     unsigned int           unique_id; /* unique id for nested hw message waits */
+     struct message_result *result;    /* result in sender queue */
+     bool                   mergeable; /* message can be coalesced if eligible for that */
++    struct msg_queue      *cursor_queue; /* receiver of an in-flight cursor update, not referenced */
++    struct thread_input   *cursor_input; /* referenced input until native cursor completion */
+ };
+ 
+ struct timer
+@@ -199,6 +201,10 @@ static unsigned int cursor_history_latest;
+ static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
+ static void free_message( struct message *msg );
+ static void stop_key_repeat( struct desktop *desktop );
++static void release_hardware_message( struct msg_queue *queue, unsigned int hw_id );
++static user_handle_t find_hardware_message_window( struct desktop *desktop, struct thread_input *input,
++                                                   struct message *msg, unsigned int *msg_code,
++                                                   struct thread **thread );
+ 
+ /* set the caret window in a given thread input, requires write lock on the thread input shared member */
+ static void set_caret_window( struct thread_input *input, input_shm_t *shared, user_handle_t win )
+@@ -330,6 +336,9 @@ void free_msg_queue( struct thread *thread )
+ {
+     remove_thread_hooks( thread );
+     if (!thread->queue) return;
++    if (thread->queue->input->desktop->cursor_msg &&
++        thread->queue->input->desktop->cursor_msg->cursor_queue == thread->queue)
++        release_hardware_message( thread->queue, thread->queue->input->desktop->cursor_msg->unique_id );
+     release_object( thread->queue );
+     thread->queue = NULL;
+ }
+@@ -824,7 +833,8 @@ static struct message *find_mouse_message( struct thread_input *input, const str
+         if (prev->msg != WM_INPUT) break;
+     }
+     if (!ptr) return NULL;
+-    if (prev->result) return NULL;
++    /* A reader may still be processing the message it was given. */
++    if (prev->result || prev->unique_id) return NULL;
+     if (prev->win && msg->win && prev->win != msg->win) return NULL;
+     if (prev->msg != msg->msg) return NULL;
+     if (prev->type != msg->type) return NULL;
+@@ -894,7 +904,7 @@ static int merge_unique_message( struct thread_input *input, unsigned int messag
+         if (prev->msg == message) break;
+     if (&prev->entry == &input->msg_list) return 0;
+ 
+-    if (prev->result) return 0;
++    if (prev->result || (message == WM_WINE_SETCURSOR && prev->unique_id)) return 0;
+     if (prev->win != msg->win) return 0;
+     if (prev->type != msg->type) return 0;
+ 
+@@ -1695,10 +1705,16 @@ static void update_desktop_key_state( struct desktop *desktop, unsigned int msg,
+ /* release the hardware message currently being processed by the given thread */
+ static void release_hardware_message( struct msg_queue *queue, unsigned int hw_id )
+ {
+-    struct thread_input *input = queue->input;
+-    struct message *msg, *other;
++    struct desktop *desktop = queue->input->desktop;
++    struct message *cursor_msg = desktop->cursor_msg, *msg, *other;
++    struct thread_input *input = queue->input, *cursor_input = NULL;
++    struct thread *thread, *owner;
++    unsigned int msg_code;
+     int clr_bit;
+ 
++    if (cursor_msg && cursor_msg->cursor_queue == queue && cursor_msg->unique_id == hw_id)
++        input = cursor_input = cursor_msg->cursor_input;
++
+     LIST_FOR_EACH_ENTRY( msg, &input->msg_list, struct message, entry )
+     {
+         if (msg->unique_id == hw_id) break;
+@@ -1719,7 +1735,23 @@ static void release_hardware_message( struct msg_queue *queue, unsigned int hw_i
+ 
+     update_thread_input_key_state( input, msg->msg, msg->wparam );
+     list_remove( &msg->entry );
++    if (msg == desktop->cursor_msg) desktop->cursor_msg = NULL;
+     free_message( msg );
++    if (!cursor_input) return;
++
++    LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
++    {
++        if (!thread->queue || thread->state == TERMINATED) continue;
++        LIST_FOR_EACH_ENTRY( other, &thread->queue->input->msg_list, struct message, entry )
++        {
++            if (other->msg != WM_WINE_SETCURSOR) continue;
++            find_hardware_message_window( desktop, thread->queue->input, other, &msg_code, &owner );
++            if (!owner) continue;
++            if (owner->queue && owner->state != TERMINATED) set_queue_bits( owner->queue, QS_HARDWARE );
++            release_object( owner );
++        }
++    }
++    release_object( cursor_input );
+ }
+ 
+ static int queue_hotkey_message( struct desktop *desktop, struct message *msg )
+@@ -1776,6 +1808,35 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
+     case QS_RAWINPUT:
+     case QS_HARDWARE:
+         if (!(win = msg->win) && input) win = input_shm->focus;
++        if (msg->msg == WM_WINE_SETCURSOR && msg->lparam)
++        {
++            process_id_t pid = get_user_object_process( msg->lparam, NTUSER_OBJ_ICON );
++            struct thread *candidate;
++
++            *thread = get_window_thread( win );
++            if (*thread && pid && (*thread)->process->id != pid)
++            {
++                release_object( *thread );
++                *thread = NULL;
++                if ((candidate = get_window_thread( msg->wparam )))
++                {
++                    input = candidate->queue->input;
++                    if (candidate->process->id == pid) *thread = candidate;
++                    else release_object( candidate );
++                }
++                if (!*thread)
++                {
++                    LIST_FOR_EACH_ENTRY( candidate, &desktop->threads, struct thread, desktop_entry )
++                    {
++                        if (candidate->process->id != pid || candidate->state == TERMINATED ||
++                            !candidate->queue || candidate->queue->input != input) continue;
++                        *thread = (struct thread *)grab_object( candidate );
++                        break;
++                    }
++                }
++                if (!*thread) return 0;
++            }
++        }
+         break;
+     case QS_KEY:
+         if (input && !(win = input_shm->focus))
+@@ -2729,6 +2790,7 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
+             free_message( msg );
+             continue;
+         }
++        if (msg->msg == WM_WINE_SETCURSOR && input->desktop->cursor_msg) continue;
+         win = find_hardware_message_window( input->desktop, input, msg, &msg_code, &win_thread );
+         if (!win || !win_thread)
+         {
+@@ -2744,7 +2806,11 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
+             {
+                 /* wake the other thread */
+                 set_queue_bits( win_thread->queue, msg_bit );
+-                got_one = 1;
++                /* The driver-only pass runs before application message retrieval. A blocked
++                 * sibling must not leave our internal wake bit set with no deliverable event.
++                 * Cursor delivery is serialized separately by desktop->cursor_msg. */
++                if (first != WM_WINE_FIRST_DRIVER_MSG || last != WM_WINE_LAST_DRIVER_MSG)
++                    got_one = 1;
+             }
+             else
+             {
+@@ -2785,9 +2851,20 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
+         reply->time   = msg->time;
+ 
+         data->hw_id = msg->unique_id;
+-        set_reply_data( msg->data, msg->data_size );
++        if (!set_reply_data( msg->data, msg->data_size ) && msg->msg == WM_WINE_SETCURSOR)
++        {
++            msg->unique_id = 0;
++            return 1;
++        }
+ 
+-        if (msg_bit == QS_HARDWARE) flags |= PM_REMOVE; /* always remove internal hardware messages right away */
++        if (msg->msg == WM_WINE_SETCURSOR)
++        {
++            flags &= ~PM_REMOVE;
++            input->desktop->cursor_msg = msg;
++            msg->cursor_queue = current->queue;
++            msg->cursor_input = (struct thread_input *)grab_object( input );
++        }
++        else if (msg_bit == QS_HARDWARE) flags |= PM_REMOVE; /* remove other internal messages right away */
+         else if (!(msg_bit & (QS_RAWINPUT | QS_POINTER))) flags &= ~PM_REMOVE; /* wait for accept_hardware_message request */
+         if (flags & PM_REMOVE) release_hardware_message( current->queue, data->hw_id );
+         return 1;
+diff --git a/server/user.c b/server/user.c
+index e87b30b07e02..cc79214e7051 100644
+--- a/server/user.c
++++ b/server/user.c
+@@ -131,6 +131,15 @@ void *get_user_object( user_handle_t handle, unsigned short type )
+     return get_server_object( entry );
+ }
+ 
++/* return the process owning a user object */
++process_id_t get_user_object_process( user_handle_t handle, unsigned short type )
++{
++    const user_entry_t *entry;
++
++    if (!(entry = handle_to_entry( handle )) || entry->type != type) return 0;
++    return entry->pid;
++}
++
+ /* get the full handle for a possibly truncated handle */
+ user_handle_t get_user_full_handle( user_handle_t handle )
+ {
+diff --git a/server/winstation.c b/server/winstation.c
+index e2aad1edeb1f..de1e7177aef8 100644
+--- a/server/winstation.c
++++ b/server/winstation.c
+@@ -282,6 +282,7 @@ static bool desktop_init( struct object *obj, const void *init_data )
+     desktop->users = 0;
+     desktop->clip_flags = 0;
+     desktop->cursor_win = 0;
++    desktop->cursor_msg = NULL;
+     desktop->alt_pressed = 0;
+     memset( &desktop->key_repeat, 0, sizeof(desktop->key_repeat) );
+     list_init( &desktop->threads );

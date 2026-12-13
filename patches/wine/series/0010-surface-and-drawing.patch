@@ -1,0 +1,1340 @@
+diff --git a/dlls/gdiplus/graphics.c b/dlls/gdiplus/graphics.c
+index 5b6ec69084eb..bfe17ab6f055 100644
+--- a/dlls/gdiplus/graphics.c
++++ b/dlls/gdiplus/graphics.c
+@@ -757,7 +757,15 @@ static ARGB blend_colors(ARGB start, ARGB end, REAL position)
+     INT start_a, end_a, final_a;
+     INT pos;
+ 
+-    pos = gdip_round(position * 0xff);
++    pos = position == 0.5f ? 128 : gdip_round(position * 0xff);
++
++    if (start == end && (UINT)pos <= 0xff) return start >> 24 ? start : 0;
++
++    if ((start & end & 0xff000000) == 0xff000000 && (UINT)pos <= 0xff)
++        return 0xff000000 |
++            ((((start >> 16) & 0xff) * (pos ^ 0xff) + ((end >> 16) & 0xff) * pos) / 0xff) << 16 |
++            ((((start >> 8) & 0xff) * (pos ^ 0xff) + ((end >> 8) & 0xff) * pos) / 0xff) << 8 |
++            (((start & 0xff) * (pos ^ 0xff) + (end & 0xff) * pos) / 0xff);
+ 
+     start_a = ((start >> 24) & 0xff) * (pos ^ 0xff);
+     end_a = ((end >> 24) & 0xff) * pos;
+@@ -1183,17 +1191,29 @@ static ARGB resample_bitmap_pixel(GDIPCONST GpRect *src_rect, LPBYTE bits, UINT
+         ARGB top, bottom;
+         float x_offset;
+ 
+-        leftxf = floorf(point->X);
+-        leftx = (INT)leftxf;
+-        rightx = (INT)ceilf(point->X);
+-        topyf = floorf(point->Y);
+-        topy = (INT)topyf;
+-        bottomy = (INT)ceilf(point->Y);
++        leftx = (INT)point->X;
++        if (point->X < leftx) leftx--;
++        leftxf = leftx;
++        rightx = leftx + (point->X > leftxf);
++        topy = (INT)point->Y;
++        if (point->Y < topy) topy--;
++        topyf = topy;
++        bottomy = topy + (point->Y > topyf);
+ 
+         if (leftx == rightx && topy == bottomy)
+             return sample_bitmap_pixel(src_rect, bits, width, height,
+                 leftx, topy, attributes);
+ 
++        if (leftx == rightx)
++            return blend_colors(sample_bitmap_pixel(src_rect, bits, width, height, leftx, topy, attributes),
++                                sample_bitmap_pixel(src_rect, bits, width, height, leftx, bottomy, attributes),
++                                point->Y - topyf);
++
++        if (topy == bottomy)
++            return blend_colors(sample_bitmap_pixel(src_rect, bits, width, height, leftx, topy, attributes),
++                                sample_bitmap_pixel(src_rect, bits, width, height, rightx, topy, attributes),
++                                point->X - leftxf);
++
+         topleft = sample_bitmap_pixel(src_rect, bits, width, height,
+             leftx, topy, attributes);
+         topright = sample_bitmap_pixel(src_rect, bits, width, height,
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 0aa02b3c94a8..5ec009e5647b 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -33,6 +33,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
++WINE_DECLARE_DEBUG_CHANNEL(paint);
+ 
+ static const struct ratio no_dpi;
+ 
+@@ -230,9 +231,11 @@ static const struct window_surface_funcs scaled_surface_funcs =
+ 
+ static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, struct ratio scale )
+ {
++    window_surface_lock( &surface->header );
+     if (surface->target_surface) window_surface_release( surface->target_surface );
+     window_surface_add_ref( (surface->target_surface = target) );
+     surface->scale = scale;
++    window_surface_unlock( &surface->header );
+ }
+ 
+ static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi, struct ratio scale,
+@@ -1247,18 +1250,32 @@ void invalidate_dce( WND *win, const RECT *old_rect )
+ /***********************************************************************
+  *           release_dc
+  */
+-static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
++INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint, enum dc_release_mode mode )
+ {
+     struct list drawables = LIST_INIT( drawables );
+     struct dce *dce;
++    struct window_surface *surface = NULL;
+     BOOL ret = FALSE;
++    HWND native_hwnd = 0;
+ 
+     TRACE( "%p %p\n", hwnd, hdc );
+ 
+     user_lock();
+     dce = get_dc_dce( hdc );
+-    if (dce && dce->count && dce->hwnd)
++    if (dce && dce->count && dce->hwnd && (mode != DC_RELEASE_INTERNAL || dce->hwnd == hwnd))
+     {
++        /* Internal DC use must preserve the application's retained CS_OWNDC writes. */
++        if (mode != DC_RELEASE_INTERNAL || (dce->flags & DCX_CACHE)) surface = dibdrv_get_dirty_surface( hdc );
++        if (!surface && mode == DC_RELEASE_PRESENT)
++        {
++            WND *win = get_win_ptr( dce->hwnd );
++            if (win == WND_OTHER_PROCESS) native_hwnd = dce->hwnd;
++            else if (win && win != WND_DESKTOP)
++            {
++                if (!win->surface) native_hwnd = dce->hwnd;
++                release_win_ptr( win );
++            }
++        }
+         if (!(dce->flags & DCX_NORESETATTRS)) set_dce_flags( dce->hdc, DCHF_RESETDC );
+         if (end_paint || (dce->flags & DCX_CACHE)) delete_clip_rgn( dce );
+         if (dce->flags & DCX_CACHE)
+@@ -1272,6 +1289,12 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+     user_unlock();
+ 
+     release_opengl_drawables( &drawables );
++    if (surface)
++    {
++        if (mode == DC_RELEASE_PRESENT) complete_surface_paint( surface->hwnd, WINE_SURFACE_END_DC, surface );
++        window_surface_release( surface );
++    }
++    else if (native_hwnd) complete_surface_paint( native_hwnd, WINE_SURFACE_END_DC, NULL );
+     return ret;
+ }
+ 
+@@ -1410,7 +1433,8 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
+     dce->flags = (dce->flags & ~user_flags) | (flags & user_flags);
+ 
+     /* cross-process invalidation is not supported yet, so always update the vis rgn */
+-    if (!is_current_process_window( hwnd )) update_vis_rgn = TRUE;
++    if (!is_current_process_window( hwnd ) ||
++        !is_current_process_window( NtUserGetAncestor( hwnd, GA_ROOT ) )) update_vis_rgn = TRUE;
+ 
+     if (set_dce_flags( dce->hdc, DCHF_VALIDATEVISRGN )) update_vis_rgn = TRUE;  /* DC was dirty */
+ 
+@@ -1426,7 +1450,7 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
+  */
+ INT WINAPI NtUserReleaseDC( HWND hwnd, HDC hdc )
+ {
+-    return release_dc( hwnd, hdc, FALSE );
++    return release_dc( hwnd, hdc, FALSE, DC_RELEASE_PRESENT );
+ }
+ 
+ /***********************************************************************
+@@ -1638,6 +1662,7 @@ static BOOL send_erase( HWND hwnd, UINT flags, HRGN client_rgn,
+     HDC hdc = 0;
+     RECT dummy;
+ 
++    hwnd = get_full_window_handle( hwnd );
+     if (!clip_rect) clip_rect = &dummy;
+     if (hdc_ret || (flags & UPDATE_ERASE))
+     {
+@@ -1654,7 +1679,7 @@ static BOOL send_erase( HWND hwnd, UINT flags, HRGN client_rgn,
+                 if (type != NULLREGION)
+                     need_erase = !send_message( hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0 );
+             }
+-            if (!hdc_ret) release_dc( hwnd, hdc, TRUE );
++            if (!hdc_ret) release_dc( hwnd, hdc, TRUE, DC_RELEASE_INTERNAL );
+         }
+ 
+         if (hdc_ret) *hdc_ret = hdc;
+@@ -1685,11 +1710,45 @@ void move_window_bits( HWND hwnd, const struct window_rects *rects, const RECT *
+ 
+         NtGdiStretchBlt( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                          hdc, src.left, src.top, src.right - src.left, src.bottom - src.top, SRCCOPY, 0 );
+-        NtUserReleaseDC( hwnd, hdc );
++        release_dc( hwnd, hdc, TRUE, DC_RELEASE_DISCARD );
+     }
+ }
+ 
+ 
++/* Save valid direct drawing before a window switches to a memory-backed surface. */
++struct window_surface *copy_window_bits_surface( HWND hwnd, const struct window_rects *rects, const RECT *valid )
++{
++    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB}};
++    struct window_surface *surface;
++    HDC src, dst;
++    RECT rect = *valid;
++    BOOL copied = FALSE;
++
++    if (IsRectEmpty( &rect )) return NULL;
++    info.bmiHeader.biWidth = rect.right - rect.left;
++    info.bmiHeader.biHeight = rect.top - rect.bottom;
++    info.bmiHeader.biSizeImage = get_dib_image_size( &info );
++    OffsetRect( &rect, -rects->visible.left, -rects->visible.top );
++    surface = window_surface_create( &offscreen_window_surface_funcs, hwnd, &rect, &info, 0 );
++    if (!surface) return NULL;
++    src = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW );
++    dst = NtGdiCreateCompatibleDC( src );
++    if (src && dst)
++    {
++        NtGdiSelectBitmap( dst, surface->color_bitmap );
++        copied = NtGdiBitBlt( dst, 0, 0, info.bmiHeader.biWidth, -info.bmiHeader.biHeight, src,
++                              valid->left - rects->window.left, valid->top - rects->window.top, SRCCOPY, 0, 0 );
++    }
++    if (dst) NtGdiDeleteObjectApp( dst );
++    if (src) release_dc( hwnd, src, TRUE, DC_RELEASE_DISCARD );
++    if (!copied)
++    {
++        window_surface_release( surface );
++        surface = NULL;
++    }
++    return surface;
++}
++
+ /***********************************************************************
+  *           move_window_bits_surface
+  *
+@@ -1714,15 +1773,71 @@ void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct window
+ 
+     window_surface_lock( old_surface );
+     bits = window_surface_get_color( old_surface, info );
+-    NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+-                                    src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
+-                                    0, old_surface->rect.bottom - old_surface->rect.top,
+-                                    bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
++    /* SetDIBitsToDevice maps only the origin. A direct drawable also needs the
++     * destination extent transformed from window units to device pixels. */
++    NtGdiStretchDIBitsInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                                src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
++                                src.right - src.left, src.bottom - src.top, bits, info, DIB_RGB_COLORS,
++                                SRCCOPY, 0, 0, NULL );
+     window_surface_unlock( old_surface );
+-    NtUserReleaseDC( hwnd, hdc );
++    release_dc( hwnd, hdc, TRUE, DC_RELEASE_DISCARD );
+ }
+ 
+ 
++void complete_surface_paint( HWND hwnd, UINT action, struct window_surface *surface )
++{
++    struct window_surface *driver_surface = NULL;
++    WND *win;
++    LRESULT serial;
++    DWORD process;
++
++    if (!surface && action == WINE_SURFACE_END_DC && NtUserGetWindowThread( hwnd, &process ) &&
++        process != GetCurrentProcessId())
++    {
++        user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_COMMIT, 0 );
++        return;
++    }
++    if (surface)
++    {
++        BOOL current = FALSE;
++
++        if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++        {
++            current = win->surface == surface;
++            release_win_ptr( win );
++        }
++        if (!current) return;
++        driver_surface = get_driver_window_surface( surface, get_win_monitor_scale( hwnd ) );
++    }
++    if (!(serial = user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, action, (LPARAM)driver_surface ))) return;
++    if (surface) window_surface_add_ref( surface );
++    else if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++    {
++        if ((surface = win->surface)) window_surface_add_ref( surface );
++        release_win_ptr( win );
++    }
++    if (!surface)
++    {
++        user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_COMMIT, serial );
++        return;
++    }
++    window_surface_flush( surface );
++    /* The wrapper may have transferred its dirty pixels while presentation of the target was deferred. */
++    if (serial != -1 && surface->funcs == &scaled_surface_funcs)
++    {
++        struct window_surface *target;
++
++        window_surface_lock( surface );
++        target = get_scaled_surface( surface )->target_surface;
++        window_surface_add_ref( target );
++        window_surface_unlock( surface );
++        window_surface_flush( target );
++        window_surface_release( target );
++    }
++    window_surface_release( surface );
++    user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_COMMIT, serial );
++}
++
+ /***********************************************************************
+  *           NtUserBeginPaint (win32u.@)
+  */
+@@ -1734,9 +1849,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+     RECT rect;
+     UINT flags = UPDATE_NONCLIENT | UPDATE_ERASE | UPDATE_PAINT | UPDATE_INTERNALPAINT | UPDATE_NOCHILDREN;
+ 
++    TRACE_(paint)( "begin-entry hwnd %p\n", hwnd );
++    user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_BEGIN_PAINT, 0 );
+     NtUserHideCaret( hwnd );
+ 
+-    if (!(hrgn = send_ncpaint( hwnd, NULL, &flags ))) return 0;
++    if (!(hrgn = send_ncpaint( hwnd, NULL, &flags )))
++    {
++        user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_ABORT_PAINT, 0 );
++        TRACE_(paint)( "begin-failed hwnd %p\n", hwnd );
++        return 0;
++    }
+ 
+     erase = send_erase( hwnd, flags, hrgn, &rect, &hdc );
+ 
+@@ -1744,12 +1866,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+ 
+     if (!ps)
+     {
+-        release_dc( hwnd, hdc, TRUE );
++        release_dc( hwnd, hdc, TRUE, DC_RELEASE_DISCARD );
++        user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_ABORT_PAINT, 0 );
++        TRACE_(paint)( "begin-failed hwnd %p null-ps\n", hwnd );
+         return 0;
+     }
+     ps->fErase = erase;
+     ps->rcPaint = rect;
+     ps->hdc = hdc;
++    if (!hdc) user_driver->pWindowMessage( hwnd, WM_WINE_SURFACE_PAINT, WINE_SURFACE_ABORT_PAINT, 0 );
++    TRACE_(paint)( "begin-return hwnd %p hdc %p erase %u\n", hwnd, hdc, erase );
+     return hdc;
+ }
+ 
+@@ -1758,10 +1884,18 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+  */
+ BOOL WINAPI NtUserEndPaint( HWND hwnd, const PAINTSTRUCT *ps )
+ {
++    TRACE_(paint)( "end-entry hwnd %p hdc %p\n", hwnd, ps ? ps->hdc : NULL );
+     NtUserShowCaret( hwnd );
+     flush_window_surfaces( FALSE );
+-    if (!ps) return FALSE;
+-    release_dc( hwnd, ps->hdc, TRUE );
++    if (!ps)
++    {
++        TRACE_(paint)( "end-failed hwnd %p null-ps\n", hwnd );
++        return FALSE;
++    }
++    /* Child painting can complete a replacement surface owned by its parent. */
++    release_dc( hwnd, ps->hdc, TRUE, DC_RELEASE_PRESENT );
++    complete_surface_paint( hwnd, WINE_SURFACE_END_PAINT, NULL );
++    TRACE_(paint)( "end-exit hwnd %p hdc %p\n", hwnd, ps->hdc );
+     return TRUE;
+ }
+ 
+@@ -1879,6 +2013,8 @@ BOOL WINAPI NtUserRedrawWindow( HWND hwnd, const RECT *rect, HRGN hrgn, UINT fla
+ 
+     if (flags & RDW_UPDATENOW) update_now( hwnd, flags );
+     else if (flags & RDW_ERASENOW) erase_now( hwnd, flags );
++    if (ret && (flags & RDW_VALIDATE) && !NtUserGetUpdateRect( hwnd, NULL, FALSE ))
++        complete_surface_paint( hwnd, WINE_SURFACE_VALIDATE, NULL );
+ 
+     return ret;
+ }
+diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
+index d80173c8f511..ab2ce9d610d2 100644
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -317,6 +317,7 @@ void add_clipped_bounds( dibdrv_physdev *dev, const RECT *rect, HRGN clip )
+     if (IsRectEmpty( &rc )) return;
+     OffsetRect( &rc, dev->dib.rect.left, dev->dib.rect.top );
+     add_bounds_rect( dev->bounds, &rc );
++    dev->draw_serial++;
+ }
+ 
+ /**********************************************************************
+@@ -504,6 +505,9 @@ struct windrv_physdev
+     struct dibdrv_physdev *dibdrv;
+     struct window_surface *surface;
+     UINT lock_count;
++    UINT draw_serial;
++    UINT internal_paint;
++    BOOL drawn;
+ };
+ 
+ static const struct gdi_dc_funcs window_driver;
+@@ -521,6 +525,7 @@ static inline void lock_surface( struct windrv_physdev *dev )
+     if (!dev->lock_count++)
+     {
+         window_surface_lock( surface );
++        dev->draw_serial = dev->dibdrv->draw_serial;
+         if (IsRectEmpty( dev->dibdrv->bounds ) || !surface->draw_start_ticks)
+             surface->draw_start_ticks = NtGetTickCount();
+     }
+@@ -533,6 +538,9 @@ static inline void unlock_surface( struct windrv_physdev *dev )
+     if (!--dev->lock_count)
+     {
+         DWORD ticks = NtGetTickCount() - surface->draw_start_ticks;
++        BOOL drawn = dev->draw_serial != dev->dibdrv->draw_serial;
++
++        if (!dev->internal_paint) dev->drawn |= drawn;
+         window_surface_unlock( surface );
+         if (ticks > FLUSH_PERIOD) window_surface_flush( dev->surface );
+     }
+@@ -557,6 +565,43 @@ static void unlock_windrv_bits( struct gdi_image_bits *bits )
+     unlock_surface( bits->param );
+ }
+ 
++void dibdrv_set_internal_paint( HDC hdc, BOOL begin )
++{
++    DC *dc = get_dc_ptr( hdc );
++    PHYSDEV dev;
++
++    if (!dc) return;
++    if ((dev = find_dc_driver( dc, &window_driver )))
++    {
++        struct windrv_physdev *physdev = get_windrv_physdev( dev );
++        if (begin) physdev->internal_paint++;
++        else physdev->internal_paint--;
++    }
++    release_dc_ptr( dc );
++}
++
++struct window_surface *dibdrv_get_dirty_surface( HDC hdc )
++{
++    struct window_surface *surface = NULL;
++    struct windrv_physdev *physdev;
++    DC *dc = get_dc_ptr( hdc );
++    PHYSDEV dev;
++
++    if (!dc) return NULL;
++    if ((dev = find_dc_driver( dc, &window_driver )))
++    {
++        physdev = get_windrv_physdev( dev );
++        if (physdev->drawn && !physdev->internal_paint)
++        {
++            surface = physdev->surface;
++            window_surface_add_ref( surface );
++            physdev->drawn = FALSE;
++        }
++    }
++    release_dc_ptr( dc );
++    return surface;
++}
++
+ void dibdrv_set_window_surface( DC *dc, struct window_surface *surface )
+ {
+     PHYSDEV windev;
+@@ -579,6 +624,7 @@ void dibdrv_set_window_surface( DC *dc, struct window_surface *surface )
+         }
+ 
+         physdev = get_windrv_physdev( windev );
++        if (physdev->surface != surface) physdev->drawn = FALSE;
+         window_surface_add_ref( surface );
+         if (physdev->surface) window_surface_release( physdev->surface );
+         physdev->surface = surface;
+diff --git a/dlls/win32u/dibdrv/dibdrv.h b/dlls/win32u/dibdrv/dibdrv.h
+index bf85d1dd24ae..fa63ed4251d7 100644
+--- a/dlls/win32u/dibdrv/dibdrv.h
++++ b/dlls/win32u/dibdrv/dibdrv.h
+@@ -110,6 +110,7 @@ typedef struct dibdrv_physdev
+     dash_pos dash_pos;
+     rop_mask dash_masks[2];
+     BOOL   (* pen_lines)(struct dibdrv_physdev *pdev, int num, POINT *pts, BOOL close, HRGN region);
++    UINT draw_serial;
+ } dibdrv_physdev;
+ 
+ extern BOOL     dibdrv_AlphaBlend( PHYSDEV dst_dev, struct bitblt_coords *dst,
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+index 3ed35d8ebd37..66fb0f062fae 100644
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -4703,6 +4703,9 @@ static void blend_rects_8888(const dib_info *dst, int num, const RECT *rc,
+                     for (x = 0; x < rc->right - rc->left; x++)
+                         dst_ptr[x] = blend_argb_alpha( dst_ptr[x], src_ptr[x], blend.SourceConstantAlpha );
+         }
++        else if (src->compression == BI_RGB && blend.SourceConstantAlpha == 255)
++            for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
++                memmove( dst_ptr, src_ptr, (rc->right - rc->left) * sizeof(*dst_ptr) );
+         else if (src->compression == BI_RGB)
+             for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
+                 for (x = 0; x < rc->right - rc->left; x++)
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+index 97936e93adb2..db5bc6a84c93 100644
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -539,7 +539,7 @@ HKEY reg_create_key( HKEY root, const WCHAR *name, ULONG name_len,
+     attr.Length = sizeof(attr);
+     attr.RootDirectory = root;
+     attr.ObjectName = &nameW;
+-    attr.Attributes = 0;
++    attr.Attributes = options & REG_OPTION_OPEN_LINK ? OBJ_OPENLINK : 0;
+     attr.SecurityDescriptor = NULL;
+     attr.SecurityQualityOfService = NULL;
+ 
+@@ -560,6 +560,7 @@ HKEY reg_create_key( HKEY root, const WCHAR *name, ULONG name_len,
+         {
+             unsigned int subkey_options = options;
+             if (i < len) subkey_options &= ~(REG_OPTION_CREATE_LINK | REG_OPTION_OPEN_LINK);
++            attr.Attributes = subkey_options & REG_OPTION_OPEN_LINK ? OBJ_OPENLINK : 0;
+             nameW.Buffer = (WCHAR *)name + pos;
+             nameW.Length = (i - pos) * sizeof(WCHAR);
+             status = NtCreateKey( &ret, MAXIMUM_ALLOWED, &attr, 0, NULL, subkey_options, disposition );
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+index 10ccb6e1413c..c0dae787087c 100644
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -226,6 +226,8 @@ extern UINT get_dib_dc_color_table( HDC hdc, UINT startpos, UINT entries,
+ extern UINT set_dib_dc_color_table( HDC hdc, UINT startpos, UINT entries,
+                                     const RGBQUAD *colors );
+ extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface );
++extern struct window_surface *dibdrv_get_dirty_surface( HDC hdc );
++extern void complete_surface_paint( HWND hwnd, UINT action, struct window_surface *surface );
+ 
+ /* driver.c */
+ extern const struct gdi_dc_funcs null_driver;
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index 1f910400893d..c407bd17a967 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #include "config.h"
++#include "ntstatus.h"
+ 
+ #include <assert.h>
+ #include <stdarg.h>
+@@ -51,6 +52,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
++WINE_DECLARE_DEBUG_CHANNEL(x11drv);
+ 
+ 
+ #define DST 0   /* Destination drawable */
+@@ -1367,6 +1369,13 @@ DWORD X11DRV_GetImage( PHYSDEV dev, BITMAPINFO *info,
+     src->y -= y;
+     OffsetRect( &src->visrect, -x, -y );
+ 
++    /* Desktop capture can wait for portal consent. Never hold the X error handler across that wait. */
++    if (physdev->drawable == DefaultRootWindow( gdi_display ) && format->bits_per_pixel == 32 &&
++        get_desktop_image( &vis, physdev->dc_rect.left + x, physdev->dc_rect.top + y, width, height, &image ))
++    {
++        if (!image) return ERROR_CANCELLED;
++        goto copy;
++    }
+     X11DRV_expect_error( gdi_display, XGetImage_handler, NULL );
+     image = XGetImage( gdi_display, physdev->drawable,
+                        physdev->dc_rect.left + x, physdev->dc_rect.top + y,
+@@ -1387,6 +1396,7 @@ DWORD X11DRV_GetImage( PHYSDEV dev, BITMAPINFO *info,
+ 
+     if (!image) return ERROR_OUTOFMEMORY;
+ 
++copy:
+     info->bmiHeader.biWidth     = width;
+     info->bmiHeader.biHeight    = -height;
+     info->bmiHeader.biSizeImage = height * image->bytes_per_line;
+@@ -1589,6 +1599,7 @@ struct x11drv_window_surface
+     GC                    gc;
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
++    BOOL                  shape_dirty;
+ };
+ 
+ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
+@@ -1798,6 +1809,10 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     const unsigned char *src = color_bits;
+     unsigned char *dst = (unsigned char *)ximage->data;
+ 
++    surface->shape_dirty |= shape_changed;
++    if (!window_surface_can_present( window_surface->hwnd, surface->window, window_surface )) return FALSE;
++    shape_changed = surface->shape_dirty;
++
+     if (alpha_bits == -1)
+     {
+         if (alpha_mask || color_info->bmiHeader.biBitCount != 32) alpha_bits = 0;
+@@ -1832,19 +1847,32 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     if (shape_changed)
+     {
+ #ifdef HAVE_LIBXSHAPE
+-        if (!shape_bits)
+-            XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0, None, ShapeSet );
+-        else
++        BOOL use_alpha = alpha_mask && ximage->depth == 32 && !window_surface->shape_region &&
++                         window_surface->color_key == CLR_INVALID;
++        struct x11drv_win_data *data;
++        BOOL grouped = FALSE;
++        Pixmap shape = None;
++
++        /* Top-level ARGB pixels already describe the visual shape. Keep the alpha-derived
++         * mask for input without clipping the backing pixmap's transparent pixels. */
++        if (shape_bits)
+         {
+             struct gdi_image_bits bits = {.ptr = (void *)shape_bits};
+             XVisualInfo vis = default_visual;
+-            Pixmap shape;
+ 
+             vis.depth = 1;
+             shape = create_pixmap_from_image( 0, &vis, shape_info, &bits, DIB_RGB_COLORS );
+-            XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0, shape, ShapeSet );
+-            XFreePixmap( gdi_display, shape );
+         }
++        if ((data = get_win_data( window_surface->hwnd )))
++        {
++            grouped = data->frame_owner || data->frame_window;
++            release_win_data( data );
++        }
++        /* Transparent child pixels must not clip the other windows in their native group. */
++        XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0,
++                           use_alpha && !grouped ? None : shape, ShapeSet );
++        set_window_surface_input_shape( window_surface->hwnd, surface->window, use_alpha ? shape : None );
++        if (!use_alpha && shape) XFreePixmap( gdi_display, shape );
+ #endif /* HAVE_LIBXSHAPE */
+     }
+ 
+@@ -1854,6 +1882,9 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+                    dirty->right - dirty->left, dirty->bottom - dirty->top );
+ 
+     XFlush( gdi_display );
++    invalidate_owned_frame( window_surface->hwnd );
++    window_surface_presented( window_surface->hwnd, surface->window, window_surface );
++    surface->shape_dirty = FALSE;
+ 
+     return TRUE;
+ }
+@@ -1954,21 +1985,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+ 
+ static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
+ {
++    HWND *children;
++    ULONG count = 128, i;
++    NTSTATUS status;
++    BOOL ret = FALSE;
++
+     if (layered) return FALSE;
+     if (data->embedded) return TRUE; /* draw directly to the window */
+     if (data->whole_window == root_window) return TRUE; /* draw directly to the window */
+     if (data->client_window) return TRUE; /* draw directly to the window */
+     if (!client_side_graphics) return TRUE; /* draw directly to the window */
+-    return FALSE;
++
++    /* Other processes draw directly to this window, outside our backing surface. */
++    for (;;)
++    {
++        if (!(children = malloc( count * sizeof(*children) ))) return FALSE;
++        status = NtUserBuildHwndList( 0, data->hwnd, TRUE, FALSE, 0, count, children, &count );
++        if (!status) break;
++        free( children );
++        if (status != STATUS_BUFFER_TOO_SMALL) return FALSE;
++    }
++    for (i = 0; i < count && children[i] != HWND_BOTTOM; i++)
++    {
++        if (NtUserQueryWindow( children[i], WindowProcess ) == NtCurrentTeb()->ClientId.UniqueProcess) continue;
++        ret = TRUE;
++        break;
++    }
++    free( children );
++    return ret;
+ }
+ 
+ /***********************************************************************
+  *      CreateWindowSurface   (X11DRV.@)
+  */
++BOOL is_window_surface( struct window_surface *surface, Window window )
++{
++    return surface && surface->funcs == &x11drv_surface_funcs && get_x11_surface( surface )->window == window;
++}
++
+ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
+ {
+     struct window_surface *previous;
+     struct x11drv_win_data *data;
++    BOOL first_argb = FALSE, changed_visual = FALSE;
+ 
+     TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
+ 
+@@ -1992,9 +2051,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+         *surface = NULL;  /* indicate that we want to draw directly to the window */
+         goto done; /* draw directly to the window */
+     }
++    else if (!data->first_present_seen && argb_visual.visualid && is_first_present_argb_candidate( data ))
++    {
++        if (data->vis.visualid == argb_visual.visualid && data->use_alpha) first_argb = TRUE;
++        else if (!data->first_present_depth && data->current_state.wm_state == WithdrawnState &&
++                 data->pending_state.wm_state == WithdrawnState)
++        {
++            set_window_visual( data, &argb_visual, TRUE );
++            first_argb = changed_visual = TRUE;
++        }
++    }
+ 
+     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
+                                layered ? data->use_alpha : FALSE );
++    if (*surface && data->first_present_seen && data->current_state.wm_state == NormalState &&
++        !layered && !data->embedded && !data->client_window &&
++        !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED))
++    {
++        /* Keep the displayed image until a replacement surface finishes painting. */
++        set_first_present_surface( data, *surface, TRUE );
++    }
++    if (first_argb)
++    {
++        if (*surface)
++        {
++            /* This surface is not published yet. Preserve a full first upload while early flushes are deferred. */
++            (*surface)->bounds = (*surface)->rect;
++            set_first_present_surface( data, *surface, FALSE );
++            data->first_present_argb = TRUE;
++            TRACE_(x11drv)( "first-present ARGB prepared hwnd %p/%lx serial %u\n", hwnd, data->whole_window,
++                           data->first_present_serial );
++        }
++        else if (changed_visual) set_window_visual( data, &default_visual, FALSE );
++    }
+ 
+ done:
+     release_win_data( data );
+diff --git a/dlls/winex11.drv/desktop_capture.c b/dlls/winex11.drv/desktop_capture.c
+new file mode 100644
+index 000000000000..0d2cc3e378f6
+--- /dev/null
++++ b/dlls/winex11.drv/desktop_capture.c
+@@ -0,0 +1,139 @@
++/*
++ * XWayland desktop reads through a private portal client.
++ * Distributed under the GNU Lesser General Public License version 2.1 or later.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++#include <errno.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdint.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include "x11drv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
++
++static void *wait_for_capture( void *arg )
++{
++    pid_t pid = (intptr_t)arg;
++    while (waitpid( pid, NULL, 0 ) == -1 && errno == EINTR) {}
++    return NULL;
++}
++
++/* Keep GLib and GStreamer outside Wine's process and signal handlers. The socket belongs only
++ * to the GDI reader and the helper. A closed socket ends the helper and its portal session. */
++static int start_capture( const char *script )
++{
++    pthread_t thread;
++    pid_t pid;
++    char python[] = "/usr/bin/python3", isolated[] = "-I", no_cache[] = "-B";
++    char *argv[] = {python, isolated, no_cache, (char *)script, NULL};
++    posix_spawn_file_actions_t actions;
++    int pair[2], ret;
++    struct timeval timeout = { 45, 0 };
++
++    if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair )) return -1;
++    if (setsockopt( pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout) )) goto failed;
++    if (posix_spawn_file_actions_init( &actions )) goto failed;
++    ret = posix_spawn_file_actions_adddup2( &actions, pair[1], STDIN_FILENO );
++    if (!ret) ret = posix_spawn_file_actions_addclosefrom_np( &actions, 3 );
++    if (!ret) ret = posix_spawn( &pid, argv[0], &actions, NULL, argv, environ );
++    posix_spawn_file_actions_destroy( &actions );
++    if (ret)
++    {
++        WARN( "Failed to start portal helper: %d\n", ret );
++        goto failed;
++    }
++    /* EOF and process exit are independent. Reap even if the reader never asks for another frame. */
++    if (pthread_create( &thread, NULL, wait_for_capture, (void *)(intptr_t)pid ))
++    {
++        kill( pid, SIGKILL );
++        wait_for_capture( (void *)(intptr_t)pid );
++        goto failed;
++    }
++    pthread_detach( thread );
++    close( pair[1] );
++    return pair[0];
++
++failed:
++    close( pair[0] );
++    close( pair[1] );
++    return -1;
++}
++
++static BOOL receive_bytes( int fd, char *dst, size_t len )
++{
++    while (len)
++    {
++        ssize_t count = recv( fd, dst, len, 0 );
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) return FALSE;
++        dst += count;
++        len -= count;
++    }
++    return TRUE;
++}
++
++static BOOL read_desktop( const char *script, XImage *image, int x, int y )
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static int fd = -1;
++    int32_t request[] = {x, y, image->width, image->height};
++    char ready;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &mutex );
++    if (fd == -1 && (fd = start_capture( script )) == -1) goto done;
++    if (send( fd, request, sizeof(request), MSG_NOSIGNAL ) != sizeof(request) ||
++        !receive_bytes( fd, &ready, 1 )) goto closed;
++    if (!ready) goto done;
++    if (!receive_bytes( fd, image->data, (size_t)image->bytes_per_line * image->height )) goto closed;
++    ret = TRUE;
++    goto done;
++
++closed:
++    close( fd );
++    fd = -1;
++done:
++    pthread_mutex_unlock( &mutex );
++    return ret;
++}
++
++/* FALSE leaves the normal X11 path untouched. TRUE with no image means capture was cancelled. */
++BOOL get_desktop_image( const XVisualInfo *vis, int x, int y, UINT width, UINT height, XImage **out )
++{
++    const char *script = getenv( "WINE_X11_SCREENCAST" );
++    unsigned long generation;
++    long indices[4];
++    POINT origin;
++    RECT rect;
++    XImage *image;
++
++    if (!script || !*script || !width || !height || vis->red_mask != 0xff0000 || vis->green_mask != 0xff00 ||
++        vis->blue_mask != 0xff || ImageByteOrder( gdi_display ) != LSBFirst) return FALSE;
++
++    /* GetPixel, client windows and offscreen pixmaps are not desktop capture requests. */
++    origin = root_to_virtual_screen( x, y );
++    SetRect( &rect, origin.x, origin.y, origin.x + width, origin.y + height );
++    if (!xinerama_get_fullscreen_monitors( &rect, &generation, indices, NULL )) return FALSE;
++    TRACE( "Portal read %dx%d at %d,%d\n", width, height, x, y );
++    *out = NULL;
++    if (width > 16384 || height > 16384 || width * height > 64 * 1024 * 1024) return TRUE;
++    image = XCreateImage( gdi_display, vis->visual, vis->depth, ZPixmap, 0, NULL, width, height, 32, 0 );
++    if (!image) return TRUE;
++    if (image->bytes_per_line != width * 4 || !(image->data = malloc( (size_t)image->bytes_per_line * height )) ||
++        !read_desktop( script, image, x, y ))
++    {
++        XDestroyImage( image );
++        return TRUE;
++    }
++    *out = image;
++    return TRUE;
++}
+diff --git a/dlls/winex11.drv/frame.c b/dlls/winex11.drv/frame.c
+new file mode 100644
+index 000000000000..65a907892c64
+--- /dev/null
++++ b/dlls/winex11.drv/frame.c
+@@ -0,0 +1,96 @@
++/*
++ * Native window group damage tracking
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++#include <dlfcn.h>
++#include "x11drv.h"
++#ifdef SONAME_LIBXDAMAGE
++#include <X11/extensions/Xdamage.h>
++#endif
++#ifdef SONAME_LIBXDAMAGE
++static typeof(XDamageQueryExtension) *pXDamageQueryExtension;
++static typeof(XDamageCreate) *pXDamageCreate;
++static typeof(XDamageDestroy) *pXDamageDestroy;
++static typeof(XDamageSubtract) *pXDamageSubtract;
++static BOOL damage_available;
++
++static BOOL frame_damage_notify( HWND hwnd, XEvent *event )
++{
++    XDamageNotifyEvent *damage = (XDamageNotifyEvent *)event;
++    struct x11drv_win_data *data;
++
++    if (!(data = get_win_data( hwnd ))) return FALSE;
++    if (data->frame_damage == damage->damage)
++    {
++        /* Finish clearing before the compositor uses its separate X connection.
++         * A late clear would discard damage from drawing after the copy. */
++        pXDamageSubtract( data->display, data->frame_damage, None, None );
++        XSync( data->display, False );
++        invalidate_owned_frame( hwnd );
++    }
++    release_win_data( data );
++    return TRUE;
++}
++#endif
++
++void init_frame_damage(void)
++{
++#ifdef SONAME_LIBXDAMAGE
++    int event_base, error_base;
++    void *module = dlopen( SONAME_LIBXDAMAGE, RTLD_NOW );
++
++    if (!module) return;
++#define LOAD_FUNC(f) if (!(p##f = dlsym( module, #f ))) goto failed
++    LOAD_FUNC(XDamageQueryExtension);
++    LOAD_FUNC(XDamageCreate);
++    LOAD_FUNC(XDamageDestroy);
++    LOAD_FUNC(XDamageSubtract);
++#undef LOAD_FUNC
++    if (!pXDamageQueryExtension( gdi_display, &event_base, &error_base )) goto failed;
++    X11DRV_register_event_handler( event_base + XDamageNotify, frame_damage_notify, "DamageNotify" );
++    damage_available = TRUE;
++    return;
++failed:
++    dlclose( module );
++#endif
++}
++
++BOOL frame_damage_supported(void)
++{
++#ifdef SONAME_LIBXDAMAGE
++    return damage_available;
++#else
++    return FALSE;
++#endif
++}
++
++void sync_frame_damage( struct x11drv_win_data *data )
++{
++#ifdef SONAME_LIBXDAMAGE
++    if (!damage_available) return;
++    if (data->whole_window && (data->frame_window || data->frame_owner))
++    {
++        if (!data->frame_damage)
++            data->frame_damage = pXDamageCreate( data->display, data->whole_window, XDamageReportNonEmpty );
++    }
++    else destroy_frame_damage( data );
++#endif
++}
++
++void destroy_frame_damage( struct x11drv_win_data *data )
++{
++#ifdef SONAME_LIBXDAMAGE
++    if (data->frame_damage) pXDamageDestroy( data->display, data->frame_damage );
++    data->frame_damage = 0;
++#endif
++}
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index d79d000fbdc1..786bf87762d7 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -228,7 +228,21 @@ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
+     return FALSE;
+ }
+ 
+-void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode )
++BOOL get_window_visual( Window window, XVisualInfo *visual )
++{
++    XWindowAttributes attr;
++    XVisualInfo template, *info;
++    int count;
++
++    if (!XGetWindowAttributes( gdi_display, window, &attr )) return FALSE;
++    template.visualid = XVisualIDFromVisual( attr.visual );
++    if (!(info = XGetVisualInfo( gdi_display, VisualIDMask, &template, &count ))) return FALSE;
++    *visual = *info;
++    XFree( info );
++    return TRUE;
++}
++
++void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, int mode )
+ {
+     struct x11drv_escape_set_drawable escape =
+     {
+@@ -237,6 +251,7 @@ void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode )
+         .dc_rect = *rect,
+         .mode = mode,
+     };
++    if (visual) escape.visual = *visual;
+     NtGdiExtEscape( hdc, NULL, 0, X11DRV_ESCAPE, sizeof(escape), (LPSTR)&escape, 0, NULL );
+ }
+ 
+@@ -287,10 +302,11 @@ static void x11drv_client_surface_detach( struct client_surface *client )
+     }
+ }
+ 
+-static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surface *surface )
++static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surface *surface, BOOL presented )
+ {
+     RECT rect = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     XWindowChanges changes = surface->changes;
++    DWORD process;
+     int mask = 0;
+ 
+     changes.x = rect.left;
+@@ -304,10 +320,21 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
+     if (changes.height != surface->changes.height) mask |= CWHeight;
+     if (!mask) return;
+ 
++    /* A foreign child has no local WM_SIZE. SwapBuffers can discover a resize
++     * after GL has drawn into the old allocation. Keep its drawable until the
++     * completed frame has been copied to the new destination. */
++    if (!presented && surface->hdc_src && !surface->client.layered && hwnd != surface->client.toplevel &&
++        NtUserGetWindowThread( hwnd, &process ) && process != GetCurrentProcessId()) return;
++
+     surface->changes = changes;
+     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
+            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
+     XConfigureWindow( gdi_display, surface->window, mask, &changes );
++    if (surface->hdc_src && (mask & (CWWidth | CWHeight)))
++    {
++        SetRect( &rect, 0, 0, changes.width, changes.height );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, IncludeInferiors );
++    }
+ }
+ 
+ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
+@@ -354,7 +381,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+         OffsetRect( &rect, -rect.left, -rect.top );
+         surface->hdc_dst = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
+         surface->hdc_src = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
+-        set_dc_drawable( surface->hdc_src, surface->window, &rect, IncludeInferiors );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, IncludeInferiors );
+ 
+ #ifdef SONAME_LIBXCOMPOSITE
+         if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
+@@ -374,7 +401,7 @@ static void x11drv_client_surface_update( struct client_surface *client )
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+     HWND hwnd = client->hwnd;
+ 
+-    client_surface_update_geometry( hwnd, surface );
++    client_surface_update_geometry( hwnd, surface, FALSE );
+     client_surface_update_offscreen( hwnd, surface );
+ }
+ 
+@@ -382,27 +409,31 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+ {
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+     HWND hwnd = client->hwnd, toplevel = client->toplevel;
+-    RECT rect_dst = client->monitor_rect, rect_src, rect;
++    RECT rect_dst = client->monitor_rect, rect;
++    XVisualInfo visual;
+     Drawable window;
+     HRGN region;
+ 
+     if (!hdc || client->layered) return;
+     window = X11DRV_get_whole_window( toplevel );
++    if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
++    {
++        if (!get_window_visual( window, &visual )) return;
++        set_dc_drawable( surface->hdc_dst, window, &visual, &rect_dst, IncludeInferiors );
++    }
+ 
+     /* if window is exclusive fullscreen, ignore the window region clipping rules */
+     if (hwnd == toplevel && NtUserGetPresentRect( toplevel, &rect, -1 /* raw dpi */ )) region = 0;
+     else region = get_dc_monitor_region( hwnd, hdc );
+ 
+-    rect_src = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+-    TRACE( "hwnd %p %s to toplevel %p %s region %p\n", hwnd, wine_dbgstr_rect(&rect_src),
++    TRACE( "hwnd %p %dx%d to toplevel %p %s region %p\n", hwnd, surface->changes.width, surface->changes.height,
+            toplevel, wine_dbgstr_rect(&rect_dst), region );
+ 
+-    if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
+-        set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
+     NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
+ 
+     NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
+-                     surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
++                     surface->hdc_src, 0, 0, surface->changes.width, surface->changes.height, SRCCOPY, 0 );
++    client_surface_update_geometry( hwnd, surface, TRUE );
+     XFlush( gdi_display );
+ 
+     if (region) NtGdiDeleteObjectApp( region );
+@@ -443,6 +474,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
+ 
+     if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
+     surface->colormap = colormap;
++    surface->visual = visual;
+     rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
+ 
+@@ -623,11 +655,14 @@ static const struct user_driver_funcs x11drv_funcs =
+     .pVkKeyScanEx = X11DRV_VkKeyScanEx,
+     .pNotifyIMEStatus = X11DRV_NotifyIMEStatus,
+     .pSetIMECompositionRect = X11DRV_SetIMECompositionRect,
++    .pSetIMECandidateWindow = X11DRV_SetIMECandidateWindow,
+     .pDestroyCursorIcon = X11DRV_DestroyCursorIcon,
+     .pSetCursor = X11DRV_SetCursor,
+     .pGetCursorPos = X11DRV_GetCursorPos,
+     .pSetCursorPos = X11DRV_SetCursorPos,
+     .pClipCursor = X11DRV_ClipCursor,
++    .pNotifyIcon = X11DRV_NotifyIcon,
++    .pCleanupIcons = X11DRV_CleanupIcons,
+     .pSystrayDockInit = X11DRV_SystrayDockInit,
+     .pSystrayDockInsert = X11DRV_SystrayDockInsert,
+     .pSystrayDockClear = X11DRV_SystrayDockClear,
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 697bd5a6b2ae..98a433c62a48 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -1321,7 +1321,7 @@ static BOOL x11drv_pbuffer_create( HDC hdc, int format, SIZE size, BOOL largest,
+     }
+     gl->drawable = pbuffer;
+     SetRect( &rect, 0, 0, gl->base.virtual_size.cx, gl->base.virtual_size.cy );
+-    set_dc_drawable( hdc, gl->drawable, &rect, IncludeInferiors );
++    set_dc_drawable( hdc, gl->drawable, fmt->visual, &rect, IncludeInferiors );
+ 
+     TRACE( "new Pbuffer drawable as %p (%lx)\n", gl, gl->drawable );
+     *drawable = &gl->base;
+diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
+index 18d2dffb80f2..acb7a43f157d 100644
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -38,6 +38,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "x11drv.h"
++#include "xcomposite.h"
+ #include "winternl.h"
+ #include "wine/debug.h"
+ 
+@@ -49,6 +50,9 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ 
+ #include <X11/Xlib.h>
+ #include <X11/extensions/Xrender.h>
++#ifdef HAVE_LIBXSHAPE
++#include <X11/extensions/shape.h>
++#endif
+ 
+ #ifndef RepeatNone  /* added in 0.10 */
+ #define RepeatNone    0
+@@ -1299,6 +1303,175 @@ static Picture get_mask_pict( int alpha )
+     return pict;
+ }
+ 
++BOOL X11DRV_CanCompositeFrame(void)
++{
++    return usexcomposite && frame_damage_supported() && pict_formats[WXR_FORMAT_A8R8G8B8];
++}
++
++struct frame_compositor
++{
++    Pixmap buffer;
++    Picture picture;
++    XRenderPictFormat *format;
++    GC gc;
++    int width, height;
++    int presented_width, presented_height;
++};
++
++/* Window backgrounds are clipped by redirected children. Publish the completed
++ * frame before delivering a native resize to a potentially busy application. */
++void X11DRV_PresentFrame( Window window, struct frame_compositor *state, const SIZE *size )
++{
++    if (!state) return;
++    pthread_mutex_lock( &xrender_mutex );
++    if (!size || state->presented_width != size->cx || state->presented_height != size->cy)
++    {
++        int width = size ? size->cx : state->presented_width;
++        int height = size ? size->cy : state->presented_height;
++
++        if (width > state->width || height > state->height)
++        {
++            XRenderPictureAttributes attr = {.subwindow_mode = IncludeInferiors, .clip_mask = None};
++            Picture target = pXRenderCreatePicture( gdi_display, window, state->format, CPSubwindowMode, &attr );
++
++            /* The WM allocated more pixels than the last complete frame. Publish its full extent
++             * in one request; RepeatNone leaves uncovered pixels transparent on the ARGB frame. */
++            pXRenderChangePicture( gdi_display, state->picture, CPClipMask, &attr );
++            pXRenderComposite( gdi_display, PictOpSrc, state->picture, None, target, 0, 0, 0, 0, 0, 0, width, height );
++            pXRenderFreePicture( gdi_display, target );
++        }
++        else XCopyArea( gdi_display, state->buffer, window, state->gc, 0, 0, state->width, state->height, 0, 0 );
++        if (size)
++        {
++            state->presented_width = size->cx;
++            state->presented_height = size->cy;
++        }
++        XFlush( gdi_display );
++    }
++    pthread_mutex_unlock( &xrender_mutex );
++}
++
++void X11DRV_DestroyFrameCompositor( struct frame_compositor **compositor )
++{
++    struct frame_compositor *frame = *compositor;
++
++    if (!frame) return;
++    pthread_mutex_lock( &xrender_mutex );
++    pXRenderFreePicture( gdi_display, frame->picture );
++    XFreePixmap( gdi_display, frame->buffer );
++    XFreeGC( gdi_display, frame->gc );
++    pthread_mutex_unlock( &xrender_mutex );
++    free( frame );
++    *compositor = NULL;
++}
++
++/* The child can be unmapped or destroyed by another X client after the attribute query. */
++static int frame_pixmap_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return event->error_code == BadWindow || event->error_code == BadMatch;
++}
++
++BOOL X11DRV_CompositeFrame( Window window, struct frame_compositor **compositor, const SIZE *size )
++{
++#ifdef SONAME_LIBXCOMPOSITE
++    XWindowAttributes frame, attr;
++    struct frame_compositor *state = *compositor;
++    Window root, parent, *children;
++    Pixmap source;
++    Picture dest, pict, mask;
++    XRenderColor clear = {0};
++    XRenderPictureAttributes picture_attr = {.clip_mask = None};
++    XGCValues values = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
++    unsigned int count, i;
++    unsigned long length, remaining;
++    unsigned char *opacity;
++    Atom type;
++    int format, alpha, width, height;
++    BOOL copied = FALSE;
++
++    if (!XGetWindowAttributes( gdi_display, window, &frame ) || frame.map_state != IsViewable ||
++        !XQueryTree( gdi_display, window, &root, &parent, &children, &count )) return FALSE;
++    width = size ? size->cx : frame.width;
++    height = size ? size->cy : frame.height;
++    if (state && (state->width != width || state->height != height))
++    {
++        X11DRV_DestroyFrameCompositor( compositor );
++        state = NULL;
++    }
++    pthread_mutex_lock( &xrender_mutex );
++    if (!state)
++    {
++        if (!(state = calloc( 1, sizeof(*state) ))) goto done;
++        state->width = width;
++        state->height = height;
++        state->buffer = XCreatePixmap( gdi_display, window, width, height, frame.depth );
++        state->format = pXRenderFindVisualFormat( gdi_display, frame.visual );
++        state->picture = pXRenderCreatePicture( gdi_display, state->buffer, state->format, 0, NULL );
++        state->gc = XCreateGC( gdi_display, window, GCSubwindowMode | GCGraphicsExposures, &values );
++        *compositor = state;
++    }
++    dest = state->picture;
++    pXRenderChangePicture( gdi_display, dest, CPClipMask, &picture_attr );
++    pXRenderFillRectangle( gdi_display, PictOpSrc, dest, &clear, 0, 0, width, height );
++    /* XQueryTree returns bottom-to-top order. Compose alpha before publishing the group. */
++    for (i = 0; i < count; i++)
++    {
++        if (!XGetWindowAttributes( gdi_display, children[i], &attr ) || attr.map_state != IsViewable ||
++            attr.class != InputOutput) continue;
++        X11DRV_expect_error( gdi_display, frame_pixmap_error, NULL );
++        source = pXCompositeNameWindowPixmap( gdi_display, children[i] );
++        XSync( gdi_display, False );
++        if (X11DRV_check_error()) continue;  /* No pixmap exists when the naming request failed. */
++        pict = pXRenderCreatePicture( gdi_display, source,
++                                     pXRenderFindVisualFormat( gdi_display, attr.visual ), 0, NULL );
++#ifdef HAVE_LIBXSHAPE
++        {
++            int rect_count, order;
++            XRectangle *rects = XShapeGetRectangles( gdi_display, children[i], ShapeBounding, &rect_count, &order );
++            if (!rects)
++            {
++                pXRenderFreePicture( gdi_display, pict );
++                XFreePixmap( gdi_display, source );
++                continue;
++            }
++            /* Render clips the destination, not source pixels outside a window's bounding shape. */
++            pXRenderSetPictureClipRectangles( gdi_display, dest, attr.x, attr.y, rects, rect_count );
++            XFree( rects );
++        }
++#endif
++        alpha = 0xffff;
++        if (!XGetWindowProperty( gdi_display, children[i], x11drv_atom(_NET_WM_WINDOW_OPACITY), 0, 1,
++                                 False, XA_CARDINAL, &type, &format, &length, &remaining, &opacity ))
++        {
++            if (type == XA_CARDINAL && format == 32 && length) alpha = *(unsigned long *)opacity >> 16;
++            if (opacity) XFree( opacity );
++        }
++        mask = get_mask_pict( alpha );
++        pXRenderComposite( gdi_display, PictOpOver, pict, mask, dest, 0, 0, 0, 0,
++                           attr.x, attr.y, attr.width, attr.height );
++        pXRenderFreePicture( gdi_display, pict );
++        XFreePixmap( gdi_display, source );
++    }
++    /* Retain the resize background, but redirected children require an explicit
++     * IncludeInferiors copy once the native frame has its new size. */
++    XSetWindowBackgroundPixmap( gdi_display, window, state->buffer );
++    if (!size)
++    {
++        XCopyArea( gdi_display, state->buffer, window, state->gc, 0, 0, width, height, 0, 0 );
++        state->presented_width = frame.width;
++        state->presented_height = frame.height;
++    }
++    copied = TRUE;
++done:
++    XFree( children );
++    XFlush( gdi_display );
++    pthread_mutex_unlock( &xrender_mutex );
++    return copied;
++#else
++    return FALSE;
++#endif
++}
++
+ /***********************************************************************
+  *           xrenderdrv_ExtTextOut
+  */
+@@ -2258,6 +2431,24 @@ static const struct gdi_dc_funcs xrender_funcs =
+ 
+ #else /* SONAME_LIBXRENDER */
+ 
++void X11DRV_PresentFrame( Window window, struct frame_compositor *compositor, const SIZE *size )
++{
++}
++
++BOOL X11DRV_CanCompositeFrame(void)
++{
++    return FALSE;
++}
++
++BOOL X11DRV_CompositeFrame( Window window, struct frame_compositor **compositor, const SIZE *size )
++{
++    return FALSE;
++}
++
++void X11DRV_DestroyFrameCompositor( struct frame_compositor **compositor )
++{
++}
++
+ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
+ {
+     TRACE("XRender support not compiled in.\n");

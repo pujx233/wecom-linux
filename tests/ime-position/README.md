@@ -1,9 +1,14 @@
 # 输入法位置回归
 
-夹具读取实际 IBus `SetCursorLocation` 请求，并与 X11 客户区、Win32 锚点转换后的物理坐标比较。
-测试使用空白 prefix、私有 Mutter/Xwayland 和 IBus，不操作真实客户端。
+[统一入口](../README.md#统一入口)按场景选择隔离用例。测试使用空白 Wine 用户目录、独立的 Mutter/XWayland 和 IBus 会话。登录后的聊天与搜索操作见[实机清单](../REAL-CLIENT.md#基础功能)。
+
+- `ime-caret` 检查换字体、同位置重建插入符、切换编辑区和未配置的窗口类。
+- `--rime --case ime-rime` 在隔离双屏中核对实际候选框与插入点，移动时不补发按键。
+- 下方的 `run-isolated.py` 核对 IBus 收到的 `SetCursorLocation` 请求，将其与 X11 客户区和 Win32 锚点换算出的物理坐标比较。
 
 ## 运行
+
+以下命令在 `tests/ime-position/` 目录执行。
 
 ```sh
 python3 run-isolated.py --runtime /absolute/wine --output /absolute/new-qa \
@@ -53,8 +58,8 @@ callbacks 模式下，同一输入线程、焦点 HWND 和 caret HWND 的真实�
 
 ## 覆盖边界
 
-CFS_RECT 使用 rcArea；POINT/FORCE_POSITION 使用 ptCurrentPos，分别按调用模式验证。
-跨进程输入宿主另有 process 用例；屏幕边缘输入法面板翻转仍需真实客户端验证。
+CFS_RECT 使用 rcArea。POINT/FORCE_POSITION 使用 ptCurrentPos，分别按调用模式验证。
+跨进程输入宿主由 `run-process.py` 检查。屏幕边缘输入法面板翻转仍需真实客户端验证。
 失败以非零退出码或 `passed: false` 表示，采集完成本身不计通过。
 
 参数约定见 [COMPOSITIONFORM](https://learn.microsoft.com/windows/win32/api/imm/ns-imm-compositionform)。

@@ -1,80 +1,318 @@
 #!/usr/bin/env python3
-"""Drive native pointer events through a custom title bar and rounded window region."""
+"""Resize the native decoration with real pointer drags, without application hit-test assistance."""
+import argparse
+import ctypes as C
+import hashlib
 import json
 import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Queue
 import subprocess
 import threading
 import time
 
+from gi.repository import Gio, GLib
+from PIL import Image
 from isolated import desktop
 from screencast import recording
 
-qa = Path(os.environ["WECOM_QA_ROOT"]).resolve()
-wine = qa / "wine/bin/wine"
-exe = qa / "frame-resize-input.exe"
-subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror",
-                str(Path(__file__).with_name("frame-resize-input.c")), "-o", str(exe), "-lgdi32", "-luser32"],
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--bits', type=int, choices=(32, 64), default=64)
+parser.add_argument('--scale', type=float, default=1)
+args = parser.parse_args()
+qa = Path(os.environ['WECOM_QA_ROOT']).resolve()
+wine, server = qa / 'wine/bin/wine', qa / 'wine/bin/wineserver'
+exe = qa / 'frame-resize-input.exe'
+compiler = 'i686' if args.bits == 32 else 'x86_64'
+subprocess.run([compiler + '-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror',
+                str(Path(__file__).with_name('frame-resize-input.c')), '-o', str(exe), '-lgdi32', '-luser32'],
                check=True)
-report = {"host_desktop_used": False, "account_used": False, "cases": []}
+resize_cases = (
+    ('top-left', -1, -1, 13), ('top', 0, -1, 12), ('top-right', 1, -1, 14),
+    ('right', 1, 0, 11), ('bottom-right', 1, 1, 17), ('bottom', 0, 1, 15),
+    ('bottom-left', -1, 1, 16), ('left', -1, 0, 10),
+    ('application-veto', 1, 0, 11), ('rounded-corner', 1, 1, 17),
+    ('caption-left', -1, -1, 13), ('caption-right', 1, -1, 14))
+expected_cases = {'client-click', 'caption-button', 'frame-attachment', 'frame-input-region',
+                  'pointer-constraint', 'visual-shadow-pass-through'}
+expected_cases.update(name for name, *_ in resize_cases)
+report = {'bits': args.bits, 'scale': args.scale, 'host_desktop_used': False, 'cases': [],
+          'styles_preserved': True, 'decoration_unhit': True}
+x = C.CDLL('libX11.so.6')
+x.XOpenDisplay.argtypes = [C.c_char_p]
+x.XOpenDisplay.restype = C.c_void_p
+x.XDefaultRootWindow.argtypes = [C.c_void_p]
+x.XDefaultRootWindow.restype = C.c_ulong
+x.XGetGeometry.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
+x.XTranslateCoordinates.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int] + [C.c_void_p] * 3
+x.XFree.argtypes = [C.c_void_p]
+x.XCloseDisplay.argtypes = [C.c_void_p]
+x.XGrabPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_uint, C.c_int, C.c_int,
+                          C.c_ulong, C.c_ulong, C.c_ulong]
+x.XUngrabPointer.argtypes = [C.c_void_p, C.c_ulong]
+x.XSync.argtypes = [C.c_void_p, C.c_int]
+x.XQueryTree.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 4
+x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
 
-with desktop(qa) as env:
-    server = qa / "wine/bin/wineserver"
-    env.update(WINEPREFIX=str(qa / "prefix"), WINESERVER=str(server), WINEDEBUG="-all",
-               WINE_X11_OWNED_FRAME="1", WINE_X11_FRAME_ATTACHED_CLASSES="ResizeInputCaption",
-               WINE_X11_FRAME_RESIZE_CLASSES="ResizeInputCaption",
-               WINEDLLOVERRIDES="winewayland.drv=d;mscoree,mshtml,winemenubuilder=")
-    with (qa / "fixture.log").open("w") as log, recording(qa, env, "resize-input", interactive=True) as capture:
-        app = subprocess.Popen([wine, exe], env=env, text=True, stdout=subprocess.PIPE, stderr=log)
-        lines = Queue()
 
-        def read():
-            for line in app.stdout:
-                lines.put(json.loads(line))
+class Rectangle(C.Structure):
+    _fields_ = [('x', C.c_short), ('y', C.c_short), ('width', C.c_ushort), ('height', C.c_ushort)]
 
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        try:
-            ready = lines.get(timeout=15)
-            assert ready["event"] == "ready", ready
-            left, top, right, bottom = ready["rect"]
-            cases = (("client", left + 120, top + 80, True, 1),
-                     ("top-left", left + 2, top + 2, True, 13),
-                     ("top-right", right - 3, top + 2, True, 14),
-                     ("bottom-left", left + 2, bottom - 3, True, 16),
-                     ("bottom-right", right - 3, bottom - 3, True, 17),
-                     ("title-button", left + 120, top + 15, False, 1),
-                     ("title-drag", left + 210, top + 15, False, 2))
-            # First confirm a composed frame. The fixture's ready line only marks the Win32 map request.
-            capture(qa / "ready.png")
-            capture.pointer(180, 130)
-            time.sleep(.08)
-            capture.button(True)
-            time.sleep(.08)
-            capture.button(False)
-            last_hook_press = ready["hook_presses"]
-            for name, x, y, owner, hit in cases:
-                capture.pointer(x, y)
-                time.sleep(.08)  # Let the compositor route the pointer before clicking.
-                capture.button(True)
-                time.sleep(.08)
-                capture.button(False)
-                try:
-                    result = lines.get(timeout=2)
-                except Empty:
-                    result = None
-                passed = bool(result and result["event"] == "press" and
-                              (result["owner"], result["hit"]) == (owner, hit) and
-                              result["hook_flags"] == 0 and result["hook_presses"] > last_hook_press)
-                if result:
-                    last_hook_press = result["hook_presses"]
-                report["cases"].append(dict(name=name, expected=[owner, hit], result=result, passed=passed))
-        finally:
-            subprocess.run([server, "-k"], env=env, check=True, timeout=10)
-            app.wait(timeout=10)
-            reader.join(timeout=5)
-report["passed"] = len(report["cases"]) == 7 and all(case["passed"] for case in report["cases"])
-(qa / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+
+shape = C.CDLL('libXext.so.6')
+shape.XShapeGetRectangles.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p, C.c_void_p]
+shape.XShapeGetRectangles.restype = C.POINTER(Rectangle)
+
+try:
+    with desktop(qa, '3200x2000', fractional=args.scale != int(args.scale)) as env:
+        bus = Gio.DBusConnection.new_for_address_sync(
+            env['DBUS_SESSION_BUS_ADDRESS'],
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None)
+
+        def display_call(method, parameters=None):
+            return bus.call_sync('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+                                'org.gnome.Mutter.DisplayConfig', method, parameters, None,
+                                Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+        serial, monitors, _, _ = display_call('GetCurrentState')
+        spec, modes, _ = monitors[0]
+        mode = next(mode for mode in modes if mode[6].get('is-current'))
+        factor = next(scale for scale in mode[5] if abs(scale - args.scale) < .01)
+        display_call('ApplyMonitorsConfig', GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})',
+                     (serial, 1, [(0, 0, factor, 0, True, [(spec[0], mode[0], {})])], {})))
+        env.update(WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(server),
+                   WINEDEBUG=os.environ.get('QA_WINEDEBUG', '-all'),
+                   WINE_X11_OWNED_FRAME='1',
+                   WINE_X11_FRAME_ATTACHED_CLASSES='ResizeInputCaption;ResizeInputShadow',
+                   WINE_X11_FRAME_DECORATION_CLASSES='ResizeInputShadow',
+                   WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
+        saved = os.environ.get('XAUTHORITY')
+        os.environ['XAUTHORITY'] = env['XAUTHORITY']
+        display = x.XOpenDisplay(env['DISPLAY'].encode())
+        if saved is None:
+            os.environ.pop('XAUTHORITY')
+        else:
+            os.environ['XAUTHORITY'] = saved
+        assert display
+        root = x.XDefaultRootWindow(display)
+
+        def geometry(window):
+            parent, child = C.c_ulong(), C.c_ulong()
+            px, py = C.c_int(), C.c_int()
+            width, height, border, depth = [C.c_uint() for _ in range(4)]
+            assert x.XGetGeometry(display, window, C.byref(parent), C.byref(px), C.byref(py),
+                                  C.byref(width), C.byref(height), C.byref(border), C.byref(depth))
+            assert x.XTranslateCoordinates(display, window, root, 0, 0,
+                                           C.byref(px), C.byref(py), C.byref(child))
+            return [px.value, py.value, width.value, height.value]
+
+        with (qa / 'fixture.log').open('w') as log, recording(
+                qa, env, 'resize-input', interactive=True, monitor=spec[0]) as capture:
+            app = subprocess.Popen([wine, exe], env=env, text=True, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=log, bufsize=1)
+            lines = Queue()
+
+            def read():
+                for line in app.stdout:
+                    lines.put(json.loads(line))
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+
+            def snapshot(command='s'):
+                app.stdin.write(command + '\n')
+                app.stdin.flush()
+                event = lines.get(timeout=8)
+                report['styles_preserved'] &= event['shadow_exstyle'] == event['expected_shadow_exstyle']
+                report['decoration_unhit'] &= event['shadow_presses'] == 0
+                return event
+
+            def activate():
+                state = snapshot('a')
+                deadline = time.monotonic() + 3
+                while True:
+                    active = subprocess.check_output(['xprop', '-root', '_NET_ACTIVE_WINDOW'], env=env, text=True)
+                    if active.split()[-1] == hex(state['frame']):
+                        return
+                    assert time.monotonic() < deadline, ('fixture activation not acknowledged', active)
+                    time.sleep(.02)
+
+            try:
+                ready = lines.get(timeout=15)
+                assert ready['event'] == 'ready', ready
+                modules = sorted({line.split()[-1] for line in Path(f'/proc/{app.pid}/maps').read_text().splitlines()
+                                  if line.split()[-1].endswith(('/win32u.so', '/winex11.so'))})
+                report['loaded_modules'] = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                                            for path in modules}
+                activate()
+                time.sleep(.4)
+                capture(qa / 'ready.png')
+                with Image.open(qa / 'ready.png') as frame:
+                    image_size = frame.size
+                root_size = geometry(root)[2:]
+                report['image_size'], report['x_root_size'] = image_size, root_size
+
+                def pointer_position():
+                    pointer_root, child = C.c_ulong(), C.c_ulong()
+                    rx, ry, wx, wy, mask = C.c_int(), C.c_int(), C.c_int(), C.c_int(), C.c_uint()
+                    assert x.XQueryPointer(display, root, C.byref(pointer_root), C.byref(child),
+                                           C.byref(rx), C.byref(ry), C.byref(wx), C.byref(wy), C.byref(mask))
+                    return [rx.value, ry.value], child.value
+
+                def pointer(px, py, wait=True):
+                    deadline = time.monotonic() + 2
+                    while True:
+                        capture.pointer(px * image_size[0] / root_size[0], py * image_size[1] / root_size[1])
+                        if not wait:
+                            return
+                        time.sleep(.01)
+                        position, target = pointer_position()
+                        if abs(position[0] - px) <= 1 and abs(position[1] - py) <= 1:
+                            return position, target
+                        assert time.monotonic() < deadline, ('pointer motion not delivered', [px, py], position)
+
+                def click(px, py):
+                    pointer(px, py)
+                    time.sleep(.08)
+                    capture.button(True)
+                    time.sleep(.08)
+                    capture.button(False)
+                    time.sleep(.08)
+
+                before = snapshot()
+                bx, by, bw, bh = geometry(before['body'])
+                # Activate the fresh fixture before checking delivery to its content controls.
+                click(bx + bw / 2, by + bh / 2)
+                before = snapshot()
+                click(bx + bw / 2, by + bh / 2)
+                after = snapshot()
+                report['cases'].append({'name': 'client-click', 'before': before, 'after': after,
+                                        'passed': after['client_presses'] == before['client_presses'] + 1})
+                caption_point = [bx + bw - 20, by + 14]
+                click(*caption_point)
+                after_caption = snapshot()
+                report['cases'].append({'name': 'caption-button', 'after': after_caption,
+                                        'expected_pointer': caption_point, 'pointer': pointer_position(),
+                                        'passed': after_caption['caption_presses'] == after['caption_presses'] + 1})
+                count, ordering = C.c_int(), C.c_int()
+                rectangles = shape.XShapeGetRectangles(display, before['frame'], 2,
+                                                       C.byref(count), C.byref(ordering))
+                region = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
+                x.XFree(rectangles)
+                outer = geometry(before['frame'])
+                rectangles = shape.XShapeGetRectangles(display, before['shadow'], 2,
+                                                       C.byref(count), C.byref(ordering))
+                shadow_region = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
+                x.XFree(rectangles)
+                tree_root, parent, children, child_count = C.c_ulong(), C.c_ulong(), C.c_void_p(), C.c_uint()
+                assert x.XQueryTree(display, before['shadow'], C.byref(tree_root), C.byref(parent),
+                                    C.byref(children), C.byref(child_count))
+                x.XFree(children)
+                report['cases'].append({'name': 'frame-attachment', 'shadow_parent': parent.value,
+                                        'frame': before['frame'], 'geometry': outer, 'shadow_input': shadow_region,
+                                        'shadow_exstyle': before['shadow_exstyle'],
+                                        'passed': parent.value == before['frame'] and
+                                                  outer[2] > bw and outer[3] > bh and not shadow_region and
+                                                  before['shadow_exstyle'] == before['expected_shadow_exstyle']})
+                sx = bw / (before['rect'][2] - before['rect'][0])
+                sy = bh / (before['rect'][3] - before['rect'][1])
+                border_x, border_y = before['border'][0] * sx, before['border'][1] * sy
+                expected_region = [bx - outer[0] - border_x, by - outer[1] - border_y,
+                                   bw + 2 * border_x, bh + 2 * border_y]
+                rectangular = len(region) == 1
+                report['cases'].append({'name': 'frame-input-region', 'rectangles': region,
+                                        'expected': expected_region,
+                                        'passed': rectangular and all(abs(a - b) <= 2
+                                                                     for a, b in zip(region[0], expected_region))})
+                if rectangular:
+                    pointer(bx - border_x / 2, by - border_y / 2)
+                    time.sleep(.08)
+                    grabbed = x.XGrabPointer(display, before['frame'], False, 0, 1, 1,
+                                              before['frame'], 0, 0)
+                    x.XSync(display, False)
+                    x.XUngrabPointer(display, 0)
+                    x.XSync(display, False)
+                    report['cases'].append({'name': 'pointer-constraint', 'passed': grabbed == 0,
+                                            'grab_status': grabbed})
+                    # The grab masks motion at this corner. Leave it before testing a fresh hover.
+                    pointer(bx + bw / 2, by + bh / 2)
+                    time.sleep(.2)
+                for name, horizontal, vertical, hit in resize_cases:
+                    snapshot('r')
+                    activate()
+                    if name == 'application-veto':
+                        snapshot('v')
+                    time.sleep(.2)
+                    before = snapshot()
+                    bx, by, bw, bh = geometry(before['body'])
+                    px = bx + bw / 2
+                    py = by + bh / 2
+                    if horizontal:
+                        px = bx - border_x / 2 if horizontal < 0 else bx + bw + border_x / 2
+                    if vertical:
+                        py = by - border_y / 2 if vertical < 0 else by + bh + border_y / 2
+                    if name.startswith('caption-'):
+                        px, py = (bx + 2 if horizontal < 0 else bx + bw - 3), by + 2
+                    if name == 'rounded-corner':
+                        px, py = bx + bw - 1, by + bh - 1
+                    dx, dy = horizontal * 40, vertical * 30
+                    pointer(px, py)
+                    time.sleep(.08)
+                    hover = snapshot()
+                    hover_point, hover_target = pointer_position()
+                    capture.button(True)
+                    try:
+                        for step in range(1, 11):
+                            # Mutter owns the grab; XQueryPointer may stay at its starting position.
+                            pointer(px + dx * step / 10, py + dy * step / 10, wait=False)
+                            time.sleep(.025)
+                        time.sleep(.1)
+                    finally:
+                        capture.button(False)
+                    time.sleep(.3)
+                    after = snapshot()
+                    expected = list(before['rect'])
+                    lifecycle = 0 if name == 'application-veto' else 1
+                    if not lifecycle:
+                        dx = dy = 0
+                    if horizontal:
+                        expected[0 if horizontal < 0 else 2] += dx * (before['rect'][2] - before['rect'][0]) / bw
+                    if vertical:
+                        expected[1 if vertical < 0 else 3] += dy * (before['rect'][3] - before['rect'][1]) / bh
+                    passed = (all(abs(a - e) <= 3 for a, e in zip(after['rect'], expected)) and
+                              after['enters'] == before['enters'] + lifecycle and
+                              after['exits'] == before['exits'] + lifecycle and
+                              after['nc_presses'] == before['nc_presses'] + 1 and
+                              after['size_commands'] == before['size_commands'] + 1 and
+                              after['pressed_size_commands'] == before['pressed_size_commands'] + 1 and
+                              after['button_hit'] == hit and hover['cursor_hit'] == hit and not after['button_down'])
+                    report['cases'].append({'name': name, 'before': before, 'after': after, 'hover': hover,
+                                            'pointer': hover_point, 'pointer_target': hover_target,
+                                            'expected': expected, 'passed': passed})
+                # Clicking through the shadow activates and raises the backdrop; test it after resizing.
+                activate()
+                time.sleep(.2)
+                before = snapshot()
+                bx, by, bw, bh = geometry(before['body'])
+                click(bx - 20 * sx, by + bh / 2)
+                after = snapshot()
+                report['cases'].append({'name': 'visual-shadow-pass-through', 'before': before, 'after': after,
+                                        'passed': after['backdrop_presses'] == before['backdrop_presses'] + 1 and
+                                                  after['size_commands'] == before['size_commands'] and
+                                                  after['enters'] == before['enters']})
+                capture(qa / 'after.png')
+            finally:
+                subprocess.run([server, '-k'], env=env, check=True, timeout=10)
+                app.wait(timeout=10)
+                reader.join(timeout=5)
+                x.XCloseDisplay(display)
+except Exception as error:
+    report['error'] = repr(error)
+finally:
+    report['passed'] = ({case['name'] for case in report['cases']} == expected_cases
+                        and report['styles_preserved'] and report['decoration_unhit']
+                        and all(case['passed'] for case in report['cases']))
+    (qa / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report))
-raise SystemExit(0 if report["passed"] else 1)
+raise SystemExit(0 if report['passed'] else 1)

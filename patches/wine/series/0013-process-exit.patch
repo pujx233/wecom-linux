@@ -1,0 +1,20 @@
+diff --git a/server/process.c b/server/process.c
+index a86d588259d3..03d0f2468766 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1475,8 +1475,13 @@ DECL_HANDLER(terminate_process)
+     }
+ 
+     terminate_process( process, current, exit_code );
+-    reply->self = (current->process == process);
+-    if (reply->self) reply->exit_code = current->exit_code;
++    /* Closing the target's handles may also terminate the caller, e.g. via a
++     * kill-on-close job. The dispatcher skips the reply if current is gone. */
++    if (current)
++    {
++        reply->self = (current->process == process);
++        if (reply->self) reply->exit_code = current->exit_code;
++    }
+     release_object( process );
+ }
+ 

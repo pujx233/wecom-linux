@@ -93,7 +93,7 @@ static typeof(XDamageSubtract) *pXDamageSubtract = XDamageSubtract;
 
 static struct x11drv_win_data *get_win_data(HWND hwnd) { return &window_data; }
 static void release_win_data(struct x11drv_win_data *data) {}
-static void composite_owned_frame(HWND hwnd, BOOL configure) { atomic_store(&composition_queued, 1); }
+static void invalidate_owned_frame(HWND hwnd) { atomic_store(&composition_queued, 1); }
 
 #define XGetWindowAttributes checked_attributes
 #include "frame-production.h"

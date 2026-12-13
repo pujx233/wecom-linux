@@ -10,7 +10,7 @@
 #define WM_CHILD_READY (WM_APP + 2)
 #define WM_NOTIFY_IME (WM_APP + 3)
 #define WM_REPORT_STATE (WM_APP + 4)
-#define WM_IME_UPDATE_TEST 0x80000010u
+#include "ime-update.h"
 static HWND root_window, input_window;
 static BOOL is_child;
 
