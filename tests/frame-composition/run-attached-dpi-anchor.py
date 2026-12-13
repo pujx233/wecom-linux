@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+from fixture_maps import window_runtime
+
 
 def reader(process, transcript):
     replies = queue.Queue()
@@ -232,11 +234,7 @@ try:
     ready = receive(replies, 'ready')
     assert ready['frame'] and ready['body'] and ready['shadow'], ready
     assert ready['frame'] == ready['shadow_frame'] and ready['frame'] != ready['body'], ready
-    maps = Path(f'/proc/{app.pid}/maps').read_text().splitlines()
-    report['runtime_maps'] = sorted({line.split(None, 5)[5] for line in maps if
-                                    '/lib/wine/' in line and ('winex11' in line or 'win32u' in line)})
-    expected = runtime / 'lib/wine/x86_64-unix/win32u.so'
-    assert any(Path(path).samefile(expected) for path in report['runtime_maps']), report['runtime_maps']
+    report['runtime_maps'] = window_runtime(ready['frame'], env, runtime)
     deadline = time.monotonic() + 5
     while True:
         initial = record('initial', request(app, replies, 'state'))

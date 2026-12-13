@@ -51,17 +51,21 @@ static void report(void)
     {
         struct entry *entry = entries + i;
         RECT rect;
+        POINT margin;
         GetWindowRect(entry->window, &rect);
+        /* A shadow extends 36 px past its owner. Probe the exposed margin independently of X11. */
+        margin.x = rect.left + 20;
+        margin.y = (rect.top + rect.bottom) / 2;
         printf("%s{\"name\":\"%s\",\"body\":%lu,\"frame\":%lu,\"owner\":%llu,"
                "\"exstyle\":%lu,\"expected_exstyle\":%lu,\"presses\":%u,\"visible\":%d,"
-               "\"rank\":%u,\"repeat_shows\":%u,\"repeat_positions\":%u,"
+               "\"margin_hit\":%d,\"rank\":%u,\"repeat_shows\":%u,\"repeat_positions\":%u,"
                "\"rect\":[%ld,%ld,%ld,%ld]}", i ? "," : "", entry->name,
                (unsigned long)(ULONG_PTR)GetPropA(entry->window, "__wine_x11_whole_window"),
                (unsigned long)(ULONG_PTR)GetPropA(entry->window, "__wine_x11_wm_window"),
                (unsigned long long)(UINT_PTR)GetWindow(entry->window, GW_OWNER),
                (unsigned long)GetWindowLongA(entry->window, GWL_EXSTYLE),
                (unsigned long)entry->expected_exstyle, entry->presses, IsWindowVisible(entry->window),
-               rank(entry->window), entry->repeat_shows, entry->repeat_positions,
+               WindowFromPoint(margin) == entry->window, rank(entry->window), entry->repeat_shows, entry->repeat_positions,
                rect.left, rect.top, rect.right, rect.bottom);
     }
     puts("]}");

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise desktop DPI settings and independently specified XWayland display layouts."""
+import argparse
 import importlib.util
 import os
 from pathlib import Path
@@ -9,11 +10,14 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime/compat'))
+parser = argparse.ArgumentParser(add_help=False)
+parser.add_argument('--files', type=Path)
+args, rest = parser.parse_known_args()
+root = args.files.resolve(strict=True) if args.files else Path(__file__).resolve().parents[1] / 'runtime'
+sys.path.insert(0, str(root / ('template/wecom-compat/scripts' if args.files else 'compat')))
 from display_geometry import gnome_outputs, xwayland_dpi
 
-spec = importlib.util.spec_from_file_location('configure_prefix',
-                                            Path(__file__).resolve().parents[1] / 'runtime/configure-prefix.py')
+spec = importlib.util.spec_from_file_location('configure_prefix', root / 'configure-prefix.py')
 configure_prefix = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(configure_prefix)
 
@@ -134,4 +138,4 @@ class DisplayDpi(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    unittest.main(argv=[sys.argv[0], *rest])

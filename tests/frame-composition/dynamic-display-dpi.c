@@ -122,7 +122,8 @@ static DWORD WINAPI read_commands(void *unused)
     (void)unused;
     while ((command = getchar()) != EOF)
     {
-        if (command != 'n' && command != 's' && command != 'q' && command != 'x' && command != 'm' && command != 'r')
+        if (command != 'n' && command != 's' && command != 'q' && command != 'x' &&
+            command != 'm' && command != 'r' && command != 'p' && command != 'u')
             continue;
         if (!PostThreadMessageW(app_thread, WM_APP, command, 0) || command == 'q') break;
     }
@@ -229,8 +230,9 @@ static BOOL report_existing_window(void)
     return TRUE;
 }
 
-static BOOL create_existing_window(WNDCLASSW cls)
+static BOOL create_existing_window(WNDCLASSW cls, BOOL fixed_caption)
 {
+    DPI_AWARENESS_CONTEXT previous = NULL;
     HRGN region;
     int margin = external_caption ? 16 : 0;
 
@@ -263,9 +265,12 @@ static BOOL create_existing_window(WNDCLASSW cls)
 
     cls.lpszClassName = L"DynamicDisplayDpiCaption";
     if (!RegisterClassW(&cls)) return FALSE;
+    /* A PM caption that keeps its pixel size can be wider than its system-aware owner at low DPI. */
+    if (fixed_caption) previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     caption = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.lpszClassName,
                               L"Owned caption", WS_POPUP, 320 - margin, 200 - margin,
                               440 + 2 * margin, 26 + margin, initial, NULL, cls.hInstance, NULL);
+    if (fixed_caption) SetThreadDpiAwarenessContext(previous);
     if (!caption || !SetLayeredWindowAttributes(caption, 0, 255, LWA_ALPHA)) return FALSE;
     ShowWindow(caption, SW_SHOWNOACTIVATE);
     UpdateWindow(caption);
@@ -280,26 +285,32 @@ int main(int argc, char **argv)
                      .lpszClassName = L"DynamicDisplayDpi", .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1)};
     HWND current = NULL;
     HANDLE input;
+    BOOL fixed_caption, pause_paint = FALSE;
     MSG msg;
 
     existing_window = argc == 2;
+    fixed_caption = existing_window && !lstrcmpA(argv[1], "system-fixed-caption");
     with_caption = existing_window && lstrcmpA(argv[1], "pm-plain") && lstrcmpA(argv[1], "system-plain");
     external_caption = existing_window && (!lstrcmpA(argv[1], "system-outer") || !lstrcmpA(argv[1], "pm-outer"));
-    system_aware = existing_window && (!lstrcmpA(argv[1], "system") || !lstrcmpA(argv[1], "system-outer") ||
+    system_aware = existing_window && (fixed_caption || !lstrcmpA(argv[1], "system") ||
+                                       !lstrcmpA(argv[1], "system-outer") ||
                                        !lstrcmpA(argv[1], "system-plain"));
     if (!SetProcessDpiAwarenessContext(system_aware ? DPI_AWARENESS_CONTEXT_SYSTEM_AWARE :
                                                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return 1;
     if (existing_window && !system_aware) cls.hbrBackground = NULL;
     if (!RegisterClassW(&cls)) return 1;
     app_thread = GetCurrentThreadId();
-    if (existing_window ? !create_existing_window(cls) : !(initial = create_window())) return 2;
+    if (existing_window ? !create_existing_window(cls, fixed_caption) : !(initial = create_window())) return 2;
     if (!(input = CreateThread(NULL, 0, read_commands, NULL, 0, NULL))) return 3;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    /* Keep processing host notifications and test commands while the new buffer awaits WM_PAINT. */
+    while (GetMessageW(&msg, NULL, pause_paint ? WM_PAINT + 1 : 0, pause_paint ? 0xffffffff : 0) > 0)
     {
         if (msg.hwnd || msg.message != WM_APP) DispatchMessageW(&msg);
         else if (msg.wParam == 'q') break;
         else if (existing_window)
         {
+            if (msg.wParam == 'p') pause_paint = TRUE;
+            if (msg.wParam == 'u') pause_paint = FALSE;
             if (msg.wParam == 'x') ShowWindow(initial, SW_MAXIMIZE);
             if (msg.wParam == 'm') ShowWindow(initial, SW_MINIMIZE);
             if (msg.wParam == 'r')

@@ -27,6 +27,15 @@ compiler = 'i686' if args.bits == 32 else 'x86_64'
 subprocess.run([compiler + '-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror',
                 str(Path(__file__).with_name('frame-resize-input.c')), '-o', str(exe), '-lgdi32', '-luser32'],
                check=True)
+resize_cases = (
+    ('top-left', -1, -1, 13), ('top', 0, -1, 12), ('top-right', 1, -1, 14),
+    ('right', 1, 0, 11), ('bottom-right', 1, 1, 17), ('bottom', 0, 1, 15),
+    ('bottom-left', -1, 1, 16), ('left', -1, 0, 10),
+    ('application-veto', 1, 0, 11), ('rounded-corner', 1, 1, 17),
+    ('caption-left', -1, -1, 13), ('caption-right', 1, -1, 14))
+expected_cases = {'client-click', 'caption-button', 'frame-attachment', 'frame-input-region',
+                  'pointer-constraint', 'visual-shadow-pass-through'}
+expected_cases.update(name for name, *_ in resize_cases)
 report = {'bits': args.bits, 'scale': args.scale, 'host_desktop_used': False, 'cases': [],
           'styles_preserved': True, 'decoration_unhit': True}
 x = C.CDLL('libX11.so.6')
@@ -229,11 +238,7 @@ try:
                     # The grab masks motion at this corner. Leave it before testing a fresh hover.
                     pointer(bx + bw / 2, by + bh / 2)
                     time.sleep(.2)
-                for name, horizontal, vertical, hit in (
-                        ('top-left', -1, -1, 13), ('top', 0, -1, 12), ('top-right', 1, -1, 14),
-                        ('right', 1, 0, 11), ('bottom-right', 1, 1, 17), ('bottom', 0, 1, 15),
-                        ('bottom-left', -1, 1, 16), ('left', -1, 0, 10),
-                        ('application-veto', 1, 0, 11), ('rounded-corner', 1, 1, 17)):
+                for name, horizontal, vertical, hit in resize_cases:
                     snapshot('r')
                     activate()
                     if name == 'application-veto':
@@ -247,6 +252,8 @@ try:
                         px = bx - border_x / 2 if horizontal < 0 else bx + bw + border_x / 2
                     if vertical:
                         py = by - border_y / 2 if vertical < 0 else by + bh + border_y / 2
+                    if name.startswith('caption-'):
+                        px, py = (bx + 2 if horizontal < 0 else bx + bw - 3), by + 2
                     if name == 'rounded-corner':
                         px, py = bx + bw - 1, by + bh - 1
                     dx, dy = horizontal * 40, vertical * 30
@@ -303,7 +310,8 @@ try:
 except Exception as error:
     report['error'] = repr(error)
 finally:
-    report['passed'] = (len(report['cases']) == 16 and report['styles_preserved'] and report['decoration_unhit']
+    report['passed'] = ({case['name'] for case in report['cases']} == expected_cases
+                        and report['styles_preserved'] and report['decoration_unhit']
                         and all(case['passed'] for case in report['cases']))
     (qa / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report))

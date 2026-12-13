@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify desktop DPI changes for new and existing windows in the same Wine process."""
+"""Verify fixed startup DPI by default, or opt in to desktop DPI tracking."""
 import argparse
 import hashlib
 import json
@@ -20,6 +20,7 @@ from screencast import recording
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--track-desktop-dpi', action='store_true', help='Enable experimental runtime DPI changes')
 parser.add_argument('--external-caption', action='store_true', help='Extend the owned caption beyond the body')
 parser.add_argument('--pm-only', action='store_true',
                     help='Test PM windows: ordinary resource-only cases and optional host state cycles')
@@ -28,6 +29,8 @@ parser.add_argument('--state', choices=('maximized', 'minimized'), action='appen
 parser.add_argument('--restore-mode', choices=('application', 'native', 'both'), default='application',
                     help='Minimized restore paths; native/both covers PM and system awareness at 32/64 bits')
 args = parser.parse_args()
+if (args.pm_only or args.external_caption) and not args.track_desktop_dpi:
+    parser.error('--pm-only and --external-caption require --track-desktop-dpi')
 if args.state and not args.pm_only:
     parser.error('--state requires --pm-only')
 if args.pm_only and args.external_caption:
@@ -200,14 +203,20 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
         with recording(qa, env, tag, interactive=True, monitor=monitor) as capture:
             def pointer(point):
                 deadline = time.monotonic() + 5
+                capture.pointer(*point)
+                win32 = None
                 while True:
-                    capture.pointer(*point)
-                    if pointer_target(env)['point'] == point:
-                        assert snapshot(app)['pointer'] == point
-                        return
+                    native = pointer_target(env)
+                    # XQueryPointer can see the move before Wine has dispatched it.
+                    if native['point'] == point:
+                        win32 = snapshot(app)['pointer']
+                        if win32 == point:
+                            return
                     if time.monotonic() >= deadline:
-                        raise AssertionError(f'Input not established at {point}: {pointer_target(env)}')
+                        raise AssertionError(f'{tag}: expected pointer {point}, X11={native}, Win32={win32}')
                     time.sleep(.01)
+                    if native['point'] != point:
+                        capture.pointer(*point)
 
             row['input'] = {}
             names = ('top-level', 'child', 'grandchild') if per_monitor else ('top-level', 'grandchild')
@@ -361,11 +370,11 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
             app.wait(timeout=5)
             raise
 
-    def test_new_windows(bits, probe, auto, setting):
-        current_case['tag'] = f'new-{bits}-' + ('automatic' if auto else 'manual')
+    def test_new_windows(bits, probe, setting):
+        current_case['tag'] = f'new-{bits}-' + ('tracking' if args.track_desktop_dpi else f'fixed-{setting}')
         current_case['requests'] = []
         rows = []
-        result = dict(bits=bits, automatic=auto, windows=rows, requests=current_case['requests'], passed=False)
+        result = dict(bits=bits, startup_dpi=setting, windows=rows, requests=current_case['requests'], passed=False)
         cases.append(result)
         try:
             scale(2.0)
@@ -377,11 +386,11 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
                     rows.append(entry)
                     for change, factor in enumerate((1.0, 2.0), 1):
                         scale(factor)
-                        dpi = int(96 * factor) if auto else setting
+                        dpi = int(96 * factor) if args.track_desktop_dpi else setting
                         deadline = time.monotonic() + 5
                         while True:
                             send(app, 'n')
-                            expected_changes = change if auto else 0
+                            expected_changes = change if args.track_desktop_dpi else 0
                             entry = sample(app, dpi, expected_changes)
                             if entry['monitor_dpi'] == dpi and entry['initial_dpi_changes'] == expected_changes:
                                 break
@@ -397,18 +406,17 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
 
     try:
         run(wine, 'wineboot.exe', '-u')
-        for auto in ((True,) if args.pm_only else (True, False)):
-            setting = 192 if auto else 120
+        for setting in ((192,) if args.track_desktop_dpi else (192, 120)):
             run(wine, 'reg', 'add', r'HKCU\Control Panel\Desktop', '/v', 'LogPixels',
                 '/t', 'REG_DWORD', '/d', str(setting), '/f')
             run(wine, 'reg', 'add', r'HKCU\Software\Wine\X11 Driver', '/v', 'TrackDesktopDpi',
-                '/t', 'REG_DWORD', '/d', str(int(auto)), '/f')
+                '/t', 'REG_DWORD', '/d', str(int(args.track_desktop_dpi)), '/f')
             run(server, '-k')
             run(server, '-w')
-            if not args.pm_only:
+            if not args.pm_only and not args.external_caption:
                 for bits, probe in probes.items():
-                    test_new_windows(bits, probe, auto, setting)
-            if auto:
+                    test_new_windows(bits, probe, setting)
+            if args.track_desktop_dpi:
                 for bits, probe in probes.items():
                     for per_monitor in ((True,) if args.pm_only else (False, True)):
                         orders = ('resource-only',) if args.pm_only else (
@@ -433,6 +441,7 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
         bus.close_sync(None)
 
 report = dict(cases=cases, existing_windows=existing_windows, errors=errors, states=args.state or [],
+              track_desktop_dpi=args.track_desktop_dpi,
               external_caption=args.external_caption, pm_only=args.pm_only, restore_mode=args.restore_mode,
               runtime_sha256={name: hashlib.sha256((runtime / 'lib/wine/x86_64-unix' / name).read_bytes()).hexdigest()
                               for name in ('win32u.so', 'winex11.so')},

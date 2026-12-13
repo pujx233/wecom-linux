@@ -213,6 +213,8 @@ static int command(char *line)
         max_requests = state_requests = config_requests = 0;
         geometry_ping_ack = 0;
     }
+    else if (!strcmp(line, "intermediate-geometry"))
+        XMoveResizeWindow(display, target, 0, 0, 1592, 952);
     else if (!strcmp(line, "max-geometry"))
     {
         XEvent event = {0};

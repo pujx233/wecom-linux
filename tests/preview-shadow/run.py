@@ -144,6 +144,7 @@ with desktop(qa, allow_eval=True) as env:
                 state = snapshot()
             report['cases'].append({'name': name, 'shadow': shadow, 'input_region': region,
                                     'passed': attached and (not region if passive else bool(region)) and
+                                              bool(shadow['margin_hit']) == (not passive) and
                                               shadow['exstyle'] == shadow['expected_exstyle'] and
                                               not shadow['exstyle'] & 0x20})
             return state
@@ -160,6 +161,7 @@ with desktop(qa, allow_eval=True) as env:
                             entry['frame'] not in (state['main']['frame'], state['preview']['frame']))
                 report['cases'].append({'name': name + '-input-role', 'state': entry, 'input_region': region,
                                         'passed': attached and (not region if passive else bool(region)) and
+                                                  bool(entry['margin_hit']) == (not passive) and
                                                   entry['exstyle'] == entry['expected_exstyle'] and
                                                   not entry['exstyle'] & 0x20})
             for name, body, offset, target in [('main-shadow-click', 'main', (-20, 170), 'backdrop'),

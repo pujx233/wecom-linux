@@ -13,7 +13,9 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--files', type=Path, required=True)
 parser.add_argument('--qa', type=Path, required=True)
-parser.add_argument('--locale-switch', action='store_true', help='Require Chinese-to-C.UTF-8 and return migration')
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument('--locale-switch', action='store_true', help='Require Chinese-to-C.UTF-8 and return migration')
+mode.add_argument('--track-desktop-dpi', action='store_true', help='Check opt-in DPI tracking and its removal')
 args = parser.parse_args()
 files, qa = args.files.resolve(strict=True), args.qa.resolve()
 qa.mkdir(parents=True, exist_ok=False)
@@ -77,17 +79,19 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
         applied.pop('WECOM_DPI', None)
     stamp = prefix / '.wecom-display-fonts.json'
     before = stamp.stat().st_mtime_ns if stamp.exists() else None
-    runtime = (files / 'application-version').read_text().strip()
-    revision = runtime.split()[1]
+    runtime = (files / 'wine-runtime-id').read_text().strip()
+    revision = (files / 'application-version').read_text().split()[1]
     with (qa / (label + '.log')).open('w') as log:
         process = subprocess.Popen([str(files / 'start.sh')], env=applied, stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             assert process.poll() in (None, 0), (label, process.returncode)
-            # An interrupted font or runtime update also changes mtime. Wait for both revisions.
+            # wait_idle() must finish before the inspection process enters this prefix. The preparatory
+            # DPI stamp can still contain valid runtime and font revisions while reg.exe is active.
             settings = json.loads(stamp.read_text()) if stamp.exists() and stamp.stat().st_mtime_ns != before else {}
-            configured = settings.get('runtime') == runtime and settings.get('fonts')
+            configured = ('pending_dpi' not in settings and settings.get('runtime') == runtime
+                          and settings.get('fonts'))
             application = prefix / '.wecom-application'
             if configured and application.exists() and application.read_text().strip() == revision:
                 main = [window for window in inspect(env) if window['class'] == 'WeChatLogin']
@@ -139,7 +143,7 @@ def glyphs(env, label, expected):
         stop(env)
 
 
-for scale in (1, 2):
+for scale in ((2,) if args.track_desktop_dpi else (1, 2)):
     os.environ['WECOM_QA_SCALE'] = str(scale)
     with desktop(qa) as base:
         env = base | {'WINEPREFIX': str(prefix), 'WINESERVER': str(files / 'wine/bin/wineserver'),
@@ -172,17 +176,24 @@ for scale in (1, 2):
                     glyphs(env, 'chinese-cjk-after-migration', True)
                     assert hashlib.sha256(private.read_bytes()).hexdigest() == private_digest
             else:
-                launch(env, capture, 'automatic-200-percent', 192)
+                launch(env, capture, 'automatic-200-percent', 192, track=args.track_desktop_dpi)
+                if not args.track_desktop_dpi:
+                    launch(env, capture, 'temporary-dpi-override', 120, override='120')
+                    launch(env, capture, 'automatic-after-override', 192)
                 for key in (r'HKCU\Control Panel\Desktop', r'HKCU\Software\Wine\Fonts'):
                     subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'add', key, '/v', 'LogPixels',
                                     '/t', 'REG_DWORD', '/d', '120', '/f'], env=client_env(env), check=True)
                 stop(env)
-                launch(env, capture, 'manual-dpi-preserved', 120, track=True)
-                launch(env, capture, 'explicit-return-to-auto', 192, override='auto', track=True)
-                assert hashlib.sha256(private.read_bytes()).hexdigest() == private_digest
+                launch(env, capture, 'manual-dpi-preserved', 120, track=args.track_desktop_dpi)
+                launch(env, capture, 'explicit-return-to-auto', 192, override='auto', track=args.track_desktop_dpi)
+                if args.track_desktop_dpi:
+                    launch(env, capture, 'tracking-disabled', 192)
+                else:
+                    assert hashlib.sha256(private.read_bytes()).hexdigest() == private_digest
+                    report['private_data_preserved'] = True
 
 assert all(hashlib.sha256((files / 'template' / name).read_bytes()).hexdigest() == value
            for name, value in original.items())
-report.update(passed=True, template_unchanged=True, private_data_preserved=True)
+report.update(passed=True, template_unchanged=True, track_desktop_dpi=args.track_desktop_dpi)
 (qa / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
 print(json.dumps(report, ensure_ascii=False))

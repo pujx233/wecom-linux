@@ -13,22 +13,45 @@
         }                                                                                                      \
     } while (0)
 static HANDLE ready, resume, delivered;
-static HWND child;
+static HWND parent, child;
+
+static void fail_wait(const char *phase, DWORD ret)
+{
+    DWORD error = GetLastError();
+    fprintf(stderr, "%s: wait returned %lu", phase, ret);
+    if (ret == WAIT_TIMEOUT) fprintf(stderr, " (timeout)");
+    if (ret == WAIT_FAILED) fprintf(stderr, " (error %lu)", error);
+    fprintf(stderr, ", foreground=%p parent=%p focus=%p child=%p\n",
+            GetForegroundWindow(), parent, GetFocus(), child);
+    ExitProcess(2);
+}
+
+static BOOL received_f9(const MSG *msg, BOOL worker_thread)
+{
+    if (msg->wParam != VK_F9 || (msg->message != WM_KEYDOWN && msg->message != WM_SYSKEYDOWN)) return FALSE;
+    if (worker_thread && msg->hwnd == child && msg->message == WM_KEYDOWN) return TRUE;
+    fprintf(stderr, "misrouted F9: %s received %s on %p, child=%p focus=%p foreground=%p\n",
+            worker_thread ? "worker" : "parent", msg->message == WM_KEYDOWN ? "WM_KEYDOWN" : "WM_SYSKEYDOWN",
+            msg->hwnd, child, GetFocus(), GetForegroundWindow());
+    ExitProcess(2);
+}
 
 static DWORD WINAPI worker(void *arg)
 {
     MSG msg;
+    DWORD ret;
     child = CreateWindowW(L"STATIC", L"Worker", WS_CHILD | WS_VISIBLE, 10, 10, 60, 60, arg, NULL, NULL, NULL);
     CHECK(child);
     SetFocus(child);
     CHECK(GetFocus() == child);
-    SetEvent(ready);
-    CHECK(WaitForSingleObject(resume, 5000) == WAIT_OBJECT_0);
+    CHECK(SetEvent(ready));
+    ret = WaitForSingleObject(resume, 5000);
+    if (ret != WAIT_OBJECT_0) fail_wait("resume", ret);
     while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F9)
+        if (received_f9(&msg, TRUE))
         {
-            SetEvent(delivered);
+            CHECK(SetEvent(delivered));
             break;
         }
         DispatchMessageW(&msg);
@@ -36,22 +59,24 @@ static DWORD WINAPI worker(void *arg)
     return 0;
 }
 
-static void wait_event(HANDLE event)
+static void wait_event(HANDLE event, const char *phase)
 {
     MSG msg;
     DWORD ret;
     for (;;)
     {
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            received_f9(&msg, FALSE);
             DispatchMessageW(&msg);
+        }
         ret = MsgWaitForMultipleObjects(1, &event, FALSE, 2500, QS_ALLINPUT);
         if (ret == WAIT_OBJECT_0) return;
-        CHECK(ret == WAIT_OBJECT_0 + 1);
+        if (ret != WAIT_OBJECT_0 + 1) fail_wait(phase, ret);
     }
 }
 int main(void)
 {
-    HWND parent;
     HANDLE thread;
     INPUT key = {.type = INPUT_KEYBOARD};
     DWORD ret, start;
@@ -66,13 +91,14 @@ int main(void)
     parent = CreateWindowW(wc.lpszClassName, L"Host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 90, 90, 500, 300, NULL,
                            NULL, NULL, NULL);
     CHECK(parent);
-    SetForegroundWindow(parent);
+    CHECK(SetForegroundWindow(parent));
     CHECK(SetCursorPos(330, 255));
     thread = CreateThread(NULL, 0, worker, parent, 0, NULL);
     CHECK(thread);
-    wait_event(ready);
-    CHECK(GetFocus() == child);
+    wait_event(ready, "worker ready");
     CHECK(WindowFromPoint((POINT){330, 255}) == parent);
+    CHECK(GetForegroundWindow() == parent);
+    CHECK(GetFocus() == child);
     key.ki.wVk = VK_F9;
     CHECK(SendInput(1, &key, sizeof(key)) == 1);
     /* The pending key must not prevent this driver event from being consumed. */
@@ -81,11 +107,12 @@ int main(void)
     start = GetTickCount();
 
     ret = MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
-    CHECK(ret == WAIT_TIMEOUT && GetTickCount() - start < 2500);
+    if (ret != WAIT_TIMEOUT) fail_wait("cursor update", ret);
+    CHECK(GetTickCount() - start < 2500);
     CHECK(SetEvent(resume));
-    wait_event(delivered);
+    wait_event(delivered, "F9 delivery");
     puts("key delivered");
-    wait_event(thread);
+    wait_event(thread, "worker exit");
     key.ki.dwFlags = KEYEVENTF_KEYUP;
     CHECK(SendInput(1, &key, sizeof(key)) == 1);
     CloseHandle(thread);

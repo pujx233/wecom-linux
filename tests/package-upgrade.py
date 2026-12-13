@@ -140,7 +140,7 @@ with desktop(qa, '3200x2000') as desktop_env:
             assert version in query
             query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
                                     r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit',
-                                    '/v', 'DuiLibIMEContext'], env=env, text=True, capture_output=True, timeout=15)
+                                    '/v', 'DuiLibIMEContext'], env=env, capture_output=True, timeout=15)
             assert query.returncode == 1, (phase, query.stdout, query.stderr)
             image_options = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
             for image, name, value in [('WeMail.exe', 'dpiAwareness', 1),
@@ -152,11 +152,11 @@ with desktop(qa, '3200x2000') as desktop_env:
                 assert f'0x{value:x}' in query, (phase, image, name, query)
             query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
                                     image_options + r'\wwmapp.exe', '/v', 'dpiAwareness', '/reg:32'],
-                                   env=env, text=True, capture_output=True, timeout=15)
+                                   env=env, capture_output=True, timeout=15)
             if expected_meeting_dpi is None:
                 assert query.returncode == 1, (phase, query.stdout, query.stderr)
             else:
-                assert query.returncode == 0 and f'0x{expected_meeting_dpi:x}' in query.stdout, (phase, query.stdout, query.stderr)
+                assert query.returncode == 0 and f'0x{expected_meeting_dpi:x}'.encode('ascii') in query.stdout, (phase, query.stdout, query.stderr)
             licensing = {}
             for bits, probe in licensing_probes.items():
                 result = subprocess.run([str(files / 'wine/bin/wine'), str(probe)], env=env,
@@ -209,12 +209,18 @@ with desktop(qa, '3200x2000') as desktop_env:
     private_digest = digest(private)
     env = environment(upgraded)
     old_env = environment(upgraded, old_files) | {'WECOM_LOG_DIR': str(qa / 'previous-launch')}
+    # A previous package needs its own prefix setup before Wine sees a changed wine.inf.
+    # Template-only fixtures must not run the current updater before the busy-prefix check.
+    old_entry = old_files / ('start.sh' if args.old_files else 'launch.sh')
     with (qa / 'busy-client.log').open('w') as log:
-        old_client = subprocess.Popen(['bash', str(old_files / 'launch.sh')], env=old_env, stdout=log, stderr=log)
+        old_client = subprocess.Popen(['bash', str(old_entry)], env=old_env, stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 60
-        while '企业微信' not in subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, text=True):
-            assert time.monotonic() < deadline
+        while True:
+            tree = subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, text=True)
+            if any(title in tree for title in ('企业微信', 'WeCom')):
+                break
+            assert old_client.poll() is None and time.monotonic() < deadline, ('previous launch', tree)
             time.sleep(0.2)
         assert old_client.poll() is None
         driver = str((old_files / 'wine/lib/wine/x86_64-unix/winex11.so').resolve(strict=True))

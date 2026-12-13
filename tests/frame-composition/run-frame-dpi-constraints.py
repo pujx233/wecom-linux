@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Complete frame DPI transactions under WM constraints and a newer DPI request."""
+"""Check frame DPI transactions under WM constraints, concurrent moves and attached layer changes."""
 import argparse
 import ctypes as C
 import hashlib
@@ -76,6 +76,7 @@ for key in ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'WAYLAND_DISPLA
     env.pop(key, None)
 env.update(WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(runtime / 'bin/wineserver'),
            XDG_RUNTIME_DIR=str(qa / 'runtime'), TMPDIR=str(qa / 'tmp'), WINE_X11_OWNED_FRAME='1',
+           WINE_X11_FRAME_ATTACHED_CLASSES='DynamicDisplayDpiCaption',
            WINEDEBUG='-all,+timestamp,+x11drv', XMODIFIERS='@im=none',
            DBUS_SYSTEM_BUS_ADDRESS='unix:path=' + str(qa / 'no-system-bus'),
            WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
@@ -152,6 +153,33 @@ def ready(row, dpi, size):
             row['native']['rect'][2:] == size and row['native']['sync_values'][1] % 2 == 0)
 
 
+def cycle_system_window(replies, case):
+    move = case['name'] == 'move-before-paint'
+    if move:
+        command(app, replies, 'p')
+    resource(96)
+    if move:
+        # Keep the WM allocation at the previous size until the client paints the resized buffer.
+        held = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and row['native']['sync_values'][1] % 2)
+        assert held['native']['rect'][2:] == [440, 340], held
+        case['snapshots'].append(dict(phase='before-move', **held))
+        command(wm, wm_replies, 'geometry 450 270 440 340')
+        moved = wait_for(replies, lambda row: row['native']['rect'] == [450, 270, 440, 340])
+        assert moved['native']['sync_values'][1] % 2, moved
+        case['snapshots'].append(dict(phase='moved', **moved))
+        command(app, replies, 'u')
+
+    # The fixed-width caption extends 220 pixels beyond the body only at 96 DPI.
+    size = [220, 170] if move else [440, 170]
+    small = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and row['native']['rect'][2:] == size
+                     and row['native']['sync_values'][1] % 2 == 0)
+    assert small['client'] == [440, 340] and small['window_dpi'] == 192, small
+    if move:
+        assert small['native']['rect'][:2] == [450, 270], small
+    case['snapshots'].append(dict(phase='changed-96', **small))
+    resource(192)
+
+
 def stop_server():
     stopped = subprocess.run([str(runtime / 'bin/wineserver'), '-k'], env=env)
     assert stopped.returncode in (0, 1), stopped
@@ -177,12 +205,14 @@ try:
                             '/t', 'REG_DWORD', '/d', value, '/f'], env=env | {'WINEDEBUG': '-all'},
                            stdout=log, stderr=log, check=True, timeout=60)
     stop_server()
-    for mode in ('old', 'even', 'bounds', 'hold'):
+    modes = ('old', 'even', 'bounds', 'hold', 'fixed-caption', 'move-before-paint')
+    for mode in modes:
         case = {'name': mode, 'passed': False, 'snapshots': []}
         report['cases'].append(case)
         try:
             resource(192)
-            app = subprocess.Popen([str(runtime / 'bin/wine'), str(qa / 'fixture.exe'), 'pm-plain'],
+            fixture = {'fixed-caption': 'system-fixed-caption', 'move-before-paint': 'system'}.get(mode, 'pm-plain')
+            app = subprocess.Popen([str(runtime / 'bin/wine'), str(qa / 'fixture.exe'), fixture],
                                    env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, bufsize=1)
             log_threads.append(capture_errors(app, qa / (mode + '.wine.log')))
@@ -193,21 +223,25 @@ try:
             initial = wait_for(replies, lambda row: ready(row, 192, [440, 340]))
             assert initial['initial_dpi_changes'] == 0, initial
             case['snapshots'].append(dict(phase='ready', **initial))
-            command(wm, wm_replies, 'dpi-' + mode)
-            resource(96)
-            changed = wait_for(replies, lambda row: row['window_dpi'] == 96 and
-                               row['initial_dpi_changes'] == 1)
-            case['snapshots'].append(dict(phase='changed-96', **changed))
-            if mode == 'hold':
-                held = wait_for(replies, lambda row: row['host']['dpi_held'] == 1)
-                assert held['host']['dpi_requested'] == [221, 170], held
-                assert held['native']['sync_values'][1] % 2 == 1, held
-                case['snapshots'].append(dict(phase='held-neighbor', **held))
-                resource(192)
-                expected_dpi, expected_size, notifications = 192, [440, 340], 2
+            if fixture == 'pm-plain':
+                command(wm, wm_replies, 'dpi-' + mode)
+                resource(96)
+                changed = wait_for(replies, lambda row: row['window_dpi'] == 96 and
+                                   row['initial_dpi_changes'] == 1)
+                case['snapshots'].append(dict(phase='changed-96', **changed))
+                if mode == 'hold':
+                    held = wait_for(replies, lambda row: row['host']['dpi_held'] == 1)
+                    assert held['host']['dpi_requested'] == [221, 170], held
+                    assert held['native']['sync_values'][1] % 2 == 1, held
+                    case['snapshots'].append(dict(phase='held-neighbor', **held))
+                    resource(192)
+                    expected_dpi, expected_size, notifications = 192, [440, 340], 2
+                else:
+                    expected_dpi, notifications = 96, 1
+                    expected_size = [260, 190] if mode == 'bounds' else [220, 170]
             else:
-                expected_dpi, notifications = 96, 1
-                expected_size = [260, 190] if mode == 'bounds' else [220, 170]
+                cycle_system_window(replies, case)
+                expected_dpi, expected_size, notifications = 192, [440, 340], 0
             settled = wait_for(replies, lambda row: ready(row, expected_dpi, expected_size))
             case['snapshots'].append(dict(phase='settled', **settled))
             assert settled['initial_dpi_changes'] == notifications, settled
@@ -218,6 +252,10 @@ try:
                 assert quiet['host']['config_requests'] == settled['host']['config_requests'], quiet
                 assert quiet['initial_dpi_changes'] == notifications, quiet
                 time.sleep(.03)
+            if fixture != 'pm-plain':
+                assert quiet['unexpected_client_size'] == [0, 0], quiet
+                if mode == 'move-before-paint':
+                    assert quiet['native']['rect'][:2] == quiet['position'] == [450, 270], quiet
             case['snapshots'].append(dict(phase='quiet', **quiet))
             case['passed'] = True
         except Exception as error:
@@ -229,7 +267,7 @@ try:
                 app.wait(timeout=5)
             app = None
             stop_server()
-    report['passed'] = len(report['cases']) == 4 and all(case['passed'] for case in report['cases'])
+    report['passed'] = len(report['cases']) == len(modes) and all(case['passed'] for case in report['cases'])
 except Exception as error:
     report['error'] = repr(error)
 finally:

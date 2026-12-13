@@ -1,11 +1,14 @@
 # 窗口与合成测试
 
-统一运行入口和完整清单见 [tests/README.md](../README.md)。本目录测试使用空白 prefix、私有
-GNOME/Mutter、Xwayland、PipeWire 和 D-Bus；输入只发送到私有显示器。结果保存实际组件指纹。
+优先使用[隔离回归入口](../README.md#统一入口)。以下命令在 `tests/frame-composition/` 目录执行。常规用例在独立显示会话和空白 Wine 用户目录中运行，保存实际组件指纹。niri 和 KWin 的额外环境要求见[桌面专项](#niri-与-kwin)。
+
+- 正式回归用 `window-stack`、`window-placement` 检查层级和会议定位，用 `scale-return`、`fixed-display-dpi` 检查固定 DPI 下的缩放变化。
+- 位置回执重入和绘制结束后恢复几何分别由开发组 `host-reentry-32/64`、`paint-resume-32/64` 检查。
+- 开启运行中 DPI 跟踪的组属于实验专项。各组级别和完整名称见[选组说明](../README.md#选择范围)。
 
 ## 运行
 
-首帧、附属坐标、同步、形状裁剪等脚本自行准备目录：
+首帧、附属坐标、同步和形状裁剪脚本会自行准备目录。下列命令为独立示例，每次运行请指定新的输出目录。
 
 ```sh
 python3 run-attached-anchor.py --runtime /absolute/wine --output /absolute/new-qa

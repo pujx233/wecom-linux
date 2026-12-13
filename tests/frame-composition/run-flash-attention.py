@@ -14,6 +14,8 @@ import tempfile
 import threading
 import time
 
+from fixture_maps import window_runtime
+
 
 def reader(process, transcript):
     replies = queue.Queue()
@@ -192,11 +194,7 @@ try:
                 env['WINE_X11_OWNED_FRAME'] = previous_owned
             replies = reader(app, qa / (label + '.jsonl'))
             ready = case['ready'] = receive(replies, 'ready')
-            maps = Path(f'/proc/{app.pid}/maps').read_text().splitlines()
-            case['runtime_maps'] = sorted({line.split(None, 5)[5] for line in maps if
-                                           '/lib/wine/' in line and ('winex11' in line or 'win32u' in line)})
-            expected = runtime / 'lib/wine/x86_64-unix/win32u.so'
-            assert any(Path(path).samefile(expected) for path in case['runtime_maps']), case['runtime_maps']
+            case['runtime_maps'] = window_runtime(ready['frame'], env, runtime)
             native(f"target {ready['whole']} {ready['frame']}")
             wait_native(case, 'mapped', lambda state: state['anchor_managed'] and state['frame_managed'])
             native('focus')

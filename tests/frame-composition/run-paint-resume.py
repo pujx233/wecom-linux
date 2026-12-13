@@ -151,29 +151,38 @@ try:
             not before_paint['maximized'] and before_paint['frame_counter'] & 1 and
             all(before_paint[key] == 0 for key in request_keys) and unpainted['paints'] == ready['paints'])
 
-    request('paint')
-    rolled_back, property_ack = wait_for(
-        lambda application, native: (application['rect'] == ready['rect'] and application['maximized'] and
-                                     native['maximized'] and native['max_geometry_pending']),
-        unpainted, host('stats'))
-    snapshot('property_before_geometry', rolled_back, property_ack)
-    require('property_ack_rolls_back_until_paint', rolled_back['rect'] == ready['rect'] and
-            rolled_back['client'] == ready['client'] and rolled_back['maximized'] and
+    painted = request('paint')
+    accepted, property_ack = wait_for(
+        lambda application, native: native['maximized'] and native['max_geometry_pending'],
+        request('dispatch'), host('stats'))
+    snapshot('property_before_geometry', accepted, property_ack)
+    # The property alone is not a request to resize back to the last normal allocation.
+    require('property_ack_preserves_maximum', accepted['rect'] == accepted['client'] == maximum_rect and
+            accepted['maximized'] and accepted['paints'] == painted['paints'] and
+            all(accepted[key] == unpainted[key] for key in callback_keys) and
             property_ack['rect'] == normal['rect'] and property_ack['maximized'] and
-            property_ack['max_geometry_pending'] and property_ack['frame_counter'] & 1 and
+            property_ack['max_geometry_pending'] and not property_ack['frame_counter'] & 1 and
             [property_ack[key] for key in request_keys] == [1, 1, 0])
 
+    # Give the application a real second paint, independent of the stale host geometry.
+    host('intermediate-geometry')
+    pending, intermediate = wait_for(
+        lambda application, native: application['rect'] == native['rect'] == [0, 0, 1592, 952],
+        request('dispatch'), host('stats'))
+    snapshot('intermediate_geometry', pending, intermediate)
+    require('application_layout_pending', pending['rect'] == pending['client'] == [0, 0, 1592, 952] and
+            pending['maximized'] and pending['paints'] == accepted['paints'])
     host('max-geometry')
     blocked, geometry_ack = wait_for(lambda application, native: native['geometry_ping_ack'],
                                      request('dispatch'), host('stats'))
     snapshot('geometry_waiting_for_paint', blocked, geometry_ack)
-    require('host_geometry_received_while_paint_pending', blocked['rect'] == ready['rect'] and
-            blocked['client'] == ready['client'] and blocked['maximized'] and
+    require('host_geometry_received_while_paint_pending', blocked['rect'] == pending['rect'] and
+            blocked['client'] == pending['client'] and blocked['maximized'] and
             geometry_ack['rect'] == maximum_rect and geometry_ack['maximized'] and
             not geometry_ack['max_geometry_pending'] and geometry_ack['geometry_ping_ack'] and
             geometry_ack['frame_counter'] & 1 and
-            blocked['paints'] == rolled_back['paints'] and
-            all(blocked[key] == rolled_back[key] for key in callback_keys))
+            blocked['paints'] == pending['paints'] and
+            all(blocked[key] == pending[key] for key in callback_keys))
 
     request('paint')
     resumed, after_resume = wait_for(maximum_ready, blocked, geometry_ack)

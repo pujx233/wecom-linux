@@ -45,7 +45,12 @@ args.core = (args.core or runtime / 'lib/wine/x86_64-unix/win32u.so').resolve()
 args.driver = (args.driver or runtime / 'lib/wine/x86_64-unix/winex11.so').resolve()
 header = (args.source / 'include/ntuser.h').read_text()
 internal = header.split('enum wine_internal_message')[1].split('};')[0]
-assert internal.split('WM_WINE_IME_UPDATE')[0].count('WM_WINE_') == 16, 'Update the fixture message code'
+# Private messages follow the selected Wine tree. Reject explicit renumbering inside the sequence.
+before, marker, _ = internal.partition('WM_WINE_IME_UPDATE')
+assert marker and before.count('=') == 1 and 'WM_WINE_DESTROYWINDOW = 0x80000000' in before
+ime_update = 0x80000000 + before.count('WM_WINE_')
+fixture = (ROOT / 'ime-position/ime-update.h').read_text()
+assert f'#define WM_IME_UPDATE_TEST {ime_update:#x}u' in fixture, 'Update the fixture message code'
 assert 'NtUserImeDriverCall       = 0x0305' in header
 assert 'WINE_IME_TO_ASCII_EX,\n    WINE_IME_POST_UPDATE' in header
 overlay = qa / 'wine'
