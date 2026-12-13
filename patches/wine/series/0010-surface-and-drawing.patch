@@ -56,7 +56,7 @@ index 5b6ec69084eb..bfe17ab6f055 100644
              leftx, topy, attributes);
          topright = sample_bitmap_pixel(src_rect, bits, width, height,
 diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
-index 0aa02b3c94a8..503d80e3ad8a 100644
+index 0aa02b3c94a8..5ec009e5647b 100644
 --- a/dlls/win32u/dce.c
 +++ b/dlls/win32u/dce.c
 @@ -33,6 +33,7 @@
@@ -210,9 +210,20 @@ index 0aa02b3c94a8..503d80e3ad8a 100644
  /***********************************************************************
   *           move_window_bits_surface
   *
-@@ -1719,10 +1778,64 @@ void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct window
-                                     0, old_surface->rect.bottom - old_surface->rect.top,
-                                     bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
+@@ -1714,15 +1773,71 @@ void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct window
+ 
+     window_surface_lock( old_surface );
+     bits = window_surface_get_color( old_surface, info );
+-    NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+-                                    src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
+-                                    0, old_surface->rect.bottom - old_surface->rect.top,
+-                                    bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
++    /* SetDIBitsToDevice maps only the origin. A direct drawable also needs the
++     * destination extent transformed from window units to device pixels. */
++    NtGdiStretchDIBitsInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                                src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
++                                src.right - src.left, src.bottom - src.top, bits, info, DIB_RGB_COLORS,
++                                SRCCOPY, 0, 0, NULL );
      window_surface_unlock( old_surface );
 -    NtUserReleaseDC( hwnd, hdc );
 +    release_dc( hwnd, hdc, TRUE, DC_RELEASE_DISCARD );
@@ -276,7 +287,7 @@ index 0aa02b3c94a8..503d80e3ad8a 100644
  /***********************************************************************
   *           NtUserBeginPaint (win32u.@)
   */
-@@ -1734,9 +1847,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+@@ -1734,9 +1849,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
      RECT rect;
      UINT flags = UPDATE_NONCLIENT | UPDATE_ERASE | UPDATE_PAINT | UPDATE_INTERNALPAINT | UPDATE_NOCHILDREN;
  
@@ -294,7 +305,7 @@ index 0aa02b3c94a8..503d80e3ad8a 100644
  
      erase = send_erase( hwnd, flags, hrgn, &rect, &hdc );
  
-@@ -1744,12 +1864,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+@@ -1744,12 +1866,16 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
  
      if (!ps)
      {
@@ -312,7 +323,7 @@ index 0aa02b3c94a8..503d80e3ad8a 100644
      return hdc;
  }
  
-@@ -1758,10 +1882,18 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
+@@ -1758,10 +1884,18 @@ HDC WINAPI NtUserBeginPaint( HWND hwnd, PAINTSTRUCT *ps )
   */
  BOOL WINAPI NtUserEndPaint( HWND hwnd, const PAINTSTRUCT *ps )
  {
@@ -333,7 +344,7 @@ index 0aa02b3c94a8..503d80e3ad8a 100644
      return TRUE;
  }
  
-@@ -1879,6 +2011,8 @@ BOOL WINAPI NtUserRedrawWindow( HWND hwnd, const RECT *rect, HRGN hrgn, UINT fla
+@@ -1879,6 +2013,8 @@ BOOL WINAPI NtUserRedrawWindow( HWND hwnd, const RECT *rect, HRGN hrgn, UINT fla
  
      if (flags & RDW_UPDATENOW) update_now( hwnd, flags );
      else if (flags & RDW_ERASENOW) erase_now( hwnd, flags );
@@ -495,7 +506,7 @@ index 10ccb6e1413c..c0dae787087c 100644
  /* driver.c */
  extern const struct gdi_dc_funcs null_driver;
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 1f910400893d..a60aa1eedfe0 100644
+index 1f910400893d..c407bd17a967 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
 @@ -24,6 +24,7 @@
@@ -514,7 +525,29 @@ index 1f910400893d..a60aa1eedfe0 100644
  
  
  #define DST 0   /* Destination drawable */
-@@ -1589,6 +1591,7 @@ struct x11drv_window_surface
+@@ -1367,6 +1369,13 @@ DWORD X11DRV_GetImage( PHYSDEV dev, BITMAPINFO *info,
+     src->y -= y;
+     OffsetRect( &src->visrect, -x, -y );
+ 
++    /* Desktop capture can wait for portal consent. Never hold the X error handler across that wait. */
++    if (physdev->drawable == DefaultRootWindow( gdi_display ) && format->bits_per_pixel == 32 &&
++        get_desktop_image( &vis, physdev->dc_rect.left + x, physdev->dc_rect.top + y, width, height, &image ))
++    {
++        if (!image) return ERROR_CANCELLED;
++        goto copy;
++    }
+     X11DRV_expect_error( gdi_display, XGetImage_handler, NULL );
+     image = XGetImage( gdi_display, physdev->drawable,
+                        physdev->dc_rect.left + x, physdev->dc_rect.top + y,
+@@ -1387,6 +1396,7 @@ DWORD X11DRV_GetImage( PHYSDEV dev, BITMAPINFO *info,
+ 
+     if (!image) return ERROR_OUTOFMEMORY;
+ 
++copy:
+     info->bmiHeader.biWidth     = width;
+     info->bmiHeader.biHeight    = -height;
+     info->bmiHeader.biSizeImage = height * image->bytes_per_line;
+@@ -1589,6 +1599,7 @@ struct x11drv_window_surface
      GC                    gc;
      struct x11drv_image  *image;
      BOOL                  byteswap;
@@ -522,7 +555,7 @@ index 1f910400893d..a60aa1eedfe0 100644
  };
  
  static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
-@@ -1798,6 +1801,10 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -1798,6 +1809,10 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      const unsigned char *src = color_bits;
      unsigned char *dst = (unsigned char *)ximage->data;
  
@@ -533,7 +566,7 @@ index 1f910400893d..a60aa1eedfe0 100644
      if (alpha_bits == -1)
      {
          if (alpha_mask || color_info->bmiHeader.biBitCount != 32) alpha_bits = 0;
-@@ -1832,19 +1839,32 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -1832,19 +1847,32 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      if (shape_changed)
      {
  #ifdef HAVE_LIBXSHAPE
@@ -572,7 +605,7 @@ index 1f910400893d..a60aa1eedfe0 100644
  #endif /* HAVE_LIBXSHAPE */
      }
  
-@@ -1854,6 +1874,9 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -1854,6 +1882,9 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
                     dirty->right - dirty->left, dirty->bottom - dirty->top );
  
      XFlush( gdi_display );
@@ -582,7 +615,7 @@ index 1f910400893d..a60aa1eedfe0 100644
  
      return TRUE;
  }
-@@ -1954,21 +1977,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+@@ -1954,21 +1985,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
  
  static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
  {
@@ -633,7 +666,7 @@ index 1f910400893d..a60aa1eedfe0 100644
  
      TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
  
-@@ -1992,9 +2043,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -1992,9 +2051,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
          *surface = NULL;  /* indicate that we want to draw directly to the window */
          goto done; /* draw directly to the window */
      }
@@ -673,6 +706,151 @@ index 1f910400893d..a60aa1eedfe0 100644
  
  done:
      release_win_data( data );
+diff --git a/dlls/winex11.drv/desktop_capture.c b/dlls/winex11.drv/desktop_capture.c
+new file mode 100644
+index 000000000000..0d2cc3e378f6
+--- /dev/null
++++ b/dlls/winex11.drv/desktop_capture.c
+@@ -0,0 +1,139 @@
++/*
++ * XWayland desktop reads through a private portal client.
++ * Distributed under the GNU Lesser General Public License version 2.1 or later.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++#include <errno.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdint.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include "x11drv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
++
++static void *wait_for_capture( void *arg )
++{
++    pid_t pid = (intptr_t)arg;
++    while (waitpid( pid, NULL, 0 ) == -1 && errno == EINTR) {}
++    return NULL;
++}
++
++/* Keep GLib and GStreamer outside Wine's process and signal handlers. The socket belongs only
++ * to the GDI reader and the helper. A closed socket ends the helper and its portal session. */
++static int start_capture( const char *script )
++{
++    pthread_t thread;
++    pid_t pid;
++    char python[] = "/usr/bin/python3", isolated[] = "-I", no_cache[] = "-B";
++    char *argv[] = {python, isolated, no_cache, (char *)script, NULL};
++    posix_spawn_file_actions_t actions;
++    int pair[2], ret;
++    struct timeval timeout = { 45, 0 };
++
++    if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair )) return -1;
++    if (setsockopt( pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout) )) goto failed;
++    if (posix_spawn_file_actions_init( &actions )) goto failed;
++    ret = posix_spawn_file_actions_adddup2( &actions, pair[1], STDIN_FILENO );
++    if (!ret) ret = posix_spawn_file_actions_addclosefrom_np( &actions, 3 );
++    if (!ret) ret = posix_spawn( &pid, argv[0], &actions, NULL, argv, environ );
++    posix_spawn_file_actions_destroy( &actions );
++    if (ret)
++    {
++        WARN( "Failed to start portal helper: %d\n", ret );
++        goto failed;
++    }
++    /* EOF and process exit are independent. Reap even if the reader never asks for another frame. */
++    if (pthread_create( &thread, NULL, wait_for_capture, (void *)(intptr_t)pid ))
++    {
++        kill( pid, SIGKILL );
++        wait_for_capture( (void *)(intptr_t)pid );
++        goto failed;
++    }
++    pthread_detach( thread );
++    close( pair[1] );
++    return pair[0];
++
++failed:
++    close( pair[0] );
++    close( pair[1] );
++    return -1;
++}
++
++static BOOL receive_bytes( int fd, char *dst, size_t len )
++{
++    while (len)
++    {
++        ssize_t count = recv( fd, dst, len, 0 );
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) return FALSE;
++        dst += count;
++        len -= count;
++    }
++    return TRUE;
++}
++
++static BOOL read_desktop( const char *script, XImage *image, int x, int y )
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static int fd = -1;
++    int32_t request[] = {x, y, image->width, image->height};
++    char ready;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &mutex );
++    if (fd == -1 && (fd = start_capture( script )) == -1) goto done;
++    if (send( fd, request, sizeof(request), MSG_NOSIGNAL ) != sizeof(request) ||
++        !receive_bytes( fd, &ready, 1 )) goto closed;
++    if (!ready) goto done;
++    if (!receive_bytes( fd, image->data, (size_t)image->bytes_per_line * image->height )) goto closed;
++    ret = TRUE;
++    goto done;
++
++closed:
++    close( fd );
++    fd = -1;
++done:
++    pthread_mutex_unlock( &mutex );
++    return ret;
++}
++
++/* FALSE leaves the normal X11 path untouched. TRUE with no image means capture was cancelled. */
++BOOL get_desktop_image( const XVisualInfo *vis, int x, int y, UINT width, UINT height, XImage **out )
++{
++    const char *script = getenv( "WINE_X11_SCREENCAST" );
++    unsigned long generation;
++    long indices[4];
++    POINT origin;
++    RECT rect;
++    XImage *image;
++
++    if (!script || !*script || !width || !height || vis->red_mask != 0xff0000 || vis->green_mask != 0xff00 ||
++        vis->blue_mask != 0xff || ImageByteOrder( gdi_display ) != LSBFirst) return FALSE;
++
++    /* GetPixel, client windows and offscreen pixmaps are not desktop capture requests. */
++    origin = root_to_virtual_screen( x, y );
++    SetRect( &rect, origin.x, origin.y, origin.x + width, origin.y + height );
++    if (!xinerama_get_fullscreen_monitors( &rect, &generation, indices, NULL )) return FALSE;
++    TRACE( "Portal read %dx%d at %d,%d\n", width, height, x, y );
++    *out = NULL;
++    if (width > 16384 || height > 16384 || width * height > 64 * 1024 * 1024) return TRUE;
++    image = XCreateImage( gdi_display, vis->visual, vis->depth, ZPixmap, 0, NULL, width, height, 32, 0 );
++    if (!image) return TRUE;
++    if (image->bytes_per_line != width * 4 || !(image->data = malloc( (size_t)image->bytes_per_line * height )) ||
++        !read_desktop( script, image, x, y ))
++    {
++        XDestroyImage( image );
++        return TRUE;
++    }
++    *out = image;
++    return TRUE;
++}
 diff --git a/dlls/winex11.drv/frame.c b/dlls/winex11.drv/frame.c
 new file mode 100644
 index 000000000000..65a907892c64
@@ -776,7 +954,7 @@ index 000000000000..65a907892c64
 +#endif
 +}
 diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
-index d79d000fbdc1..dcac590787b4 100644
+index d79d000fbdc1..786bf87762d7 100644
 --- a/dlls/winex11.drv/init.c
 +++ b/dlls/winex11.drv/init.c
 @@ -228,7 +228,21 @@ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
@@ -810,7 +988,42 @@ index d79d000fbdc1..dcac590787b4 100644
      NtGdiExtEscape( hdc, NULL, 0, X11DRV_ESCAPE, sizeof(escape), (LPSTR)&escape, 0, NULL );
  }
  
-@@ -354,7 +369,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+@@ -287,10 +302,11 @@ static void x11drv_client_surface_detach( struct client_surface *client )
+     }
+ }
+ 
+-static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surface *surface )
++static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surface *surface, BOOL presented )
+ {
+     RECT rect = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     XWindowChanges changes = surface->changes;
++    DWORD process;
+     int mask = 0;
+ 
+     changes.x = rect.left;
+@@ -304,10 +320,21 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
+     if (changes.height != surface->changes.height) mask |= CWHeight;
+     if (!mask) return;
+ 
++    /* A foreign child has no local WM_SIZE. SwapBuffers can discover a resize
++     * after GL has drawn into the old allocation. Keep its drawable until the
++     * completed frame has been copied to the new destination. */
++    if (!presented && surface->hdc_src && !surface->client.layered && hwnd != surface->client.toplevel &&
++        NtUserGetWindowThread( hwnd, &process ) && process != GetCurrentProcessId()) return;
++
+     surface->changes = changes;
+     TRACE( "client window %p/%lx, requesting position %d,%d size %d,%d mask %#x\n", hwnd,
+            surface->window, changes.x, changes.y, changes.width, changes.height, mask );
+     XConfigureWindow( gdi_display, surface->window, mask, &changes );
++    if (surface->hdc_src && (mask & (CWWidth | CWHeight)))
++    {
++        SetRect( &rect, 0, 0, changes.width, changes.height );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, IncludeInferiors );
++    }
+ }
+ 
+ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
+@@ -354,7 +381,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
          OffsetRect( &rect, -rect.left, -rect.top );
          surface->hdc_dst = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
          surface->hdc_src = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
@@ -819,10 +1032,21 @@ index d79d000fbdc1..dcac590787b4 100644
  
  #ifdef SONAME_LIBXCOMPOSITE
          if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
-@@ -383,11 +398,17 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+@@ -374,7 +401,7 @@ static void x11drv_client_surface_update( struct client_surface *client )
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+     HWND hwnd = client->hwnd;
+ 
+-    client_surface_update_geometry( hwnd, surface );
++    client_surface_update_geometry( hwnd, surface, FALSE );
+     client_surface_update_offscreen( hwnd, surface );
+ }
+ 
+@@ -382,27 +409,31 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+ {
      struct x11drv_client_surface *surface = impl_from_client_surface( client );
      HWND hwnd = client->hwnd, toplevel = client->toplevel;
-     RECT rect_dst = client->monitor_rect, rect_src, rect;
+-    RECT rect_dst = client->monitor_rect, rect_src, rect;
++    RECT rect_dst = client->monitor_rect, rect;
 +    XVisualInfo visual;
      Drawable window;
      HRGN region;
@@ -837,8 +1061,11 @@ index d79d000fbdc1..dcac590787b4 100644
  
      /* if window is exclusive fullscreen, ignore the window region clipping rules */
      if (hwnd == toplevel && NtUserGetPresentRect( toplevel, &rect, -1 /* raw dpi */ )) region = 0;
-@@ -397,8 +418,6 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
-     TRACE( "hwnd %p %s to toplevel %p %s region %p\n", hwnd, wine_dbgstr_rect(&rect_src),
+     else region = get_dc_monitor_region( hwnd, hdc );
+ 
+-    rect_src = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+-    TRACE( "hwnd %p %s to toplevel %p %s region %p\n", hwnd, wine_dbgstr_rect(&rect_src),
++    TRACE( "hwnd %p %dx%d to toplevel %p %s region %p\n", hwnd, surface->changes.width, surface->changes.height,
             toplevel, wine_dbgstr_rect(&rect_dst), region );
  
 -    if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
@@ -846,7 +1073,13 @@ index d79d000fbdc1..dcac590787b4 100644
      NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
  
      NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
-@@ -443,6 +462,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
+-                     surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
++                     surface->hdc_src, 0, 0, surface->changes.width, surface->changes.height, SRCCOPY, 0 );
++    client_surface_update_geometry( hwnd, surface, TRUE );
+     XFlush( gdi_display );
+ 
+     if (region) NtGdiDeleteObjectApp( region );
+@@ -443,6 +474,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
  
      if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
      surface->colormap = colormap;
@@ -854,7 +1087,7 @@ index d79d000fbdc1..dcac590787b4 100644
      rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
      if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
  
-@@ -623,11 +643,14 @@ static const struct user_driver_funcs x11drv_funcs =
+@@ -623,11 +655,14 @@ static const struct user_driver_funcs x11drv_funcs =
      .pVkKeyScanEx = X11DRV_VkKeyScanEx,
      .pNotifyIMEStatus = X11DRV_NotifyIMEStatus,
      .pSetIMECompositionRect = X11DRV_SetIMECompositionRect,

@@ -127,6 +127,32 @@ index 88b53b21665b..aeab04f425b8 100644
          }
          RegCloseKey( props_key );
      }
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 49e05cd207e7..60688f028870 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -39,6 +39,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+ HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
+ {
+     RTL_OSVERSIONINFOEXW version;
++    WCHAR name[MAX_PATH];
++    DWORD len;
+ 
+     TRACE("%p\n", enabled);
+ 
+@@ -46,6 +48,12 @@ HRESULT WINAPI DwmIsCompositionEnabled(BOOL *enabled)
+         return E_INVALIDARG;
+ 
+     *enabled = FALSE;
++    /* DWM thumbnails are not implemented. Let the selected application use
++     * its own non-composited preview without changing the OS version. */
++    len = GetEnvironmentVariableW( L"WINE_DWM_DISABLE_COMPOSITION_EXE", name, ARRAY_SIZE(name) );
++    if (len && len < ARRAY_SIZE(name) && GetModuleHandleW( name ) == GetModuleHandleW( NULL ))
++        return S_OK;
++
+     version.dwOSVersionInfoSize = sizeof(version);
+     if (!RtlGetVersion(&version))
+         *enabled = (version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3));
 diff --git a/dlls/mountmgr.sys/dbus.c b/dlls/mountmgr.sys/dbus.c
 index 7d0f542c9756..f04838d6bacf 100644
 --- a/dlls/mountmgr.sys/dbus.c

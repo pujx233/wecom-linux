@@ -62,7 +62,7 @@ def digest_runtime(root):
 
 
 def digest_launcher(files):
-    names = (*LAUNCHER_FILES, 'application-version', 'wine-version', 'wine-prefix-files.json')
+    names = (*LAUNCHER_FILES, 'application-version', 'wine-version', 'wine-runtime-id', 'wine-prefix-files.json')
     paths = [files / name for name in names]
     compat = files / 'template/wecom-compat'
     paths.extend(p for p in compat.rglob('*') if p.is_file() and '__pycache__' not in p.parts)
@@ -319,6 +319,7 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
         (files / name).chmod(0o755)
     (files / 'application-version').write_text(spec['wecom_version'] + ' ' + spec['package_version'] + '\n')
     (files / 'wine-version').write_text(spec['wine_version'] + '\n')
+    (files / 'wine-runtime-id').write_text(runtime_sha256 + '\n')
     (template / '.wecom-application').write_text(spec['package_version'] + '\n')
     doc = args.stage / 'usr/share/doc/com.qq.wecom.spark'
     doc.mkdir(parents=True)
@@ -330,7 +331,7 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
     overlay(repo / 'patches/wine/Dockerfile', doc / 'Dockerfile')
     changelog = (repo / 'CHANGELOG.md').read_text().replace('](docs/', '](adapter/docs/')
     (doc / 'CHANGELOG.md').write_text(changelog)
-    for name in ('design-notes.md', 'window-management-refactor.md', 'issue-review.md', 'wine11.20-validation.md'):
+    for name in ('design-notes.md', 'window-management-refactor.md', 'issue-review.md', 'wine-validation.md'):
         (doc / name).write_text((repo / 'docs' / name).read_text().replace('](../', '](adapter/'))
     (doc / bundle['patch_filename']).write_bytes(wine_patch)
     overlay(repo / 'packaging/release.json', doc / 'release.json')
@@ -406,6 +407,7 @@ Recommends: xwayland, python3-gi, fonts-noto-cjk, libgl1, libegl1, libvulkan1, l
  libglib2.0-0t64 (>= 2.80) | libglib2.0-0 (>= 2.80),
  libgstreamer1.0-0 (>= 1.14), libgstreamer-plugins-base1.0-0 (>= 1.18),
  gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav,
+ gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire,
  libavformat62, libavcodec62, libavutil60
 Suggests: libsane1, libgphoto2-6, libgphoto2-port12, libpcsclite1,
  libpcap0.8t64 | libpcap0.8, ocl-icd-libopencl1 | libopencl1,

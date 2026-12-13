@@ -39,7 +39,7 @@ index b31156503022..084fa566a924 100644
  
  		actctx.cbSize = sizeof(actctx);
 diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
-index d8c64a2d802d..3edd59149556 100644
+index d8c64a2d802d..bd396df325d1 100644
 --- a/dlls/comdlg32/itemdlg.c
 +++ b/dlls/comdlg32/itemdlg.c
 @@ -19,8 +19,11 @@
@@ -240,7 +240,7 @@ index d8c64a2d802d..3edd59149556 100644
      case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
      case IDC_NAVUP:           return on_browse_up(This);
      default:                  TRACE("Unknown command.\n");
-@@ -2524,13 +2571,346 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
+@@ -2524,13 +2571,379 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
      return ref;
  }
  
@@ -389,51 +389,104 @@ index d8c64a2d802d..3edd59149556 100644
 +/* The portal owns navigation. COM notifications describe the committed selection;
 + * OnFileOk/OnFolderChanging can reject it and request another native selection.
 + * Win32 custom controls and options without a portal equivalent use the Wine UI. */
-+static HRESULT show_native_dialog(FileDialogImpl *This, HWND owner, BOOL *use_shell_dialog)
++static BOOL native_dialog_supported(FileDialogImpl *This)
 +{
 +    DWORD supported = FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-+    struct native_dialog_params params = {0};
-+    struct native_dialog_result result;
-+    char enabled[2], *title, *label, *name = NULL, *filters = NULL, *folder = NULL, *paths = NULL, *out;
-+    WCHAR *folder_path = NULL, default_title[64];
-+    IShellItem *initial_folder;
-+    HANDLE thread;
-+    MSG msg;
-+    DWORD status, size = 0, len, quit_code = 0;
-+    HRESULT hr = E_NOTIMPL;
-+    unsigned int i;
-+    BOOL disabled = owner && IsWindowEnabled(owner), quit = FALSE;
-+    ULONG_PTR actctx_cookie = 0;
++    char enabled[2];
 +
-+    *use_shell_dialog = TRUE;
 +    if (This->dlg_type == ITEMDLG_TYPE_OPEN) supported |= FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST;
 +    else supported |= FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN;
 +    if (!GetEnvironmentVariableA("WINE_NATIVE_FILE_DIALOGS", enabled, sizeof(enabled)) || enabled[0] != '1' ||
-+        !__wine_unixlib_handle || This->options & ~supported || !list_empty(&This->cctrls) ||
-+        This->dlg_hwnd) return E_NOTIMPL;
++        !__wine_unixlib_handle || This->options & ~supported || !list_empty(&This->cctrls) || This->dlg_hwnd)
++        return FALSE;
 +    if (This->dlg_type == ITEMDLG_TYPE_OPEN && !(This->options & (FOS_FILEMUSTEXIST | FOS_PICKFOLDERS)))
-+        return E_NOTIMPL;
++        return FALSE;
++    return TRUE;
++}
++
++static char *native_dialog_filters(FileDialogImpl *This)
++{
++    DWORD size = 0, len;
++    char *filters, *out;
++    unsigned int i;
++
++    for (i = 0; i < This->filterspec_count; i++)
++    {
++        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
++        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
++    }
++    if (!size || !(filters = malloc(size))) return NULL;
++
++    out = filters;
++    for (i = 0; i < This->filterspec_count; i++)
++    {
++        len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
++        WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, out, len, NULL, NULL);
++        out += len;
++        len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
++        WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, out, len, NULL, NULL);
++        out += len;
++    }
++    return filters;
++}
++
++static DWORD wait_for_native_dialog(HANDLE thread, struct native_dialog_params *params, MSG *quit)
++{
++    DWORD status;
++    MSG msg;
++
++    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
++    {
++        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                /* Repost only after the worker has stopped using the dialog parameters. */
++                *quit = msg;
++                InterlockedExchange(&params->cancelled, 1);
++            }
++            else
++            {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++    }
++    GetExitCodeThread(thread, &status);
++    return status;
++}
++
++/* The Unix side frees the result even when the caller discards it. */
++static void take_native_dialog_result(struct native_dialog_params *params, char *paths)
++{
++    struct native_dialog_result result = {params->result, (UINT_PTR)paths};
++
++    WINE_UNIX_CALL(native_dialog_get_result, &result);
++    params->result = 0;
++}
++
++static HRESULT show_native_dialog(FileDialogImpl *This, HWND owner, BOOL *use_shell_dialog)
++{
++    struct native_dialog_params params = {0};
++    char *title, *label, *name = NULL, *filters, *folder = NULL, *paths;
++    WCHAR *folder_path = NULL, default_title[64];
++    IShellItem *initial_folder;
++    HANDLE thread;
++    MSG quit = {0};
++    DWORD status;
++    HRESULT hr = E_NOTIMPL;
++    BOOL disabled = owner && IsWindowEnabled(owner);
++    ULONG_PTR actctx_cookie = 0;
++
++    *use_shell_dialog = TRUE;
++    if (!native_dialog_supported(This)) return E_NOTIMPL;
 +
 +    *use_shell_dialog = FALSE;
 +    LoadStringW(COMDLG32_hInstance, This->dlg_type == ITEMDLG_TYPE_SAVE ? IDS_SAVE_AS : IDS_OPEN_FILE,
 +                default_title, ARRAY_SIZE(default_title));
 +    title = native_utf8(This->custom_title ? This->custom_title : default_title);
 +    label = native_utf8(This->custom_okbutton);
-+    for (i = 0; i < This->filterspec_count; i++)
-+    {
-+        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
-+        size += WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
-+    }
-+    if (size && (filters = out = malloc(size)))
-+        for (i = 0; i < This->filterspec_count; i++)
-+        {
-+            len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, NULL, 0, NULL, NULL);
-+            WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszName, -1, out, len, NULL, NULL);
-+            out += len;
-+            len = WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, NULL, 0, NULL, NULL);
-+            WideCharToMultiByte(CP_UTF8, 0, This->filterspecs[i].pszSpec, -1, out, len, NULL, NULL);
-+            out += len;
-+        }
++    filters = native_dialog_filters(This);
 +    if (!title || (This->filterspec_count && !filters) || (This->custom_okbutton && !label))
 +    { hr = E_OUTOFMEMORY; goto done; }
 +    params.title = (UINT_PTR)title;
@@ -491,18 +544,7 @@ index d8c64a2d802d..3edd59149556 100644
 +        params.folder = (UINT_PTR)folder;
 +        thread = CreateThread(NULL, 0, native_dialog_thread, &params, 0, NULL);
 +        if (!thread) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
-+        while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
-+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
-+            {
-+                if (msg.message == WM_QUIT)
-+                {
-+                    quit = TRUE;
-+                    quit_code = msg.wParam;
-+                    InterlockedExchange(&params.cancelled, 1);
-+                }
-+                else { TranslateMessage(&msg); DispatchMessageW(&msg); }
-+            }
-+        GetExitCodeThread(thread, &status);
++        status = wait_for_native_dialog(thread, &params, &quit);
 +        CloseHandle(thread);
 +        HeapFree(GetProcessHeap(), 0, folder);
 +        folder = NULL;
@@ -515,10 +557,7 @@ index d8c64a2d802d..3edd59149556 100644
 +            break;
 +        }
 +        paths = malloc(params.result_size);
-+        result.result = params.result;
-+        result.buffer = (UINT_PTR)paths;
-+        WINE_UNIX_CALL(native_dialog_get_result, &result);
-+        params.result = 0;
++        take_native_dialog_result(&params, paths);
 +        if (!paths) { hr = E_OUTOFMEMORY; break; }
 +        if (This->filetypeindex != params.filter_index)
 +        {
@@ -527,7 +566,6 @@ index d8c64a2d802d..3edd59149556 100644
 +        }
 +        hr = native_dialog_selection(This, paths);
 +        free(paths);
-+        paths = NULL;
 +    } while (hr == S_FALSE && !params.cancelled && !This->native_requires_view);
 +native_done:
 +    if (params.cancelled)
@@ -549,15 +587,10 @@ index d8c64a2d802d..3edd59149556 100644
 +    if (actctx_cookie) DeactivateActCtx(0, actctx_cookie);
 +    if (This->user_actctx != INVALID_HANDLE_VALUE) ReleaseActCtx(This->user_actctx);
 +    This->user_actctx = INVALID_HANDLE_VALUE;
-+    if (quit) PostQuitMessage(quit_code);
++    if (quit.message == WM_QUIT) PostQuitMessage(quit.wParam);
 +done:
 +    HeapFree(GetProcessHeap(), 0, folder);
-+    if (params.result)
-+    {
-+        result.result = params.result;
-+        result.buffer = 0;
-+        WINE_UNIX_CALL(native_dialog_get_result, &result);
-+    }
++    if (params.result) take_native_dialog_result(&params, NULL);
 +    free(title);
 +    free(label);
 +    free(name);
@@ -587,7 +620,7 @@ index d8c64a2d802d..3edd59149556 100644
      return create_dialog(This, hwndOwner);
  }
  
-@@ -2678,7 +3058,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
+@@ -2678,7 +3091,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
          return E_INVALIDARG;
      }
  
@@ -596,7 +629,7 @@ index d8c64a2d802d..3edd59149556 100644
      {
          WCHAR buf[30];
          LoadStringW(COMDLG32_hInstance, IDS_SELECT_FOLDER, buf, ARRAY_SIZE(buf));
-@@ -2722,13 +3102,13 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
+@@ -2722,13 +3135,13 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
  {
      FileDialogImpl *This = impl_from_IFileDialog2(iface);
      TRACE("%p (%p)\n", This, psi);
@@ -617,7 +650,7 @@ index d8c64a2d802d..3edd59149556 100644
  
      return S_OK;
  }
-@@ -2760,23 +3140,85 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
+@@ -2760,23 +3173,85 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
      return E_FAIL;
  }
  
@@ -709,7 +742,7 @@ index d8c64a2d802d..3edd59149556 100644
  }
  
  static HRESULT WINAPI IFileDialog2_fnSetFileName(IFileDialog2 *iface, LPCWSTR pszName)
-@@ -2891,7 +3333,12 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
+@@ -2891,7 +3366,12 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
      FileDialogImpl *This = impl_from_IFileDialog2(iface);
      TRACE("%p (0x%08lx)\n", This, hr);
  
@@ -723,7 +756,7 @@ index d8c64a2d802d..3edd59149556 100644
          EndDialog(This->dlg_hwnd, hr);
  
      return S_OK;
-@@ -3166,14 +3613,7 @@ static HRESULT WINAPI IFileOpenDialog_fnGetSelectedItems(IFileOpenDialog *iface,
+@@ -3166,14 +3646,7 @@ static HRESULT WINAPI IFileOpenDialog_fnGetSelectedItems(IFileOpenDialog *iface,
      FileDialogImpl *This = impl_from_IFileOpenDialog(iface);
      TRACE("%p (%p)\n", This, ppsai);
  
@@ -739,7 +772,7 @@ index d8c64a2d802d..3edd59149556 100644
  }
  
  static const IFileOpenDialogVtbl vt_IFileOpenDialog = {
-@@ -3531,6 +3971,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
+@@ -3531,6 +4004,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
      HRESULT hr;
      TRACE("%p (%p)\n", This, pidlFolder);
  
@@ -747,7 +780,7 @@ index d8c64a2d802d..3edd59149556 100644
      if(This->psi_folder)
          IShellItem_Release(This->psi_folder);
  
-@@ -3603,6 +4044,12 @@ static HRESULT WINAPI IServiceProvider_fnQueryService(IServiceProvider *iface,
+@@ -3603,6 +4077,12 @@ static HRESULT WINAPI IServiceProvider_fnQueryService(IServiceProvider *iface,
      TRACE("%p (%s, %s, %p)\n", This, debugstr_guid(guidService), debugstr_guid(riid), ppv);
  
      *ppv = NULL;
@@ -760,7 +793,7 @@ index d8c64a2d802d..3edd59149556 100644
      if(IsEqualGUID(guidService, &SID_STopLevelBrowser) && This->peb)
          hr = IExplorerBrowser_QueryInterface(This->peb, riid, ppv);
      else if(IsEqualGUID(guidService, &SID_SExplorerBrowserFrame))
-@@ -3681,6 +4128,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
+@@ -3681,6 +4161,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
      switch(uChange)
      {
      case CDBOSC_SELCHANGE:
@@ -768,7 +801,7 @@ index d8c64a2d802d..3edd59149556 100644
          if(This->psia_selection)
          {
              IShellItemArray_Release(This->psia_selection);
-@@ -3718,7 +4166,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+@@ -3718,7 +4199,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
      ULONG attr;
      TRACE("%p (%p, %p)\n", This, shv, pidl);
  
@@ -777,7 +810,7 @@ index d8c64a2d802d..3edd59149556 100644
          return S_OK;
  
      hr = SHGetIDListFromObject((IUnknown*)shv, &parent_pidl);
-@@ -3742,7 +4190,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+@@ -3742,7 +4223,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
          return S_OK;
      }
  

@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
-index f974ccbeb404..6ab6e68c54d6 100644
+index f974ccbeb404..30326609c048 100644
 --- a/dlls/win32u/message.c
 +++ b/dlls/win32u/message.c
 @@ -40,6 +40,8 @@
@@ -100,9 +100,14 @@ index f974ccbeb404..6ab6e68c54d6 100644
      case WM_WINE_SHOWWINDOW:
          if (is_desktop_window( hwnd )) return 0;
          return NtUserShowWindow( hwnd, wparam );
-@@ -2227,12 +2265,21 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
-         if (!ime_hwnd || ime_hwnd == NtUserGetParent( hwnd )) return 0;
-         return send_message( ime_hwnd, WM_IME_NOTIFY, wparam, lparam );
+@@ -2224,15 +2262,24 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     case WM_WINE_IME_NOTIFY:
+     {
+         HWND ime_hwnd = get_default_ime_window( hwnd );
+-        if (!ime_hwnd || ime_hwnd == NtUserGetParent( hwnd )) return 0;
+-        return send_message( ime_hwnd, WM_IME_NOTIFY, wparam, lparam );
++        if (ime_hwnd && ime_hwnd == NtUserGetParent( hwnd )) ime_hwnd = NULL;
++        return notify_ime_window( hwnd, ime_hwnd, wparam, lparam );
      }
 +    case WM_WINE_IME_UPDATE:
 +        receive_ime_update( hwnd, ULongToHandle(wparam), (const void *)lparam );
@@ -212,25 +217,37 @@ index f974ccbeb404..6ab6e68c54d6 100644
      case WM_WINE_TRACKMOUSEEVENT:
      {
          TRACKMOUSEEVENT info;
-@@ -2633,13 +2736,25 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+@@ -2633,13 +2736,37 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
          HWND orig = msg->hwnd;
  
          msg->hwnd = window_from_point( msg->hwnd, msg->pt, &hittest, TRUE );
 -        if (!msg->hwnd) /* As a heuristic, try the next window if it's the owner of orig */
-+        if (!msg->hwnd && hittest == HTNOWHERE && is_current_thread_window( orig ))
-+        {
++        /* A native frame can extend outside the window region. Its attached
++         * caption can also overlap the resize corners inside that region. */
++        if (is_current_thread_window( orig ) &&
++            ((!msg->hwnd && (hittest == HTNOWHERE || hittest == HTTRANSPARENT)) ||
++             (msg->hwnd == orig && (hittest == HTCLIENT || hittest == HTCAPTION) &&
++              (get_window_long( orig, GWL_STYLE ) & WS_POPUP))))
+         {
+-            HWND next = get_window_relative( orig, GW_HWNDNEXT );
 +            RECT rect = {msg->pt.x, msg->pt.y, msg->pt.x, msg->pt.y};
++            HWND target = orig;
++            WPARAM owner = hittest == HTNOWHERE ? 0 : (WPARAM)&target;
 +            POINT point;
++            int hit;
 +
 +            rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
 +            point.x = rect.left;
 +            point.y = rect.top;
-+            hittest = user_driver->pWindowMessage( orig, WM_WINE_NCHITTEST, 0, (LPARAM)&point );
-+            if (hittest != HTNOWHERE) msg->hwnd = orig;
++            hit = user_driver->pWindowMessage( orig, WM_WINE_NCHITTEST, owner, (LPARAM)&point );
++            if (hit != HTNOWHERE && target)
++            {
++                msg->hwnd = target;
++                hittest = hit;
++            }
 +        }
 +        if (!msg->hwnd && hittest == HTTRANSPARENT)
-         {
--            HWND next = get_window_relative( orig, GW_HWNDNEXT );
++        {
 +            HWND next;
  
 -            if (next && get_window_relative( orig, GW_OWNER ) == next &&
@@ -243,7 +260,7 @@ index f974ccbeb404..6ab6e68c54d6 100644
          }
      }
  
-@@ -2894,6 +3009,15 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+@@ -2894,6 +3021,15 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
      BOOL ret = FALSE;
  
      if (!thread_info->client_info) return FALSE;
@@ -259,7 +276,7 @@ index f974ccbeb404..6ab6e68c54d6 100644
      prev_source = thread_info->client_info->msg_source;
      thread_info->client_info->msg_source.deviceType = msg_data->source.device;
      thread_info->client_info->msg_source.originId   = msg_data->source.origin;
-@@ -2915,7 +3039,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+@@ -2915,7 +3051,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
      else if (msg->message == WM_WINE_CLIPCURSOR)
          process_wine_clipcursor( msg->hwnd, msg->wParam, msg->lParam );
      else if (msg->message == WM_WINE_SETCURSOR)
@@ -270,7 +287,7 @@ index f974ccbeb404..6ab6e68c54d6 100644
      else
          ERR( "unknown message type %x\n", msg->message );
      set_thread_dpi_awareness_context( context );
-@@ -3355,9 +3482,14 @@ static BOOL check_internal_bits( UINT mask )
+@@ -3355,9 +3494,14 @@ static BOOL check_internal_bits( UINT mask )
  
  static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
  {
@@ -286,6 +303,18 @@ index f974ccbeb404..6ab6e68c54d6 100644
  
      if (drained || !check_queue_masks( wake_mask, changed_mask ))
      {
+@@ -4079,6 +4223,11 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+                 toggle_caret( msg->hwnd );
+                 return 0;
+ 
++            case SYSTEM_TIMER_IME_POSITION:
++                if (NtUserKillSystemTimer( msg->hwnd, msg->wParam ))
++                    user_driver->pWindowMessage( msg->hwnd, WM_SYSTIMER, msg->wParam, 0 );
++                return 0;
++
+             case SYSTEM_TIMER_TRACK_MOUSE:
+                 update_mouse_tracking_info( msg->hwnd );
+                 return 0;
 diff --git a/server/queue.c b/server/queue.c
 index 811c0b9cbb4d..ec06589ddbe2 100644
 --- a/server/queue.c

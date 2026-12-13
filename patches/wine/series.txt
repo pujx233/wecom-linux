@@ -10,3 +10,4 @@
 0010-surface-and-drawing.patch
 0011-x11-host-events.patch
 0012-x11-window-management.patch
+0013-process-exit.patch

@@ -27,6 +27,11 @@ wine_bin="$WECOM_WINE_BIN"
 test -x "$wine_bin"
 test -x "$WECOM_WINESERVER"
 wine_env+=(WINESERVER="$WECOM_WINESERVER")
+if [[ "${XDG_SESSION_TYPE:-}" == wayland && -n "${WAYLAND_DISPLAY:-}" && "${WECOM_SCREENCAST:-1}" == 1 ]]; then
+  wine_env+=(WINE_X11_SCREENCAST="$script_dir/screencast.py")
+else
+  wine_env+=(WINE_X11_SCREENCAST=)
+fi
 if [[ "${WECOM_STARTUP_PREPARED:-0}" != 1 ]]; then
   python3 "$script_dir/prepare-startup.py" --prefix "$WECOM_PREFIX" \
     >>"$WECOM_PREFIX/wecom-startup.log" 2>&1

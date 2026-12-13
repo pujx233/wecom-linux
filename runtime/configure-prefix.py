@@ -186,12 +186,18 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
     system_reg = (prefix / 'system.reg').read_text(encoding='utf-8', errors='replace')
     current = registry_dword(user_reg, r'Control Panel\Desktop', 'LogPixels') or None
     override = os.environ.get('WECOM_DPI')
-    manual = current is not None and not override and (previous.get('manual', False) or
-                                                     current != previous.get('dpi', 192))
-    dpi = current if manual else int(override) if override and override != 'auto' else desktop_dpi()
+    # A failed upgrade can leave the registry ahead of the committed application settings.
+    managed = current == previous.get('pending_dpi') or (
+        not previous.get('manual') and current == previous.get('dpi', 192))
+    manual = current is not None and not override and not managed
+    if manual:
+        dpi, dpi_mode = current, 'manual'
+    elif override and override != 'auto':
+        dpi, dpi_mode = int(override), 'WECOM_DPI'
+    else:
+        dpi, dpi_mode = desktop_dpi(), 'desktop'
     if not isinstance(dpi, int) or not 48 <= dpi <= 768:
         raise ValueError('WECOM_DPI must be an integer between 48 and 768, or auto')
-    dpi_mode = 'manual' if manual or override and override != 'auto' else 'desktop'
     track_dpi = int(dpi_mode == 'desktop' and os.environ.get('WECOM_TRACK_DESKTOP_DPI') == '1' and
                     os.environ.get('XDG_SESSION_TYPE') == 'wayland' and
                     'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'))
@@ -200,7 +206,7 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
     font_revision = hashlib.sha256((root / 'application-version').read_bytes() +
                                   b''.join(path.read_bytes() for path in font_configs)).hexdigest()
     fonts = root / 'template/drive_c/windows/Fonts'
-    runtime_revision = (root / 'application-version').read_text().strip()
+    runtime_revision = (root / 'wine-runtime-id').read_text().strip()
     modules = json.loads((root / 'wine-prefix-files.json').read_text())
     replacements = [(prefix / target, root / source) for target, source in modules.items()
                     if previous.get('runtime') != runtime_revision or not (prefix / target).is_file()
@@ -238,7 +244,11 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
         previous.pop('runtime', None)
     if update_fonts:
         previous.pop('fonts', None)
-    if (replacements or update_fonts) and stamp.exists():
+    # Record intent before importing LogPixels. Only an exact match can resume automatic tracking.
+    changing_dpi = current != dpi
+    if changing_dpi:
+        previous['pending_dpi'] = dpi
+    if changing_dpi or ((replacements or update_fonts) and stamp.exists()):
         pending.write_text(json.dumps(previous) + '\n')
         os.replace(pending, stamp)
     for target, source in replacements:

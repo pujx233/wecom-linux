@@ -16,6 +16,7 @@ state="${XDG_DATA_HOME:-$HOME/.local/share}/wecom"
 mkdir -p -m 700 -- "$state"
 exec 9>"$state/setup.lock"
 flock 9
+# Wine can start a long-lived Explorer during setup, so close fd 9 on direct Wine calls.
 restored_registry=0
 if [[ ! -f "$state/prefix/system.reg" ]]; then
   restore=()
@@ -52,7 +53,7 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
     --prefix "$state/prefix" --prune-winebth --require-idle >>"$state/prefix/wecom-startup.log" 2>&1
   if (( restored_registry )); then
     WINEPREFIX="$state/prefix" WINESERVER="$root/wine/bin/wineserver" WINEDEBUG=-all \
-      WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=' "$root/wine/bin/wine" wineboot --init
+      WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=' "$root/wine/bin/wine" wineboot --init 9>&-
     python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"
   fi
   export WECOM_STARTUP_PREPARED=1
@@ -72,7 +73,7 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
     for setting in "Version=$version" "WeMeetDir=C:\\Program Files (x86)\\WXWork\\$version\\WeMeet"; do
       WINEPREFIX="$state/prefix" WINESERVER="$root/wine/bin/wineserver" WINEDEBUG=-all \
         "$root/wine/bin/wine" reg add 'HKCU\Software\Tencent\WXWork' \
-        /v "${setting%%=*}" /t REG_SZ /d "${setting#*=}" /f /reg:32
+        /v "${setting%%=*}" /t REG_SZ /d "${setting#*=}" /f /reg:32 9>&-
     done
     rm -rf -- "$state/prefix/wecom-compat/scripts" "$state/prefix/wecom-compat/configs"
   fi
@@ -102,8 +103,10 @@ else
     fi
   fi
 fi
-flock -u 9
-exec 9>&-
 export WECOM_PREFIX="$state/prefix"
 export WECOM_LOG_DIR="$state/logs"
+if [[ "${WECOM_REUSE_DESKTOP:-0}" != 1 ]]; then
+  exec python3 "$root/prefix-state.py" --launch "$state/prefix"
+fi
+exec 9>&-
 exec bash "$root/launch.sh"

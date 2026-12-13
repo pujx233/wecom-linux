@@ -1,9 +1,9 @@
 diff --git a/dlls/winex11.drv/sni_dbus.c b/dlls/winex11.drv/sni_dbus.c
 new file mode 100644
-index 000000000000..9d194ac8bd0b
+index 000000000000..62bd9661e695
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.c
-@@ -0,0 +1,1237 @@
+@@ -0,0 +1,1254 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -195,26 +195,45 @@ index 000000000000..9d194ac8bd0b
 +    return p_dbus_message_iter_close_container( iter, &array );
 +}
 +
-+static const char *property_signature( const char *interface, const char *name )
++struct sni_property
 +{
-+    if (!strcmp( interface, SNI_MENU ))
++    const char *name;
++    const char *signature;
++};
++
++static const struct sni_property *get_interface_properties( const char *interface )
++{
++    static const struct sni_property item_properties[] =
 +    {
-+        if (!strcmp( name, "Version" )) return "u";
-+        if (!strcmp( name, "IconThemePath" )) return "as";
-+        if (!strcmp( name, "TextDirection" ) || !strcmp( name, "Status" )) return "s";
-+        return NULL;
-+    }
-+    if (strcmp( interface, SNI_ITEM )) return NULL;
-+    if (!strcmp( name, "Menu" )) return "o";
-+    if (!strcmp( name, "WindowId" )) return "i";
-+    if (!strcmp( name, "ItemIsMenu" )) return "b";
-+    if (!strcmp( name, "ToolTip" )) return "(sa(iiay)ss)";
-+    if (!strcmp( name, "IconPixmap" ) || !strcmp( name, "OverlayIconPixmap" ) ||
-+        !strcmp( name, "AttentionIconPixmap" )) return "a(iiay)";
-+    if (!strcmp( name, "Category" ) || !strcmp( name, "Id" ) || !strcmp( name, "Title" ) ||
-+        !strcmp( name, "Status" ) || !strcmp( name, "IconName" ) || !strcmp( name, "IconThemePath" ) ||
-+        !strcmp( name, "OverlayIconName" ) || !strcmp( name, "AttentionIconName" ) ||
-+        !strcmp( name, "AttentionMovieName" )) return "s";
++        {"Category", "s"},
++        {"Id", "s"},
++        {"Title", "s"},
++        {"Status", "s"},
++        {"WindowId", "i"},
++        {"IconName", "s"},
++        {"IconThemePath", "s"},
++        {"IconPixmap", "a(iiay)"},
++        {"Menu", "o"},
++        {"ItemIsMenu", "b"},
++        {"ToolTip", "(sa(iiay)ss)"},
++        {"OverlayIconName", "s"},
++        {"OverlayIconPixmap", "a(iiay)"},
++        {"AttentionIconName", "s"},
++        {"AttentionIconPixmap", "a(iiay)"},
++        {"AttentionMovieName", "s"},
++        {NULL}
++    };
++    static const struct sni_property menu_properties[] =
++    {
++        {"Version", "u"},
++        {"TextDirection", "s"},
++        {"Status", "s"},
++        {"IconThemePath", "as"},
++        {NULL}
++    };
++
++    if (!strcmp( interface, SNI_ITEM )) return item_properties;
++    if (!strcmp( interface, SNI_MENU )) return menu_properties;
 +    return NULL;
 +}
 +
@@ -257,21 +276,19 @@ index 000000000000..9d194ac8bd0b
 +}
 +
 +static int append_property( DBusMessageIter *iter, const struct sni_item *item, const char *interface,
-+                            const char *name, int dictionary )
++                            const struct sni_property *property, int dictionary )
 +{
 +    DBusMessageIter entry, variant;
-+    const char *signature = property_signature( interface, name );
 +    DBusMessageIter *parent = iter;
 +
-+    if (!signature) return 0;
 +    if (dictionary)
 +    {
 +        if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_DICT_ENTRY, NULL, &entry ) ||
-+            !append_string( &entry, name )) return 0;
++            !append_string( &entry, property->name )) return 0;
 +        parent = &entry;
 +    }
-+    if (!p_dbus_message_iter_open_container( parent, DBUS_TYPE_VARIANT, signature, &variant ) ||
-+        !append_property_value( &variant, item, interface, name ) ||
++    if (!p_dbus_message_iter_open_container( parent, DBUS_TYPE_VARIANT, property->signature, &variant ) ||
++        !append_property_value( &variant, item, interface, property->name ) ||
 +        !p_dbus_message_iter_close_container( parent, &variant )) return 0;
 +    return !dictionary || p_dbus_message_iter_close_container( iter, &entry );
 +}
@@ -356,12 +373,8 @@ index 000000000000..9d194ac8bd0b
 +
 +static DBusHandlerResult handle_method( DBusConnection *connection, DBusMessage *message, void *user_data )
 +{
-+    static const char *item_properties[] = {"Category", "Id", "Title", "Status", "WindowId", "IconName",
-+        "IconThemePath", "IconPixmap", "Menu", "ItemIsMenu", "ToolTip", "OverlayIconName", "OverlayIconPixmap",
-+        "AttentionIconName", "AttentionIconPixmap", "AttentionMovieName", NULL};
-+    static const char *menu_properties[] = {"Version", "TextDirection", "Status", "IconThemePath", NULL};
 +    const char *interface = p_dbus_message_get_interface( message ), *member = p_dbus_message_get_member( message );
-+    const char *signature = p_dbus_message_get_signature( message ), *property_interface, *name, **property;
++    const char *signature = p_dbus_message_get_signature( message ), *name;
 +    DBusMessageIter iter, input, array, value, events;
 +    struct sni_item *item;
 +    DBusMessage *reply = NULL;
@@ -379,21 +392,25 @@ index 000000000000..9d194ac8bd0b
 +    if (!(item = find_item( (uintptr_t)user_data )) || item->connection != connection) goto unknown;
 +    if (!strcmp( interface, DBUS_INTERFACE_PROPERTIES ))
 +    {
++        const struct sni_property *property;
++        const char *property_interface;
++
 +        if (!strcmp( member, "Get" ) && !strcmp( signature, "ss" ))
 +        {
 +            p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &property_interface,
 +                                     DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID );
-+            if (!property_signature( property_interface, name )) goto unknown;
-+            ok = append_property( &iter, item, property_interface, name, 0 );
++            if (!(property = get_interface_properties( property_interface ))) goto unknown;
++            while (property->name && strcmp( property->name, name )) property++;
++            if (!property->name) goto unknown;
++            ok = append_property( &iter, item, property_interface, property, 0 );
 +        }
 +        else if (!strcmp( member, "GetAll" ) && !strcmp( signature, "s" ))
 +        {
 +            p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &property_interface, DBUS_TYPE_INVALID );
-+            property = !strcmp( property_interface, SNI_ITEM ) ? item_properties :
-+                       !strcmp( property_interface, SNI_MENU ) ? menu_properties : NULL;
-+            if (!property) goto unknown;
++            if (!(property = get_interface_properties( property_interface ))) goto unknown;
 +            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &array );
-+            while (ok && *property) ok = append_property( &array, item, property_interface, *property++, 1 );
++            for (; ok && property->name; property++)
++                ok = append_property( &array, item, property_interface, property, 1 );
 +            if (ok) ok = p_dbus_message_iter_close_container( &iter, &array );
 +        }
 +        else goto unknown;

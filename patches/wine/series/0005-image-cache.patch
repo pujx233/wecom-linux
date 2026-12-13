@@ -153,7 +153,7 @@ index 000000000000..9f2cc9eb762d
 +
 +#endif
 diff --git a/server/mapping.c b/server/mapping.c
-index 8d717ba02858..41f62030bc23 100644
+index 8d717ba02858..a74d794aa788 100644
 --- a/server/mapping.c
 +++ b/server/mapping.c
 @@ -21,12 +21,16 @@
@@ -197,7 +197,7 @@ index 8d717ba02858..41f62030bc23 100644
      list_add_head( &shared_map_list, &shared->entry );
      mapping->shared = shared;
      free( buffer );
-@@ -857,6 +864,240 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIREC
+@@ -857,6 +864,246 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIREC
      return 1;
  }
  
@@ -245,13 +245,56 @@ index 8d717ba02858..41f62030bc23 100644
 +    return FALSE;
 +#endif
 +}
++
++static BOOL relocate_cached_sections( char *image, const IMAGE_SECTION_HEADER *sec, unsigned int count,
++                                      const IMAGE_DATA_DIRECTORY *relocs, unsigned int machine, ULONGLONG delta )
++{
++    size_t position;
++
++    for (position = 0; position < relocs->Size;)
++    {
++        IMAGE_BASE_RELOCATION block;
++        size_t offset, entries;
++
++        if (relocs->Size - position < sizeof(block)) return FALSE;
++        memcpy( &block, image + relocs->VirtualAddress + position, sizeof(block) );
++        if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > relocs->Size - position ||
++            (block.SizeOfBlock & 1) || (block.VirtualAddress & page_mask)) return FALSE;
++        entries = (block.SizeOfBlock - sizeof(block)) / sizeof(WORD);
++        if (wine_image_cached_range( sec, count, block.VirtualAddress, page_mask + 1, page_mask ))
++        {
++            for (offset = 0; offset < entries; offset++)
++            {
++                WORD entry;
++                ULONGLONG value = 0;
++                size_t address, value_size;
++
++                memcpy( &entry, image + relocs->VirtualAddress + position + sizeof(block) + offset * 2, 2 );
++                if ((entry >> 12) == IMAGE_REL_BASED_ABSOLUTE) continue;
++                address = block.VirtualAddress + (entry & 0xfff);
++                if ((entry >> 12) == IMAGE_REL_BASED_HIGHLOW && machine == IMAGE_FILE_MACHINE_I386)
++                    value_size = sizeof(DWORD);
++                else if ((entry >> 12) == IMAGE_REL_BASED_DIR64 && machine == IMAGE_FILE_MACHINE_AMD64)
++                    value_size = sizeof(ULONGLONG);
++                else return FALSE;
++                if (!wine_image_cached_range( sec, count, address, value_size, page_mask ) ||
++                    (address < relocs->VirtualAddress + relocs->Size &&
++                     address + value_size > relocs->VirtualAddress)) return FALSE;
++                memcpy( &value, image + address, value_size );
++                value += delta;
++                memcpy( image + address, &value, value_size );
++            }
++        }
++        position += block.SizeOfBlock;
++    }
++    return TRUE;
++}
 +#endif
 +
 +/* Share aligned read-only sections, including the relocations common to all
 + * clients. Unaligned PE sections otherwise fall back to an eager private read. */
 +static void build_image_cache( struct mapping *mapping, size_t align_mask, int source_fd,
-+                                   IMAGE_SECTION_HEADER *sec, unsigned int count,
-+                                   const IMAGE_DATA_DIRECTORY *relocs )
++                               IMAGE_SECTION_HEADER *sec, unsigned int count, const IMAGE_DATA_DIRECTORY *relocs )
 +{
 +#if defined(WINE_CEF_CACHE_SEALS) && defined(HAVE_MEMFD_CREATE) && defined(MFD_ALLOW_SEALING) && defined(MFD_EXEC)
 +    static const WCHAR suffix[] = {'\\','l','i','b','c','e','f','.','d','l','l'};
@@ -262,28 +305,27 @@ index 8d717ba02858..41f62030bc23 100644
 +    struct file *file = NULL;
 +    char *image = MAP_FAILED;
 +    size_t image_size = mapping->image.map_size, previous_end = 0;
-+    size_t map_size, file_size, position, readonly_size = 0;
++    size_t map_size, file_size, readonly_size = 0;
 +    unsigned int i, saved_error = get_error();
-+    unsigned int suffix_count = sizeof(suffix) / sizeof(suffix[0]);
 +    off_t file_start;
 +    ULONGLONG delta;
-+    int cache_fd = -1, cef_cache = 0, unaligned = 0;
-+    BOOL memfd_cache = FALSE;
++    int cache_fd = -1, unaligned = 0;
++    BOOL is_cef_image = FALSE, uses_memfd = FALSE;
 +
 +    if (mapping->shared || mapping->image.is_hybrid || mapping->image.loader_flags ||
 +        (mapping->image.machine != IMAGE_FILE_MACHINE_I386 && mapping->image.machine != IMAGE_FILE_MACHINE_AMD64) ||
 +        align_mask != page_mask) return;
 +    if (name.len >= sizeof(suffix))
 +    {
-+        cef_cache = 1;
-+        name.str += name.len / sizeof(WCHAR) - suffix_count;
-+        for (i = 0; i < suffix_count; i++)
-+            if ((name.str[i] | 0x20) != (suffix[i] | 0x20)) cef_cache = 0;
++        name.str += name.len / sizeof(WCHAR) - ARRAY_SIZE( suffix );
++        for (i = 0; i < ARRAY_SIZE( suffix ); i++)
++            if ((name.str[i] | 0x20) != (suffix[i] | 0x20)) break;
++        is_cef_image = i == ARRAY_SIZE( suffix );
 +    }
 +    /* A disabled CEF image must not enter the general PE cache. */
-+    enabled = getenv( cef_cache ? "WECOM_SHARED_CEF_IMAGE" : "WECOM_SHARED_PE_IMAGE" );
++    enabled = getenv( is_cef_image ? "WECOM_SHARED_CEF_IMAGE" : "WECOM_SHARED_PE_IMAGE" );
 +    if (!enabled || strcmp( enabled, "1" )) return;
-+    if (cef_cache && (mapping->image.machine != IMAGE_FILE_MACHINE_I386 ||
++    if (is_cef_image && (mapping->image.machine != IMAGE_FILE_MACHINE_I386 ||
 +        !(mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated) ||
 +        !(mapping->image.image_charact & IMAGE_FILE_DLL) || !relocs)) return;
 +
@@ -301,7 +343,7 @@ index 8d717ba02858..41f62030bc23 100644
 +            if (sec[i].SizeOfRawData && (sec[i].PointerToRawData & page_mask)) unaligned = 1;
 +        }
 +    }
-+    if (!cef_cache && (readonly_size < 0x10000 ||
++    if (!is_cef_image && (readonly_size < 0x10000 ||
 +        (!unaligned && !(mapping->image.machine == IMAGE_FILE_MACHINE_I386 &&
 +                        (mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated))))) return;
 +    if ((mapping->shared = get_shared_file( mapping->fd ))) return;
@@ -325,11 +367,11 @@ index 8d717ba02858..41f62030bc23 100644
 +            cache_fd = -1;
 +        }
 +    }
-+    if (cache_fd == -1 && cef_cache)
++    if (cache_fd == -1 && is_cef_image)
 +    {
 +        cache_fd = memfd_create( "wine-cef-image", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC );
 +        if (cache_fd == -1 || !grow_file( cache_fd, image_size )) goto done;
-+        memfd_cache = TRUE;
++        uses_memfd = TRUE;
 +    }
 +    if (cache_fd == -1) goto done;
 +    image = mmap( NULL, image_size, PROT_READ | PROT_WRITE, MAP_SHARED, cache_fd, 0 );
@@ -353,52 +395,16 @@ index 8d717ba02858..41f62030bc23 100644
 +        }
 +    }
 +
-+    for (position = 0; delta && position < relocs->Size;)
-+    {
-+        IMAGE_BASE_RELOCATION block;
-+        size_t offset, entries;
++    if (delta && !relocate_cached_sections( image, sec, count, relocs, mapping->image.machine, delta )) goto done;
 +
-+        if (relocs->Size - position < sizeof(block)) goto done;
-+        memcpy( &block, image + relocs->VirtualAddress + position, sizeof(block) );
-+        if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > relocs->Size - position ||
-+            (block.SizeOfBlock & 1) || (block.VirtualAddress & page_mask)) goto done;
-+        entries = (block.SizeOfBlock - sizeof(block)) / sizeof(WORD);
-+        if (wine_image_cached_range( sec, count, block.VirtualAddress, page_mask + 1, page_mask ))
-+        {
-+            for (offset = 0; offset < entries; offset++)
-+            {
-+                WORD entry;
-+                ULONGLONG value = 0;
-+                size_t address, value_size;
-+
-+                memcpy( &entry, image + relocs->VirtualAddress + position + sizeof(block) + offset * 2, 2 );
-+                if ((entry >> 12) == IMAGE_REL_BASED_ABSOLUTE) continue;
-+                address = block.VirtualAddress + (entry & 0xfff);
-+                if ((entry >> 12) == IMAGE_REL_BASED_HIGHLOW && mapping->image.machine == IMAGE_FILE_MACHINE_I386)
-+                    value_size = sizeof(DWORD);
-+                else if ((entry >> 12) == IMAGE_REL_BASED_DIR64 &&
-+                         mapping->image.machine == IMAGE_FILE_MACHINE_AMD64)
-+                    value_size = sizeof(ULONGLONG);
-+                else goto done;
-+                if (!wine_image_cached_range( sec, count, address, value_size, page_mask ) ||
-+                    (address < relocs->VirtualAddress + relocs->Size &&
-+                     address + value_size > relocs->VirtualAddress)) goto done;
-+                memcpy( &value, image + address, value_size );
-+                value += delta;
-+                memcpy( image + address, &value, value_size );
-+            }
-+        }
-+        position += block.SizeOfBlock;
-+    }
-+
-+    memcpy( header.magic, memfd_cache ? WINE_CEF_CACHE_MAGIC : WINE_PE_CACHE_MAGIC, sizeof(header.magic) );
++    memcpy( header.magic, uses_memfd ? WINE_CEF_CACHE_MAGIC : WINE_PE_CACHE_MAGIC, sizeof(header.magic) );
 +    header.image_base = mapping->image.map_addr;
 +    header.image_size = image_size;
 +    memcpy( image, &header, sizeof(header) );
-+    if (!memfd_cache && msync( image, image_size, MS_SYNC )) goto done;
++    if (!uses_memfd && msync( image, image_size, MS_SYNC )) goto done;
 +    munmap( image, image_size );
 +    image = MAP_FAILED;
-+    if (memfd_cache)
++    if (uses_memfd)
 +    {
 +        if (fcntl( cache_fd, F_ADD_SEALS, WINE_CEF_CACHE_SEALS )) goto done;
 +    }
@@ -417,12 +423,12 @@ index 8d717ba02858..41f62030bc23 100644
 +        munmap( test, get_page_size() );
 +        posix_fadvise( cache_fd, 0, 0, POSIX_FADV_DONTNEED );
 +    }
-+    file = create_file_for_fd( cache_fd, memfd_cache ? FILE_GENERIC_READ | FILE_GENERIC_WRITE : FILE_GENERIC_READ, 0 );
++    file = create_file_for_fd( cache_fd, uses_memfd ? FILE_GENERIC_READ | FILE_GENERIC_WRITE : FILE_GENERIC_READ, 0 );
 +    cache_fd = -1;  /* create_file_for_fd consumes the descriptor on success or failure */
 +    if (!file || !(shared = alloc_object( &shared_map_ops ))) goto done;
 +    shared->fd = (struct fd *)grab_object( mapping->fd );
 +    shared->file = file;
-+    shared->access = memfd_cache ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
++    shared->access = uses_memfd ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
 +    file = NULL;
 +    list_add_head( &shared_map_list, &shared->entry );
 +    mapping->shared = shared;
@@ -438,7 +444,7 @@ index 8d717ba02858..41f62030bc23 100644
  /* retrieve the mapping parameters for an executable (PE) image */
  static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_size, int unix_fd )
  {
-@@ -1085,7 +1326,11 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
+@@ -1085,7 +1332,11 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
      }
  
      if (build_shared_mapping( mapping, align_mask, unix_fd, sec, nt.FileHeader.NumberOfSections ))
@@ -450,7 +456,7 @@ index 8d717ba02858..41f62030bc23 100644
  
  done:
      free( sec );
-@@ -1662,7 +1907,7 @@ DECL_HANDLER(get_mapping_info)
+@@ -1662,7 +1913,7 @@ DECL_HANDLER(get_mapping_info)
  
      if (mapping->shared)
          reply->shared_file = alloc_handle( current->process, mapping->shared->file,

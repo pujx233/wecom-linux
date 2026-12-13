@@ -1,58 +1,172 @@
 {
-  "package_version": "5.0.13.8035-9~wine11.20.17",
+  "package_version": "5.0.13.8035-10",
+  "deb_sha256": "81c5e23c1ff0637988013e22a21fdf95451f02363e152281b416634caf01aa5d",
   "release_ready": false,
   "all_passed": false,
   "source": {
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "tree": "11e3eb0f79c3adf00d764e7547700c83c02e646c",
-    "cumulative_patch_sha256": "c204ac6f83d8ef1ea4a6c21d98ef40605b07140a994f0bd15d87c231d779308c"
+    "tree": "3375bd6f3640f2f3ca9404bedbdfefef67cdc8ad",
+    "cumulative_patch_sha256": "3a921c9f95129f4772fb92e58a848ad9773c9df0831106b2a56cc212c27716e6"
   },
   "regression_status": "not_run",
   "runtime_sha256": {
-    "wineserver": "b6dabfd400271c98648b4ddbba5e781e33145b0ae1f8e924b5dacd79a02e4e19",
-    "ntdll.so": "754c3d2338482c4ac74f4f9f1bd726fdf2c05e8666ccffe1ad8ce6198e4c2c4b",
-    "ntdll-i386.dll": "a1aa44b18b06d576ccb89a584266f63df3622b3e36fece260071696df7054d26",
-    "win32u.so": "b3986f863a738c39e5e507322b333df60df822b350c633276bcb8350cd43ff6d",
-    "winex11.so": "433e89edbab84e4b742eae87b28e4800e044d877a480c37910e0b853af1348d7",
+    "wineserver": "f17dc67adb2b0378a929a190d5984d21bce64e203c07bde973d51606cfdb3471",
+    "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
+    "ntdll-i386.dll": "9801013398ce548de66d2f8d805a35c808f767bee60152dc14161c7e212cc7e4",
+    "win32u.so": "38a575d53e65831f87451036900f50a91e5e0142885674a80dba34ddd657b268",
+    "winex11.so": "9b48d65a9c3320fc8f933ce3b10943fe15c90c3a141c04cf1140263340521736",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
-    "imm32-i386.dll": "36cd6d4d0de2774c4941d8256e0fa4968ed866e897a7b6c0dbf7f0e95619950c",
-    "imm32-x86_64.dll": "bce3b38c7747dacacea83f7de3e7b715660db37809d949219f5644877c392c9e",
-    "explorer.exe": "a19ea3ac21f4a51ed5f4843fba3c1c7fba749c8c26fdc562ce60892bce2872b7",
+    "imm32-i386.dll": "8ead0d521ea9ce08c76d4a4cf54a5de5b97245d765975c750b04d5bc30640435",
+    "imm32-x86_64.dll": "081c6554bf4177f0764091cdaa0fe8a7afbf58847895ab7db0cd99a24a09eeb3",
+    "explorer.exe": "568e1bb29fde85679ab9ee4388ddaff6a14c10724f5ee114fc49839d28406fb7",
     "wine": "42031d2f0a28e4b67b402690c0ce6c521a2888ea2d57968b36491c583ca1b322",
-    "gdiplus-i386.dll": "17eaf655d53bdf5a95a218a525578f330a2fbe8d66e4de170a27dfb7d2d7122d",
-    "gdiplus-x86_64.dll": "4569d2632c667f0529510e1021bd4a20eb10caa42575a7117cfa22b0059de5a3",
-    "ntoskrnl.exe-i386-windows": "c17da391f57d70107e42b1f7fb2e6324700cc77977dd652c1e071577df59b82e",
-    "cfgmgr32.dll-i386-windows": "c0ba3639ce54d128f61af12eacc4004cfd2bcc2fac2db0b1803eb588b2fb3ea8",
-    "setupapi.dll-i386-windows": "57ee8f503a4e16c264d3bcb2458ecfaf7034504578a3a17323cefdb6090dbb42",
-    "ntoskrnl.exe-x86_64-windows": "38b938bc4e29ee1fc7b41d5046dd37eefd53dd7f43de9d92d45aa0797998ee36",
-    "cfgmgr32.dll-x86_64-windows": "2c779ae8635ac15afad29010b696f5a8f2591030b48a98477a483456f381d049",
-    "setupapi.dll-x86_64-windows": "3f04d3c8d1402152a14b4e6b955edd8ac81de378f406121787dd387d4100858e",
-    "wineboot.exe-x86_64-windows": "ba60039a70c40ac28e20e9b7ba7dd25da1c78779e8c48387dd29043ac1cc35c4",
+    "gdiplus-i386.dll": "3f34be64fe30f75f0a0ee33d4703cc75c285ba1904fb6719ef5c7f23be9403f4",
+    "gdiplus-x86_64.dll": "d49ed0f0e5110a5216618141011a7238b73e72a9b7017abbfd8a7b8b1f5282f1",
+    "ntoskrnl.exe-i386-windows": "645b92bd6b5392e4d9fc631e5ee6c1898a7a350874c620c8c2a32414a2204a3b",
+    "cfgmgr32.dll-i386-windows": "9817d4b4f57f63f61c947d666e89ecb85c2c1ab73ad8334af1d0e08c0e96d024",
+    "setupapi.dll-i386-windows": "46f5c475c08bad953cda52894e51c959ee6027d4ff3ab7b59c92cb3d04869ed8",
+    "ntoskrnl.exe-x86_64-windows": "8e1ec96f74fc9c9c3ea78a6fecd2a7bb3358ad0268ccc45f347ab1ae2d9cbf3a",
+    "cfgmgr32.dll-x86_64-windows": "2920a147fd6b3574bc03baa180cf339d0277f9cb52c914daaa1b409e8d705149",
+    "setupapi.dll-x86_64-windows": "963724bc257316acc8826b962edaa72472eb2feb4949f34f41cc580496a7aac5",
+    "wineboot.exe-x86_64-windows": "232ac7333720694b7b47a28cd3e2a863d90f28c695cdf2b32ac5ce0a396dc3aa",
     "mountmgr.so": "437705816508feab5fbd1442bf10113c16bbcd077b470d48e97e1e22a3a2b95f",
     "winewayland.so": "b6ce372f295d1b1f82598a917e767a61a1ed519bceebd4e84ca31aa11db2dfd7",
-    "comdlg32-i386.dll": "4d6cad7e48fe222ed849d4987cc7f3f91e1865f50da053e9df81ff308d745368",
-    "shell32-i386.dll": "50cda295e9780a36d7924c1f3563985268807b9dc98facad593a5e86e612fbfa",
-    "comdlg32-x86_64.dll": "21ae51edbe5fe116916994531268b58a35c5c805f70364751b9589eabf5bd4dc",
-    "shell32-x86_64.dll": "27589243236cf1b4ae8826e7c54fa8ffc2d9b11e5f03d7da51413caa619b47de",
+    "comdlg32-i386.dll": "9b4a5ed01512b41c27d4af43cc8972ea9febbcd9888f6a9665601393f1021ee5",
+    "shell32-i386.dll": "a561e1f7da3df8c0b3133701401a0a8a4ca33a1ec57a33ed59f87cf85216c93f",
+    "comdlg32-x86_64.dll": "7f65ad74a3b1877ae2ce374fcc4d4ae25354575f9f51e4a4c3a85414f8d9da89",
+    "shell32-x86_64.dll": "b980cea20cc2ec2e0e56d05dce377bcfecf4d5f3558849f19354a507a606311d",
     "comdlg32.so": "303f027f933642c75870170c6b10e5b8ca928d675a95663534e153309ec57aac",
-    "explorer-i386.exe": "d13b70ef167c64db0bd5c00ffcd98613520c6f093b52f3ba276797ba6304bcfe",
+    "explorer-i386.exe": "a04d808334fc9181a8062834cbef995434db253c30146be4d37f6a08ed4f517d",
     "winebth.so": "66b8675675f3c5acc190063018c52e399d9bd6e1098535caeee4022f177adcfd",
-    "slwga-i386.dll": "b5411e321f721950c7c97d3e7ad4643140e0d25c2bdbabc5ac87101e8a1cad58",
-    "slwga-x86_64.dll": "5949494e5a172a89d5727d44baa80a1f8b233b5e2503ed966f56ac939cd314a3",
+    "slwga-i386.dll": "7ca0ecf025cd106e84685bb6ac3cfa8903cecbf046177224c270355c0db4bcfe",
+    "slwga-x86_64.dll": "75f89bda34a7a05d56670c7582b02c3654c340a114740b7dcb360c32eadaaff2",
     "qcap.so": "4d09ebdc84c66b43e4b230bad57f395d1ed743356c4d30c3ec473f3a176494d1",
-    "user32-i386.dll": "673124f1d28a93f374cce10461074dc2481634bbf776899b86a9cfa630b8d5c2",
-    "user32-x86_64.dll": "3aa4bbc66a550b0e3aba3011efd30efa7a2473594ebcb586b658553979f6387c",
-    "ole32-i386.dll": "facbec9274cd7083bd7e72ea3640041d49a80ebb0d80b1bbd9ff538d176f91dc",
-    "ole32-x86_64.dll": "3d9257a125aba2690abc9188a235ed71d6ae230779a9dde3a08f222fce39fc2a",
-    "msftedit-i386.dll": "a2d677584f521a48821842bdd4837c1657f6ca989766493900ad608ee6e339dc",
-    "msftedit-x86_64.dll": "4845a0736105996ef5e85c51ebd67ecb3ce7aa091f0e9066937abbe7ba08b464",
+    "user32-i386.dll": "2147265479aee452e301096d4c10479a4038a32d321afb9e3f8e5b05d4f28fcb",
+    "user32-x86_64.dll": "d20d7915835ffa60f0b826efbac0fd2856731b9f2ffb130babe6ba064e19d7d3",
+    "ole32-i386.dll": "e38a80a018e24d7379458e18399e4a2c87da3ad1096f4ffc7e5fa42471b09cbf",
+    "ole32-x86_64.dll": "6ef42b39dd853fee8fc2737cca3ba85ca0c6bea338ac23a13afd733f891a225f",
+    "msftedit-i386.dll": "9c786bb8cab826f51fd34455cbd51a4f4445bb92e80bc650700932ec9c17f569",
+    "msftedit-x86_64.dll": "eff229b971b0727600d73e31bdd62e3619d16e7af3f16f95b7380ed04fb82b97",
     "libX11.so.6": "9dc6f253281cfd97a9e231a80ceafb05647529039a7815a438cedd1a1cdb7487",
-    "ntdll-x86_64.dll": "b8f1bf6b883b0421b6d6b9c5accc04d4d0cf8aabf56bff6819bd6807bff7dee7",
-    "msctf-i386.dll": "3c3c868adf2b3395afdda7cd581409abdf7d1c9b19b9b596503239340572f175",
-    "msctf-x86_64.dll": "33c14855fed4cf3584a7174851da816bb4afd60e010f547c0afcf420cf7cf9c1",
-    "combase-i386.dll": "911dddfc4eb737bb480d1e8afc7928f7cea97b254b85cb2af9880c4a23d66e29",
-    "combase-x86_64.dll": "068a629184769c628bc537147bfedeae66abd4ede4cb2ec1583a977c72e500d9"
+    "ntdll-x86_64.dll": "4be9214283b25264c2e20f9f1d393d796f032636469a21e6d7161a48127202d8",
+    "msctf-i386.dll": "996b7e4c0f14eaa5fa4ae8e331770732431fef8f164b435d0877bd78e9cb5b00",
+    "msctf-x86_64.dll": "48f4185b94cf220435e968c43a8e70c52856e275bfdf44812101c3b7ad5011a0",
+    "combase-i386.dll": "45da0195b0322e3c69a65bd681cc3cd1c6d9eff924c779ef37244cddeabcd443",
+    "combase-x86_64.dll": "5cfefd705129cf90cbab9d5742652a909912cc54cf70510385f29bf932778d59",
+    "dwmapi-i386.dll": "c2750999cfd7671f4296a305c5c6076497b472852f2c65734854e8d64dda1424",
+    "dwmapi-x86_64.dll": "d2526b61812e12868c6de3406ef943d57d98045629978c9240db3dce205b691c"
   },
-  "wine_runtime_sha256": "b0df24be8c8a9ce8aa9823266ad135f7cd7e8901cb6689cac5b8521c12f50920",
-  "launcher_sha256": "346921b3e6b536cd10e7d9a1bbf11801a235cd765d33bdad51f38d3fde358f8f"
+  "wine_runtime_sha256": "eb9b682ebb45bd8e2efda3d57c6abcf278672bb410182b45a27ed9a121eb39b3",
+  "launcher_sha256": "d5575243b5d52d66d8554964622e5c521aa19a95a65cb58bdc00287922608696",
+  "comparison": {
+    "reference_deb_sha256": "1f09ed54f5cfb4b47f2d5dc323e3ef264ce77660f0be299be8029176e825570c",
+    "runtime_files": 16747,
+    "changed_files_under_opt": [
+      "application-version",
+      "template/.wecom-application"
+    ],
+    "added_or_removed_paths": 0,
+    "other_changes": [
+      "DEBIAN/control (Version and Installed-Size)",
+      "documentation and package manifests"
+    ]
+  },
+  "reference_validation": {
+    "tested_deb_sha256": "1f09ed54f5cfb4b47f2d5dc323e3ef264ce77660f0be299be8029176e825570c",
+    "launcher_sha256": "52bf11fed340ae9210942ebace76c7f4d946094abea0424d47a0fb103e357b1c",
+    "regression_status": "real_client_failed",
+    "automated": {
+      "scope": "release",
+      "groups": 129,
+      "first_passed": 126,
+      "first_failed": [
+        "frame-resize-input-32-100",
+        "message-waits",
+        "upgrade"
+      ],
+      "passed_after_retest": 129,
+      "failed_after_retest": [],
+      "upgrade_from": [
+        "5.0.13.8035-10~rc19",
+        "5.0.13.8035-10~rc20"
+      ],
+      "not_run": []
+    },
+    "real_client": {
+      "date": "2026-12-13",
+      "scope": "full",
+      "total": 85,
+      "in_scope": 77,
+      "executed": 66,
+      "passed": 60,
+      "failed": 6,
+      "missing": 11,
+      "not_run": 0,
+      "deferred": [
+        "通知-5",
+        "通知-6",
+        "桌面-1",
+        "桌面-2",
+        "桌面-3",
+        "桌面-9",
+        "桌面-10",
+        "桌面-11"
+      ],
+      "batches": {
+        "本机": {
+          "total": 57,
+          "passed": 46,
+          "failed": [
+            "文件-3",
+            "会议-4",
+            "会议-8"
+          ],
+          "missing": [
+            "菜单-3",
+            "共享-3",
+            "通话-1",
+            "通知-1",
+            "通知-2",
+            "通知-3",
+            "通知-4",
+            "通知-8"
+          ]
+        },
+        "xfce": {
+          "total": 7,
+          "passed": 6,
+          "failed": [],
+          "missing": [
+            "通知-7"
+          ]
+        },
+        "dual": {
+          "total": 13,
+          "passed": 8,
+          "failed": [
+            "共享-5",
+            "跨屏-2",
+            "会议-3"
+          ],
+          "missing": [
+            "共享-4",
+            "桌面-6"
+          ]
+        }
+      },
+      "additional_environments": {
+        "KDE Wayland": [
+          "截图-1",
+          "共享-1",
+          "共享-2",
+          "共享-3",
+          "共享-4",
+          "共享-5",
+          "通话-1",
+          "截图-2"
+        ]
+      },
+      "evidence_valid": true
+    }
+  }
 }

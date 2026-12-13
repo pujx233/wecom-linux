@@ -74,7 +74,7 @@ index a79d7adbaa2c..3b27d9926963 100644
      case NtUserCallTwoParam_AdjustWindowRect:
      {
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index b823cc23f564..72b775e017b9 100644
+index b823cc23f564..820b3e97eaa8 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -823,7 +823,7 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
@@ -379,7 +379,7 @@ index b823cc23f564..72b775e017b9 100644
  
      context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( winpos->hwnd ));
 +    /* Grouped native surfaces must retain absolute requests until all position callbacks finish. */
-+    driver_transaction = user_driver->pWindowMessage( winpos->hwnd, WM_WINE_WINDOW_POS_BEGIN, 0, 0 );
++    driver_transaction = user_driver->pWindowMessage( winpos->hwnd, WM_WINE_WINDOW_POS_BEGIN, 0, (LPARAM)winpos );
 +    requested_pos = *winpos;
  
      if (!calc_winpos( winpos, &old_rects, &new_rects )) goto done;
@@ -719,7 +719,30 @@ index b823cc23f564..72b775e017b9 100644
          if (surface) window_surface_release( surface );
      }
      else goto failed;
-@@ -6475,6 +6657,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+@@ -6387,6 +6569,22 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+     case NtUserCallHwnd_GetWindowInputContext:
+         return HandleToUlong( get_window_input_context( hwnd ));
+ 
++    case NtUserCallHwnd_GetRawWindowRgn:
++    {
++        struct ratio scale;
++        HRGN region, raw;
++        RECT visible;
++        UINT dpi;
++
++        if (get_window_region( hwnd, FALSE, &region, &visible ) || !region) return 0;
++        scale = get_win_monitor_scale( hwnd );
++        dpi = get_dpi_for_window( hwnd );
++        if (dpi * scale.den == scale.num) return HandleToUlong( region );
++        raw = map_dpi_region( region, dpi * scale.den, scale.num );
++        NtGdiDeleteObjectApp( region );
++        return HandleToUlong( raw );
++    }
++
+     case NtUserCallHwnd_GetWindowSysSubMenu:
+         return HandleToUlong( get_window_sys_sub_menu( hwnd ));
+ 
+@@ -6475,6 +6673,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
          struct get_window_rects_params *params = (void *)param;
          return get_window_rect( hwnd, params->rect, params->dpi );
      }
@@ -1151,10 +1174,18 @@ index 3e4523b518e6..751f176e4107 100644
      return ((__int64)val * num - (den / 2)) / den;
  }
 diff --git a/server/window.c b/server/window.c
-index a35a4036da42..08033398e8a5 100644
+index a35a4036da42..fbe6871e4c6c 100644
 --- a/server/window.c
 +++ b/server/window.c
-@@ -440,37 +440,32 @@ static int link_window( struct window *win, struct window *previous )
+@@ -74,6 +74,7 @@ struct window
+     struct region   *update_region;   /* update region (relative to window rect) */
+     unsigned int     is_linked : 1;   /* is it linked into the parent z-order list? */
+     unsigned int     is_layered : 1;  /* has layered info been set? */
++    unsigned int     input_transparent : 1; /* excluded from hit testing by the window driver */
+     unsigned int     is_orphan : 1;   /* is window orphaned */
+     unsigned int     set_foreground : 1;/* has window been foreground once */
+     unsigned int     color_key;       /* color key for a layered window */
+@@ -440,37 +441,32 @@ static int link_window( struct window *win, struct window *previous )
      return old_prev != win->entry.prev;
  }
  
@@ -1203,7 +1234,7 @@ index a35a4036da42..08033398e8a5 100644
  }
  
  /* attach or detach the parent window thread input if necessary */
-@@ -509,7 +504,7 @@ static int set_parent_window( struct window *win, struct window *parent )
+@@ -509,7 +505,7 @@ static int set_parent_window( struct window *win, struct window *parent )
          link_window( win, WINPTR_TOP );
  
          if (is_desktop_window( parent )) set_window_monitor_dpi( win );
@@ -1212,7 +1243,33 @@ index a35a4036da42..08033398e8a5 100644
  
          if (win->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))
              update_pixel_format_flags( win );
-@@ -1574,6 +1569,9 @@ static void crop_children_update_region( struct window *win, struct rectangle *r
+@@ -741,6 +737,7 @@ static struct window *create_window( struct window *parent, struct window *owner
+     win->update_region  = NULL;
+     win->is_linked      = 0;
+     win->is_layered     = 0;
++    win->input_transparent = 0;
+     win->is_orphan      = 0;
+     win->set_foreground = 0;
+     win->text           = NULL;
+@@ -956,7 +953,7 @@ int is_window_visible( struct window *win )
+ 
+ int is_window_transparent( struct window *win )
+ {
+-    return win && is_layered( win ) && is_transparent( win );
++    return win && (win->input_transparent || (is_layered( win ) && is_transparent( win )));
+ }
+ 
+ static bool is_window_using_parent_dc( struct window *win )
+@@ -979,7 +976,7 @@ static int is_point_in_window( struct window *win, int *x, int *y, unsigned int
+ {
+     if (!is_visible( win )) return 0;
+     if (is_disabled( win ) && is_child( win )) return 0;
+-    if (is_layered( win ) && is_transparent( win )) return 0;
++    if (is_window_transparent( win )) return 0;
+     map_dpi_point( win, x, y, dpi, get_window_dpi( win ) );
+     if (!point_in_rect( &win->visible_rect, *x, *y ))
+         return 0;  /* not in window */
+@@ -1574,6 +1571,9 @@ static void crop_children_update_region( struct window *win, struct rectangle *r
      struct region *tmp;
      struct rectangle child_rect;
  
@@ -1222,3 +1279,17 @@ index a35a4036da42..08033398e8a5 100644
      LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
      {
          if (!is_visible( child )) continue;
+@@ -2567,6 +2567,13 @@ DECL_HANDLER(set_window_info)
+         return;
+     }
+ 
++    if (req->offset == WINE_GWL_INPUT_TRANSPARENT && req->internal)
++    {
++        if (!win->thread || win->thread->process != current->process) set_error( STATUS_ACCESS_DENIED );
++        else win->input_transparent = !!req->new_info;
++        return;
++    }
++
+     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+     {
+         switch (req->offset)
