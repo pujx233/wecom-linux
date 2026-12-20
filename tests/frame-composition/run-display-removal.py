@@ -165,6 +165,10 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                                             'frame': geometry(state[key]['frame']),
                                             'body_shape': shapes(state[key]['body']),
                                             'frame_shape': shapes(state[key]['frame'])}
+                if stage in ('dual', 'single'):
+                    info = subprocess.check_output(['xwininfo', '-id', str(state['shadow']['body'])],
+                                                   env=env, text=True)
+                    assert 'IsUnMapped' in info, info
                 value['main_wm_state'] = wm_state(state['main']['frame'])
                 report['samples'].append(value)
                 return value
@@ -202,11 +206,16 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
             command('n'); time.sleep(.3)
             report['one_pixel_move'] = sample('one-pixel-move')
             command('q'); app.wait(timeout=10)
+        # The shadow follows its owner in Win32 but is not mapped on X11.
+        for row in (report['before'], report['after']):
+            main, shadow = row['win32']['main'], row['win32']['shadow']
+            assert shadow['frame'] == main['frame'], row
+            assert shadow['rect'] == [v + offset for v, offset in zip(main['rect'], (-8, -8, 8, 8))], row
         report['geometry_passed'] = (report['after']['win32']['monitors'] == 1 and
                                      report['after']['win32']['origin'] == [0, 0] and
                                      report['after']['main_wm_state'] == 1 and
                                      not report['after']['win32']['main']['iconic'] and
-                                     all(window['matches'] for window in report['after']['native'].values()))
+                                     all(report['after']['native'][key]['matches'] for key in ('main', 'helper')))
         topology = [('before', [-3200, 0, 3840, 2160]), ('primary_left', [0, 0, 7040, 2160]),
                     ('primary_right', [-3200, 0, 3840, 2160]), ('after', [0, 0, 3200, 2000])]
         targets = []

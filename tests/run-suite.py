@@ -8,11 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 PACKAGING = HERE.parent / 'packaging'
 sys.path.insert(0, str(PACKAGING))
-from package import digest, digest_launcher, digest_runtime
+from package import digest, digest_launcher, digest_runtime, source_tree
 
 
 def verify_runtime(files, manifest, report):
@@ -49,7 +50,7 @@ def select_groups(parser, args, catalog):
     release = set()
     for name, info in catalog.items():
         requirement = info['requires']
-        if requirement and not getattr(args, requirement):
+        if requirement and not getattr(args, requirement.replace('-', '_')):
             continue
         if info['level'] == 'release':
             release.add(name)
@@ -91,6 +92,8 @@ def main():
     listing.add_argument('--list-cases', action='store_true', help='List groups matching the current selection')
     listing.add_argument('--catalog', action='store_true', help='Print the full group catalog as JSON')
     parser.add_argument('--rime', action='store_true', help='Include the GNOME candidate popup with ibus-rime')
+    parser.add_argument('--gnome-tray', action='store_true',
+                        help='Check the GNOME panel with the AppIndicators extension and XEmbed')
     parser.add_argument('--camera', action='store_true',
                         help='Include format enumeration; requires an available camera')
     parser.add_argument('--keep-prefixes', action='store_true', help="Keep successful groups' disposable Wine prefixes")
@@ -151,14 +154,14 @@ def main():
     add('pe-image-cache', 'pe-image-cache/run.py', pe_arguments)
     add('native-size', 'frame-composition/run-native-size.py',
         ['--source', source, '--out', output / 'native-size'], level='development')
-    add('frame-compositor', 'frame-composition/run-frame-compositor.py',
-        ['--source', source, '--runtime', wine, '--output', output / 'frame-compositor'])
+    add('frame-compositor', 'frame-composition/run-shape-clip.py',
+        ['--caption', '--runtime', wine, '--output', output / 'frame-compositor'])
+    add('frame-compositor-dpi', 'frame-composition/run-shape-clip.py',
+        ['--caption', '--mixed-dpi', '--runtime', wine, '--output', output / 'frame-compositor-dpi'])
     for bits in ('32', '64'):
         for label, scale in [('100', '1'), ('133', '1.3333333333333333'), ('200', '2')]:
             add('frame-resize-input-' + bits + '-' + label, 'frame-composition/run-frame-resize-input.py',
                 ['--bits', bits, '--scale', scale], prepare=True)
-    add('surface-commit', 'frame-composition/run-surface-commit-routing.py',
-        ['--source', source, '--runtime', wine, '--output', output / 'surface-commit'], level='development')
     add('surface-transition', 'run-surface-transition.py',
         ['--runtime', wine, '--output', output / 'surface-transition'])
     add('surface-lock', 'draw-completion/run-surface-region-lock.py',
@@ -170,6 +173,11 @@ def main():
     add('software-licensing', 'software-licensing/run.py',
         ['--runtime', wine, '--output', output / 'software-licensing'])
     add('systray', 'systray/run.py', ['--runtime', wine, '--output', output / 'systray'])
+    add('systray-x11', 'systray/run.py', ['--runtime', wine, '--output', output / 'systray-x11', '--x11'])
+    for scale in (1, 2):
+        add('systray-gnome' + ('-192' if scale == 2 else ''), 'systray/run-gnome.py',
+            [files / 'template/wecom-compat/scripts/display_geometry.py'],
+            env={'WECOM_QA_SCALE': str(scale)}, prepare=True, requires='gnome-tray')
     add('notifications', 'systray/run-notifications.py', ['--runtime', wine, '--output', output / 'notifications'])
     add('preview-shadow', 'preview-shadow/run.py',
         ['--runtime', wine, '--output', output / 'preview-shadow'])
@@ -198,7 +206,8 @@ def main():
         add('workspace-state-' + bits, 'frame-composition/run-workspace-state.py',
             ['--runtime', wine, '--output', output / ('workspace-state-' + bits), '--bits', bits])
         add('popup-focus-' + bits, 'frame-composition/run-popup-focus.py', ['--bits', bits], prepare=True)
-        for name, extra in [('restore-focus-', []), ('restore-foreground-', ['--foreground-first'])]:
+        for name, extra in [('restore-focus-', []), ('restore-foreground-', ['--foreground-first']),
+                            ('restore-icccm-', ['--no-hidden'])]:
             case = name + bits
             add(case, 'frame-composition/run-restore-focus.py',
                 ['--runtime', wine, '--output', output / case, '--bits', bits, *extra])
@@ -364,6 +373,19 @@ def main():
             reason = report.get('verification_error') or ', '.join(report['runtime_mismatches'])
             print(f'Runtime verification failed: {reason}', file=sys.stderr)
             return 1
+    if any(isinstance(arg, Path) and arg.is_relative_to(source)
+           for name in selected for arg in cases[name][1]):
+        pinned = json.loads(manifest.read_text())
+        expected = pinned.get('patched_tree') or pinned.get('source_bundle', {}).get('patched_tree')
+        if not expected:
+            expected = json.loads((PACKAGING / 'release.json').read_text())['source_bundle']['patched_tree']
+        with tempfile.TemporaryDirectory(dir=output / 'tmp') as tmp:
+            report['patched_tree'] = source_tree(source, Path(tmp))
+        if report['patched_tree'] != expected:
+            report['verification_error'] = f"Wrong patched Wine source tree, expected {expected}"
+            (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+            print(report['verification_error'], file=sys.stderr)
+            return 1
     for name in selected:
         script, arguments, extra, prepare = cases[name]
         directory = output / name
@@ -388,7 +410,8 @@ def main():
                                     env=env, stdout=log, stderr=log)
         passed = result.returncode == 0
         coverage = {}
-        if passed and name in ('systray', 'notifications', 'maximize-startup',
+        if passed and name in ('systray', 'systray-x11', 'systray-gnome', 'systray-gnome-192',
+                               'notifications', 'maximize-startup',
                                'workspace-state-32', 'workspace-state-64'):
             details = directory / 'result.json'
             summary = json.loads(details.read_text()) if details.is_file() else {}

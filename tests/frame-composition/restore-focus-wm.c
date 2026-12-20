@@ -14,6 +14,7 @@ static void state(Window window, long value)
     long data[] = {value, None};
     XChangeProperty(display, window, wm_state, wm_state, 32, PropModeReplace, (unsigned char *)data, 2);
     /* An EWMH manager distinguishes minimization from an off-workspace IconicState. */
+    if (!hidden) return;
     XChangeProperty(display, window, net_state, XA_ATOM, 32, PropModeReplace,
                     (unsigned char *)&hidden, value == IconicState ? 1 : 0);
 }
@@ -46,12 +47,12 @@ int main(void)
     change_state = XInternAtom(display, "WM_CHANGE_STATE", False);
     active = XInternAtom(display, "_NET_ACTIVE_WINDOW", False);
     net_state = XInternAtom(display, "_NET_WM_STATE", False);
-    hidden = XInternAtom(display, "_NET_WM_STATE_HIDDEN", False);
+    if (!getenv("WECOM_QA_NO_HIDDEN")) hidden = XInternAtom(display, "_NET_WM_STATE_HIDDEN", False);
     supported = XInternAtom(display, "_NET_SUPPORTED", False);
     check = XInternAtom(display, "_NET_SUPPORTING_WM_CHECK", False);
     manager = XCreateSimpleWindow(display, root, 0, 0, 1, 1, 0, 0, 0);
     states[0] = active; states[1] = net_state; states[2] = hidden;
-    XChangeProperty(display, root, supported, XA_ATOM, 32, PropModeReplace, (unsigned char *)states, 3);
+    XChangeProperty(display, root, supported, XA_ATOM, 32, PropModeReplace, (unsigned char *)states, hidden ? 3 : 2);
     XChangeProperty(display, root, check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&manager, 1);
     XChangeProperty(display, manager, check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&manager, 1);
     XSelectInput(display, root, SubstructureRedirectMask | SubstructureNotifyMask);

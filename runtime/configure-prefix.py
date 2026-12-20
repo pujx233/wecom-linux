@@ -131,29 +131,15 @@ def desktop_dpi():
         dpi = output_dpi(['kscreen-doctor', '-j'])
         if dpi:
             return dpi
-    try:
-        from gi.repository import Gio, GLib
-    except ImportError:
-        pass
-    else:
-        try:
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            state = bus.call_sync('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
-                                  'org.gnome.Mutter.DisplayConfig', 'GetCurrentState', None, None,
-                                  Gio.DBusCallFlags.NONE, 3000, None).unpack()
-            if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
-                try:
-                    from display_geometry import gnome_outputs, x11_monitors, xwayland_dpi
-                    dpi = xwayland_dpi(x11_monitors(), gnome_outputs(state))
-                except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
-                    dpi = None
-                if dpi:
-                    return dpi
-            if state[2]:
-                logical = next((monitor for monitor in state[2] if monitor[4]), state[2][0])
-                return round(96 * logical[2])
-        except GLib.Error:
-            pass  # Other desktops need not expose Mutter's display service.
+    from display_geometry import gnome_state, gnome_xwayland_dpi
+    state = gnome_state()
+    if state and os.environ.get('XDG_SESSION_TYPE') == 'wayland':
+        dpi = gnome_xwayland_dpi(state)
+        if dpi:
+            return dpi
+    if state and state[2]:
+        logical = next((monitor for monitor in state[2] if monitor[4]), state[2][0])
+        return round(96 * logical[2])
     return 96
 
 
@@ -203,7 +189,7 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
                     'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'))
     configs = root / 'template/wecom-compat/configs'
     font_configs = [configs / name for name in ('fonts-install.reg', 'fonts-replacements.reg')]
-    font_revision = hashlib.sha256((root / 'application-version').read_bytes() +
+    font_revision = hashlib.sha256((configs / 'fonts.sha256').read_bytes() +
                                   b''.join(path.read_bytes() for path in font_configs)).hexdigest()
     fonts = root / 'template/drive_c/windows/Fonts'
     runtime_revision = (root / 'wine-runtime-id').read_text().strip()

@@ -52,7 +52,7 @@ with desktop(qa) as env:
                   (r'Absolute upper-left X:\s+(-?\d+)', r'Absolute upper-left Y:\s+(-?\d+)',
                    r'Relative upper-left X:\s+(-?\d+)', r'Relative upper-left Y:\s+(-?\d+)',
                    r'Width:\s+(\d+)', r'Height:\s+(\d+)')]
-        return {'absolute': values[:2], 'relative': values[2:4], 'size': values[4:]}
+        return {'unmapped': 'Map State: IsUnMapped' in output, 'absolute': values[:2], 'relative': values[2:4], 'size': values[4:]}
 
     def snapshot(state):
         return {role: geometry(state[role]) for role in ('frame', 'body', 'shadow', 'title', 'popup')
@@ -106,8 +106,9 @@ with desktop(qa) as env:
                 state = wait('ready')
                 assert state['frame'] == state['shadow_frame'] == state['title_frame'], state
                 case['initial'] = snapshot(state)
-                assert case['initial']['frame']['size'] == [392, 312], case['initial']
-                assert case['initial']['body']['relative'] == [36, 36], case['initial']
+                assert case['initial']['shadow']['unmapped'], case['initial']
+                assert case['initial']['frame']['size'] == [328, 248], case['initial']
+                assert case['initial']['body']['relative'] == [4, 4], case['initial']
                 if mode.startswith(('before', 'after')):
                     send('move')
                     state = wait('callback')
@@ -153,10 +154,10 @@ with desktop(qa) as env:
                 final = case['settled']
                 body_position = expected_owner[:2]
                 case['passed'] = (state['owner_rect'] == expected_owner and
-                                  final['frame']['size'] == [392, 312] and
-                                  final['body']['relative'] == [36, 36] and
+                                  final['frame']['size'] == [328, 248] and
+                                  final['body']['relative'] == [4, 4] and
                                   final['body']['absolute'] == body_position and
-                                  final['shadow']['absolute'] == [body_position[0] - 36, body_position[1] - 36] and
+                                  final['shadow']['unmapped'] and not final['title']['unmapped'] and
                                   final['title']['absolute'] == body_position)
                 if mode == 'popup':
                     case['passed'] &= final['popup']['absolute'] == [900, 700]

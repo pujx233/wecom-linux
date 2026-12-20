@@ -15,6 +15,7 @@ parser.add_argument('--runtime', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--bits', choices=('32', '64'), default='32')
 parser.add_argument('--expect-focus-loss', action='store_true')
+parser.add_argument('--no-hidden', action='store_true')
 parser.add_argument('--foreground-first', action='store_true')
 args = parser.parse_args()
 qa = args.output.resolve()
@@ -34,7 +35,7 @@ env.update(WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(runtime / 'bin/wineserv
            XDG_RUNTIME_DIR=str(qa / 'runtime'), XMODIFIERS='@im=none', WINEDEBUG='-all,+event',
            WINE_X11_OWNED_FRAME='1', WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
 report = dict(host_desktop_used=False, account_used=False, bits=args.bits,
-              focus_request_precedes_state=True, expected_focus_loss=args.expect_focus_loss)
+              supports_hidden=not args.no_hidden, focus_request_precedes_state=True, expected_focus_loss=args.expect_focus_loss)
 read_fd, write_fd = os.pipe()
 with (qa / 'xvfb.log').open('w') as log:
     xserver = subprocess.Popen(['Xvfb', '-displayfd', str(write_fd), '-screen', '0', '1600x1000x24',
@@ -49,7 +50,8 @@ try:
         subprocess.run([str(runtime / 'bin/wine'), 'wineboot.exe', '-u'], env=env,
                        stdout=log, stderr=log, check=True, timeout=40)
     with (qa / 'wm.log').open('w') as log:
-        wm = subprocess.Popen([str(qa / 'wm')], env=env, stdout=subprocess.PIPE, stderr=log, text=True)
+        wm_env = env | {'WECOM_QA_NO_HIDDEN': '1'} if args.no_hidden else env
+        wm = subprocess.Popen([str(qa / 'wm')], env=wm_env, stdout=subprocess.PIPE, stderr=log, text=True)
     assert select.select([wm.stdout], [], [], 5)[0] and wm.stdout.readline().strip() == 'ready'
     with (qa / 'wine.log').open('w') as log:
         command = [str(runtime / 'bin/wine'), str(qa / 'restore.exe')]

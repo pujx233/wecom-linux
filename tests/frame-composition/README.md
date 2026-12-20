@@ -3,7 +3,7 @@
 优先使用[隔离回归入口](../README.md#统一入口)。以下命令在 `tests/frame-composition/` 目录执行。常规用例在独立显示会话和空白 Wine 用户目录中运行，保存实际组件指纹。niri 和 KWin 的额外环境要求见[桌面专项](#niri-与-kwin)。
 
 - 正式回归用 `window-stack`、`window-placement` 检查层级和会议定位，用 `scale-return`、`fixed-display-dpi` 检查固定 DPI 下的缩放变化。
-- 位置回执重入和绘制结束后恢复几何分别由开发组 `host-reentry-32/64`、`paint-resume-32/64` 检查。
+- 位置回执重入和绘制期间的尺寸更新分别由开发组 `host-reentry-32/64`、`paint-resume-32/64` 检查。
 - 开启运行中 DPI 跟踪的组属于实验专项。各组级别和完整名称见[选组说明](../README.md#选择范围)。
 
 ## 运行
@@ -34,14 +34,25 @@ PipeWire/PNG 插件、Python GI/Pillow 和双架构 MinGW。`run-suite.py` 负�
 
 ## 合成与坐标
 
+`frame-compositor` 通过 `run-shape-clip.py --caption` 检查标题栏的不透明、半透明、近乎透明和完全透明区域。
+
+- 对 320×32 的标题栏交替上传宽 321 和 322 像素的位图。检查左侧色块和右侧三个按钮的边界均不移动。单独更新源图最右侧一个像素时，只有标题栏最右侧的对应像素应改变。
+- 对 320×32 的标题栏上传 319×31 的位图。常规上传成功，布局保持不变，右边和下边露出正文。指定 `ULW_EX_NORESIZE` 时须拒绝尺寸不符的上传。
+- 首帧指定 `SourceConstantAlpha=128`。局部更新时改动脏矩形外的源像素，检查旧像素按新透明度混色。再覆盖无效源矩形、同窗口 DC 的透明度归零与恢复、仅移动和正文单独重绘。
+- 用 `libXdamage.so.1` 对比大小和形状相同的两次上传。同时改变颜色和整体透明度时，绘制次数应与只改颜色相同，最终像素应符合混色预期。
+- 移除和恢复缩放边框、进入和退出全屏、更换所属窗口，逐次核对 X11 原点、Win32 矩形与 `WindowFromPoint`。在隔离 Mutter 中点击新窗口的标题栏，检查消息接收者和局部坐标。主体仅调整尺寸时，在位置回调内移动标题栏，回调结束后两者应重新对齐。
+- 反复隐藏再显示装饰窗口，Win32 的显示状态仍生效，X11 保持未映射，主体不收到额外的几何变化。
+
+`frame-compositor-dpi` 用 32 位程序在 120 DPI 下创建标题栏，临时切到 96 DPI 上传 319×31 位图。恢复调用线程上下文后，标题栏应保持 320×32，位置与命中不变，最后一个有效像素和露出正文的边缘均须符合预期。
+
 | 脚本 | 检查内容 |
 | --- | --- |
-| `run-first-transaction.py` | 阴影先画、正文延迟时不提前完成 XSync；上传和合成后提交。`--cancel` 检查未画即关闭、重开和再次绘制；`--odd-size --compact` 检查奇数尺寸在 100%/200% 下的宿主取整、Win32 几何和可见像素。 |
+| `run-first-transaction.py` | 装饰窗口先画、正文延迟时不提前完成 XSync，正文上传后提交。`--cancel` 检查未画即关闭、重开和再次绘制；`--odd-size --compact` 检查奇数尺寸在 100%/200% 下的宿主取整、Win32 几何和可见像素。 |
 | `run-attached-anchor.py` | owner 提交前后更新、原生位置领先 Win32 的附属更新、独立弹窗的绝对定位；核对外框和各层几何。 |
-| `run-frame-sync.py` | resize 复用 surface 后，未分发合成消息时保留旧像素和奇数计数，分发后更新像素并完成计数。 |
-| `run-frame-sync-reuse.py` | 五阶段布局与缓冲复用的计数、像素和完成顺序。 |
-| `run-paint-resume.py` | 最大化状态先于几何确认、正文全窗重绘期间暂缓几何；绘制完成后同步正文，检查外框身份、静止请求与回调计数及普通状态还原。 |
-| `run-resize-drawable.py` | 先更新绘制子窗口，再合成新尺寸，避免复制旧尺寸内容。 |
+| `run-frame-sync.py` | 调整尺寸时比对原生回执前后的像素和同步计数。 |
+| `run-frame-sync-reuse.py` | 检查缓冲复用和同步完成顺序，单独更改装饰窗的几何不应触发主体绘制。 |
+| `run-paint-resume.py` | 最大化状态先于几何确认，正文尚未重画时允许尺寸更新，检查完成计数、外框身份、静止请求和普通状态还原。 |
+| `run-resize-drawable.py` | 重复请求超出最小和最大尺寸的矩形，再拒绝缩放和移动。每个请求只拒绝一次，外框、正文、客户区一致，后续合法缩放与最大化能按新尺寸绘制。 |
 | `run-resize-extents.py` | 正文与边距变化、真实几何确认、原生几何不变的提交，以及基础/扩展同步计数。 |
 | `run-foreign-frame.py` | 外进程八次 GDI 更新，包含宿主 resize 回调中的重入；同时检查源 pixmap 与合成像素。 |
 | `run-shape-clip.py` | 故意污染 backing pixmap 的形状外区域；源污染保留，合成目标必须透明，缓冲复用不得积累残留。 |
@@ -57,7 +68,7 @@ PipeWire/PNG 插件、Python GI/Pillow 和双架构 MinGW。`run-suite.py` 负�
 
 | 脚本 | 检查内容 |
 | --- | --- |
-| `run-frame-resize-input.py` | 32/64 位与 100%/133%/200% 下的八方向、圆角、主体和标题按钮点击、连续输入形状、指针约束、阴影穿透及应用拒绝缩放；检查命中、按键、系统命令和进入退出消息，记录实际加载组件指纹。 |
+| `run-frame-resize-input.py` | 32/64 位与 100%/133%/200% 下检查八方向、圆角、主体和标题按钮点击、连续输入形状、指针约束、阴影穿透及应用拒绝缩放。达到最小宽度或高度后继续内拖，另一边应能跟随指针。按住不动时修正计数保持稳定，松手后核对矩形、按键和进入退出消息。 |
 | `run-popup-input.py` | 普通与非分层透明窗口接收完整点击，分层透明窗穿透；不激活菜单保留 owner 焦点，点击命令可执行；预览在 owner 上方。 |
 | `run-popup-focus.py` | 32/64 位非受管 owned 弹窗主动持有焦点时，20 次采样保持前台且可见；核对原生 override-redirect 和实际驱动 inode。 |
 | `run-frame-roles.py` | 双架构内容与装饰角色、完整类名与近似类名、未声明弹窗、WS_CHILD、晚创建、隐藏重显、纯绘制、换 owner/解绑、销毁重建；顶层转 child 清除 native 属性并在恢复顶层时重建；visual 重建保留独立 frame；Win32 owner/parent 与 X11 父节点一致；0×0 窗口原生尺寸合法。 |
@@ -135,7 +146,7 @@ python3 run-maximize.py --scale 1 --workarea-cycle --fullscreen
 期望矩形读取宿主 `_GTK_WORKAREAS_D0`。`--fullscreen` 增加普通主动全屏和保留 WS_MAXIMIZE 的全屏，
 检查退出后恢复。原有失败保留在严格结果中，失败退出码为 1。
 `negative-default-limits` 与自定义约束使用同样的严格判定，任何尺寸跳变也会使该组失败。
-`--reentrant-fullscreen` 检查宿主 WM_SIZE 内的应用全屏请求；`--pending-native-minimize` 检查待绘制时的原生最小化与恢复。
+`--reentrant-fullscreen` 检查宿主 WM_SIZE 内的应用全屏请求；`--pending-native-minimize` 和 `--pending-native-restore` 用 `GetUpdateRect` 确认正文有待绘制区域，再检查原生最小化与恢复。
 `run-display-removal.py` 覆盖显示器移除后的重绑定、裁切及恢复。
 
 ## niri 与 KWin

@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
-index f974ccbeb404..30326609c048 100644
+index f974ccbeb404..f488be7f1287 100644
 --- a/dlls/win32u/message.c
 +++ b/dlls/win32u/message.c
 @@ -40,6 +40,8 @@
@@ -164,7 +164,7 @@ index f974ccbeb404..30326609c048 100644
          return 0;
      }
      case WM_WINE_UPDATEWINDOWSTATE:
-@@ -2277,9 +2337,52 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+@@ -2277,9 +2337,55 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
          return destroy_opengl_swapchain( hwnd, wparam );
      case WM_WINE_SWAPCHAIN_INVALIDATE:
          return invalidate_opengl_swapchains( hwnd, (HWND)wparam );
@@ -195,11 +195,14 @@ index f974ccbeb404..30326609c048 100644
 +    {
 +        const struct wine_notify_icon_params *params = (const void *)lparam;
 +        struct user_thread_info *thread_info = get_user_thread_info();
-+        struct notify_icon_cursor_context context;
++        struct notify_icon_cursor_context context = {0};
 +        LRESULT result;
 +
 +        if (!is_current_thread_window( hwnd ) || !params->callback_message ||
 +            (params->callback_message & 0x80000000)) return 0;
++        if (LOWORD(params->lparam) == WM_RBUTTONDOWN || LOWORD(params->lparam) == WM_RBUTTONUP ||
++            LOWORD(params->lparam) == WM_CONTEXTMENU)
++            context.menu_owner = NtUserGetAncestor( hwnd, GA_ROOTOWNER );
 +        context.prev = thread_info->notify_icon_cursor;
 +        context.point = params->point;
 +        context.generation = thread_info->mouse_input_generation;
@@ -217,7 +220,7 @@ index f974ccbeb404..30326609c048 100644
      case WM_WINE_TRACKMOUSEEVENT:
      {
          TRACKMOUSEEVENT info;
-@@ -2633,13 +2736,37 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+@@ -2633,13 +2739,37 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
          HWND orig = msg->hwnd;
  
          msg->hwnd = window_from_point( msg->hwnd, msg->pt, &hittest, TRUE );
@@ -260,7 +263,7 @@ index f974ccbeb404..30326609c048 100644
          }
      }
  
-@@ -2894,6 +3021,15 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+@@ -2894,6 +3024,15 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
      BOOL ret = FALSE;
  
      if (!thread_info->client_info) return FALSE;
@@ -276,7 +279,7 @@ index f974ccbeb404..30326609c048 100644
      prev_source = thread_info->client_info->msg_source;
      thread_info->client_info->msg_source.deviceType = msg_data->source.device;
      thread_info->client_info->msg_source.originId   = msg_data->source.origin;
-@@ -2915,7 +3051,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+@@ -2915,7 +3054,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
      else if (msg->message == WM_WINE_CLIPCURSOR)
          process_wine_clipcursor( msg->hwnd, msg->wParam, msg->lParam );
      else if (msg->message == WM_WINE_SETCURSOR)
@@ -287,7 +290,7 @@ index f974ccbeb404..30326609c048 100644
      else
          ERR( "unknown message type %x\n", msg->message );
      set_thread_dpi_awareness_context( context );
-@@ -3355,9 +3494,14 @@ static BOOL check_internal_bits( UINT mask )
+@@ -3355,9 +3497,14 @@ static BOOL check_internal_bits( UINT mask )
  
  static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
  {
@@ -303,7 +306,7 @@ index f974ccbeb404..30326609c048 100644
  
      if (drained || !check_queue_masks( wake_mask, changed_mask ))
      {
-@@ -4079,6 +4223,11 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+@@ -4079,6 +4226,11 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
                  toggle_caret( msg->hwnd );
                  return 0;
  

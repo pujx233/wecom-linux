@@ -196,14 +196,13 @@ report['passed'] = (settled['win32'] == [400, 300, 816, 636] and settled['body']
 if report['extended_sync']:
     report['passed'] = (report['passed'] and settled['counter'] % 2 == 0 and
                         settled['counter'] > initial['counter'])
-if report['stationary']:
+if report['wm_delayed']:
+    # Hiding the shadow no longer offsets growth. The child can paint into the old clip,
+    # but a WM waiting on the extended counter must not publish this intermediate size.
     report['passed'] = (report['passed'] and transition['frame'] == initial['frame'] and
-                        transition['corner'] == 0xff)
+                        transition['body'] == expected and transition['corner'] == 0xff)
     if report['extended_sync']:
-        report['passed'] = report['passed'] and transition['counter'] % 2 == 0
-if report['wm_delayed'] and report['extended_sync'] and not report['stationary']:
-    report['passed'] = (report['passed'] and transition['frame'] == initial['frame'] and
-                        transition['corner'] == initial['corner'] and transition['counter'] % 2 == 1)
+        report['passed'] = report['passed'] and transition['counter'] % 2 == 1
 (qa / 'resize-extents.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report))
 raise SystemExit(0 if report['passed'] else 1)

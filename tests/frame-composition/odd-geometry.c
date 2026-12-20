@@ -53,11 +53,12 @@ static void state(const char *phase)
     SetThreadDpiAwarenessContext(previous);
     printf("{\"phase\":\"%s\",\"rect\":[%ld,%ld,%ld,%ld],\"frame\":%llu,\"body\":%llu,"
            "\"window_dpi\":%u,\"monitor_default_dpi\":[%u,%u],\"monitor_raw_dpi\":[%u,%u],"
-           "\"window_awareness\":%d,\"pump_awareness\":%d,\"position_callbacks\":%u,"
+           "\"border\":[%d,%d],\"window_awareness\":%d,\"pump_awareness\":%d,\"position_callbacks\":%u,"
            "\"moves\":%u,\"sizes\":%u,\"api_ok\":%d}\n", phase,
            rect.left, rect.top, rect.right, rect.bottom,
            (unsigned long long)(UINT_PTR)(frame ? frame : whole), (unsigned long long)(UINT_PTR)whole,
            GetDpiForWindow(body), default_x, default_y, raw_x, raw_y,
+           GetSystemMetricsForDpi(SM_CXSIZEFRAME, raw_x), GetSystemMetricsForDpi(SM_CYSIZEFRAME, raw_y),
            GetAwarenessFromDpiAwarenessContext(target_context),
            GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()),
            position_callbacks, moves, sizes, api_ok);

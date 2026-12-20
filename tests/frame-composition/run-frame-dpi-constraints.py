@@ -159,23 +159,26 @@ def cycle_system_window(replies, case):
         command(app, replies, 'p')
     resource(96)
     if move:
-        # Keep the WM allocation at the previous size until the client paints the resized buffer.
-        held = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and row['native']['sync_values'][1] % 2)
-        assert held['native']['rect'][2:] == [440, 340], held
+        # The WM sees the new body size before paint. The sync counter must still be odd.
+        held = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and
+                        row['native']['rect'][2:] == [220, 170] and row['native']['sync_values'][1] % 2)
         case['snapshots'].append(dict(phase='before-move', **held))
-        command(wm, wm_replies, 'geometry 450 270 440 340')
-        moved = wait_for(replies, lambda row: row['native']['rect'] == [450, 270, 440, 340])
+        command(wm, wm_replies, 'geometry 450 270 220 170')
+        moved = wait_for(replies, lambda row: row['native']['rect'] == [450, 270, 220, 170])
         assert moved['native']['sync_values'][1] % 2, moved
         case['snapshots'].append(dict(phase='moved', **moved))
         command(app, replies, 'u')
 
-    # The fixed-width caption extends 220 pixels beyond the body only at 96 DPI.
-    size = [220, 170] if move else [440, 170]
-    small = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and row['native']['rect'][2:] == size
+    # A fixed-width caption cannot enlarge the WM window beyond the body.
+    small = wait_for(replies, lambda row: row['monitor_dpi'] == 96 and row['native']['rect'][2:] == [220, 170]
                      and row['native']['sync_values'][1] % 2 == 0)
     assert small['client'] == [440, 340] and small['window_dpi'] == 192, small
     if move:
         assert small['native']['rect'][:2] == [450, 270], small
+    else:
+        text = subprocess.check_output(['xwininfo', '-id', str(small['caption'])], env=env, text=True)
+        caption = [int(v) for v in re.findall(r'^  (?:Absolute upper-left [XY]|Width|Height):\s*(-?\d+)', text, re.M)]
+        assert caption == small['native']['rect'][:2] + [440, 26] and 'IsViewable' in text, text
     case['snapshots'].append(dict(phase='changed-96', **small))
     resource(192)
 

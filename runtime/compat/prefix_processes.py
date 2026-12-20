@@ -67,6 +67,9 @@ def prefix_state(prefix, proc=Path('/proc')):
 
 
 def wait_idle(prefix, server, proc=Path('/proc')):
+    # Only an existing client can take the fast path. Never infer idleness here.
+    if prefix_state(prefix, proc) == State.WECOM:
+        return 124
     env = os.environ | {'WINEPREFIX': str(prefix)}
     wait = ['timeout', '3', str(server), '-w']
     result = subprocess.run(wait, env=env)

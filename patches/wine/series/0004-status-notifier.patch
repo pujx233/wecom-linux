@@ -1,9 +1,9 @@
 diff --git a/dlls/winex11.drv/sni_dbus.c b/dlls/winex11.drv/sni_dbus.c
 new file mode 100644
-index 000000000000..62bd9661e695
+index 000000000000..2a20bcaaa6fe
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.c
-@@ -0,0 +1,1254 @@
+@@ -0,0 +1,1375 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -45,6 +45,7 @@ index 000000000000..62bd9661e695
 +#include <dbus/dbus.h>
 +
 +#define SNI_ITEM "org.kde.StatusNotifierItem"
++#define PLASMA_SHELL "org.kde.plasmashell"
 +#define SNI_WATCHER "org.kde.StatusNotifierWatcher"
 +#define SNI_MENU "com.canonical.dbusmenu"
 +#define ITEM_PATH "/StatusNotifierItem"
@@ -52,8 +53,6 @@ index 000000000000..62bd9661e695
 +#define NOTIFICATIONS "org.freedesktop.Notifications"
 +#define NOTIFICATIONS_PATH "/org/freedesktop/Notifications"
 +#define NOTIFY_REPLY_TIMEOUT 25000
-+
-+extern int sni_queue_event( uint64_t token, unsigned int action, int x, int y );
 +
 +#define DBUS_FUNCS \
 +    DO_FUNC(dbus_bus_add_match) \
@@ -111,10 +110,12 @@ index 000000000000..62bd9661e695
 +{
 +    struct sni_item *next;
 +    uint64_t token;
-+    char *id, *title;
++    char *id, *title, *plasma_owner;
++    dbus_uint32_t owner_serial;
 +    unsigned int width, height;
 +    unsigned char *argb;
-+    int hidden, menu_open, pending_action;
++    int hidden, menu_open, pending_action, has_anchor;
++    struct sni_point anchor;
 +    unsigned int dirty;
 +    DBusConnection *connection;
 +};
@@ -238,7 +239,7 @@ index 000000000000..62bd9661e695
 +}
 +
 +static int append_property_value( DBusMessageIter *iter, const struct sni_item *item,
-+                                  const char *interface, const char *name )
++                                  const char *interface, const char *name, const char *sender )
 +{
 +    DBusMessageIter array, tooltip;
 +    dbus_uint32_t version = 3;
@@ -257,7 +258,9 @@ index 000000000000..62bd9661e695
 +    }
 +    if (!strcmp( name, "Menu" ))
 +    {
-+        value = MENU_PATH;
++        /* Plasma calls ContextMenu(x,y) when it has no menu to import.
++         * Other hosts may require a real menu path even to show the icon. */
++        value = item->plasma_owner && sender && !strcmp( sender, item->plasma_owner ) ? "/NO_DBUSMENU" : MENU_PATH;
 +        return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_OBJECT_PATH, &value );
 +    }
 +    if (!strcmp( name, "WindowId" )) return p_dbus_message_iter_append_basic( iter, DBUS_TYPE_INT32, &window );
@@ -276,7 +279,7 @@ index 000000000000..62bd9661e695
 +}
 +
 +static int append_property( DBusMessageIter *iter, const struct sni_item *item, const char *interface,
-+                            const struct sni_property *property, int dictionary )
++                            const struct sni_property *property, int dictionary, const char *sender )
 +{
 +    DBusMessageIter entry, variant;
 +    DBusMessageIter *parent = iter;
@@ -288,7 +291,7 @@ index 000000000000..62bd9661e695
 +        parent = &entry;
 +    }
 +    if (!p_dbus_message_iter_open_container( parent, DBUS_TYPE_VARIANT, property->signature, &variant ) ||
-+        !append_property_value( &variant, item, interface, property->name ) ||
++        !append_property_value( &variant, item, interface, property->name, sender ) ||
 +        !p_dbus_message_iter_close_container( parent, &variant )) return 0;
 +    return !dictionary || p_dbus_message_iter_close_container( iter, &entry );
 +}
@@ -348,25 +351,38 @@ index 000000000000..62bd9661e695
 +           p_dbus_message_iter_close_container( iter, &layout );
 +}
 +
++/* XFCE only sends AboutToShowGroup before the click. Record the icon position
++ * before the pointer moves down to the menu item. */
++static void prepare_menu_anchor( struct sni_item *item )
++{
++    if (!item->hidden && !item->menu_open) item->has_anchor = sni_query_pointer( &item->anchor );
++}
++
 +static int handle_menu_event( struct sni_item *item, DBusMessageIter *iter )
 +{
 +    dbus_int32_t id;
 +    const char *event;
 +    unsigned int action;
++    const struct sni_point *point = NULL;
 +
++    if (item->hidden) return 1;
 +    p_dbus_message_iter_get_basic( iter, &id );
 +    p_dbus_message_iter_next( iter );
 +    p_dbus_message_iter_get_basic( iter, &event );
 +    if (!id && !strcmp( event, "opened" ))
 +    {
++        prepare_menu_anchor( item );
 +        item->menu_open = 1;
 +        item->pending_action = 0;
 +    }
++    /* Some hosts close before clicking, others click before closing. */
 +    if (!id && !strcmp( event, "closed" )) item->menu_open = 0;
 +    if ((id == 1 || id == 2) && !strcmp( event, "clicked" )) item->pending_action = id;
-+    if (item->menu_open || !item->pending_action || item->hidden) return 1;
++    if (item->menu_open || !item->pending_action) return 1;
 +    action = item->pending_action == 1 ? SNI_ACTION_ACTIVATE : SNI_ACTION_CONTEXT_MENU;
-+    if (!sni_queue_event( item->token, action, 0, 0 )) return 0;
++    if (action == SNI_ACTION_CONTEXT_MENU && item->has_anchor) point = &item->anchor;
++    if (!sni_queue_event( item->token, action, point )) return 0;
++    item->has_anchor = 0;
 +    item->pending_action = 0;
 +    return 1;
 +}
@@ -379,7 +395,7 @@ index 000000000000..62bd9661e695
 +    struct sni_item *item;
 +    DBusMessage *reply = NULL;
 +    dbus_uint32_t revision = 1;
-+    dbus_int32_t id, depth, x, y;
++    dbus_int32_t id, depth;
 +    dbus_bool_t need_update = FALSE;
 +    unsigned int action;
 +    int ok = 1;
@@ -393,7 +409,7 @@ index 000000000000..62bd9661e695
 +    if (!strcmp( interface, DBUS_INTERFACE_PROPERTIES ))
 +    {
 +        const struct sni_property *property;
-+        const char *property_interface;
++        const char *property_interface, *sender = p_dbus_message_get_sender( message );
 +
 +        if (!strcmp( member, "Get" ) && !strcmp( signature, "ss" ))
 +        {
@@ -402,7 +418,7 @@ index 000000000000..62bd9661e695
 +            if (!(property = get_interface_properties( property_interface ))) goto unknown;
 +            while (property->name && strcmp( property->name, name )) property++;
 +            if (!property->name) goto unknown;
-+            ok = append_property( &iter, item, property_interface, property, 0 );
++            ok = append_property( &iter, item, property_interface, property, 0, sender );
 +        }
 +        else if (!strcmp( member, "GetAll" ) && !strcmp( signature, "s" ))
 +        {
@@ -410,7 +426,7 @@ index 000000000000..62bd9661e695
 +            if (!(property = get_interface_properties( property_interface ))) goto unknown;
 +            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &array );
 +            for (; ok && property->name; property++)
-+                ok = append_property( &array, item, property_interface, property, 1 );
++                ok = append_property( &array, item, property_interface, property, 1, sender );
 +            if (ok) ok = p_dbus_message_iter_close_container( &iter, &array );
 +        }
 +        else goto unknown;
@@ -422,8 +438,12 @@ index 000000000000..62bd9661e695
 +                 !strcmp( member, "SecondaryActivate" ) ? SNI_ACTION_SECONDARY : 0;
 +        if (action && !strcmp( signature, "ii" ))
 +        {
-+            p_dbus_message_get_args( message, NULL, DBUS_TYPE_INT32, &x, DBUS_TYPE_INT32, &y, DBUS_TYPE_INVALID );
-+            ok = item->hidden || sni_queue_event( item->token, action, x, y );
++            struct sni_point point;
++            p_dbus_message_get_args( message, NULL, DBUS_TYPE_INT32, &point.x, DBUS_TYPE_INT32, &point.y,
++                                     DBUS_TYPE_INVALID );
++            item->has_anchor = 0;
++            ok = item->hidden || sni_queue_event( item->token, action,
++                                                  action == SNI_ACTION_CONTEXT_MENU ? &point : NULL );
 +        }
 +        else if ((!strcmp( member, "ProvideXdgActivationToken" ) && !strcmp( signature, "s" )) ||
 +                 (!strcmp( member, "Scroll" ) && !strcmp( signature, "is" ))) {}
@@ -491,9 +511,24 @@ index 000000000000..62bd9661e695
 +                         p_dbus_message_iter_close_container( &iter, &array );
 +        }
 +        else if (!strcmp( member, "AboutToShow" ) && !strcmp( signature, "i" ))
++        {
++            p_dbus_message_iter_get_basic( &input, &id );
++            if (!id) prepare_menu_anchor( item );
 +            ok = p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_BOOLEAN, &need_update );
++        }
 +        else if (!strcmp( member, "AboutToShowGroup" ) && !strcmp( signature, "ai" ))
 +        {
++            p_dbus_message_iter_recurse( &input, &events );
++            while (p_dbus_message_iter_get_arg_type( &events ) == DBUS_TYPE_INT32)
++            {
++                p_dbus_message_iter_get_basic( &events, &id );
++                if (!id)
++                {
++                    prepare_menu_anchor( item );
++                    break;
++                }
++                p_dbus_message_iter_next( &events );
++            }
 +            ok = p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "i", &array ) &&
 +                 p_dbus_message_iter_close_container( &iter, &array ) &&
 +                 p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "i", &array ) &&
@@ -528,13 +563,45 @@ index 000000000000..62bd9661e695
 +    p_dbus_message_unref( message );
 +}
 +
++/* Resolve the host on the same bus connection before registering the icon.
++ * Replies and later owner changes are dispatched in bus order. */
++static void query_plasma_owner( struct sni_item *item )
++{
++    const char *name = PLASMA_SHELL;
++    DBusMessage *message = p_dbus_message_new_method_call( DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
++                                                          DBUS_INTERFACE_DBUS, "GetNameOwner" );
++    if (!message) return;
++    if (p_dbus_message_append_args( message, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID ))
++        p_dbus_connection_send( item->connection, message, &item->owner_serial );
++    p_dbus_message_unref( message );
++}
++
 +static DBusHandlerResult watcher_changed( DBusConnection *connection, DBusMessage *message, void *data )
 +{
-+    const char *name, *old_owner, *new_owner;
-+    if (p_dbus_message_is_signal( message, DBUS_INTERFACE_DBUS, "NameOwnerChanged" ) &&
-+        p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner,
-+                                 DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID ) &&
-+        !strcmp( name, SNI_WATCHER ) && *new_owner) register_item( connection );
++    const char *sender = p_dbus_message_get_sender( message ), *name, *old_owner, *owner;
++    struct sni_item *item;
++
++    if (!sender || strcmp( sender, DBUS_SERVICE_DBUS )) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++    pthread_mutex_lock( &mutex );
++    if (!(item = find_item( (uintptr_t)data )) || item->connection != connection) goto done;
++    if (item->owner_serial && item->owner_serial == p_dbus_message_get_reply_serial( message ))
++    {
++        item->owner_serial = 0;
++        if (p_dbus_message_get_type( message ) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
++            !p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &owner, DBUS_TYPE_INVALID )) goto done;
++    }
++    else
++    {
++        if (!p_dbus_message_is_signal( message, DBUS_INTERFACE_DBUS, "NameOwnerChanged" ) ||
++            !p_dbus_message_get_args( message, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner,
++                                      DBUS_TYPE_STRING, &owner, DBUS_TYPE_INVALID )) goto done;
++        if (!strcmp( name, SNI_WATCHER ) && *owner) register_item( connection );
++        if (strcmp( name, PLASMA_SHELL )) goto done;
++    }
++    free( item->plasma_owner );
++    item->plasma_owner = *owner ? strdup( owner ) : NULL;
++done:
++    pthread_mutex_unlock( &mutex );
 +    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 +}
 +
@@ -598,7 +665,7 @@ index 000000000000..62bd9661e695
 +    balloon->id = balloon->serial = 0;
 +    free( balloon->owner );
 +    balloon->owner = NULL;
-+    if (balloon->shown && !balloon->retired) sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++    if (balloon->shown && !balloon->retired) sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, NULL );
 +    balloon->shown = 0;
 +}
 +
@@ -634,7 +701,7 @@ index 000000000000..62bd9661e695
 +            free_balloon_request( balloon->request );
 +            balloon->request = NULL;
 +            if (balloon->shown && !balloon->retired)
-+                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, NULL );
 +            balloon->shown = 0;
 +        }
 +        else if (!(owner = strdup( sender )))
@@ -654,7 +721,7 @@ index 000000000000..62bd9661e695
 +            balloon->id = id;
 +            balloon->clicked = 0;
 +            balloon->shown = 1;
-+            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_SHOW, 0, 0 );
++            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_SHOW, NULL );
 +        }
 +        pthread_mutex_unlock( &mutex );
 +        wake_worker();
@@ -680,7 +747,7 @@ index 000000000000..62bd9661e695
 +            free( balloon->owner );
 +            balloon->owner = NULL;
 +            if (balloon->shown && !balloon->retired)
-+                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, NULL );
 +            balloon->shown = 0;
 +        }
 +    }
@@ -694,7 +761,7 @@ index 000000000000..62bd9661e695
 +        {
 +            balloon->clicked = 1;
 +            balloon->shown = 0;
-+            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_CLICK, 0, 0 );
++            sni_queue_event( balloon->token, SNI_ACTION_BALLOON_CLICK, NULL );
 +        }
 +    }
 +    else if (p_dbus_message_is_signal( message, NOTIFICATIONS, "NotificationClosed" ) &&
@@ -710,7 +777,7 @@ index 000000000000..62bd9661e695
 +            balloon->owner = NULL;
 +            if (!balloon->retired && !balloon->clicked)
 +                sni_queue_event( balloon->token, reason == 1 || reason == 2 ?
-+                                 SNI_ACTION_BALLOON_TIMEOUT : SNI_ACTION_BALLOON_HIDE, 0, 0 );
++                                 SNI_ACTION_BALLOON_TIMEOUT : SNI_ACTION_BALLOON_HIDE, NULL );
 +            balloon->shown = 0;
 +        }
 +    }
@@ -854,7 +921,7 @@ index 000000000000..62bd9661e695
 +        {
 +            close_notification( balloon->owner, balloon->id );
 +            if (balloon->shown && !balloon->retired)
-+                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, 0, 0 );
++                sni_queue_event( balloon->token, SNI_ACTION_BALLOON_HIDE, NULL );
 +            balloon->shown = 0;
 +            balloon->id = 0;
 +            free( balloon->owner );
@@ -915,7 +982,8 @@ index 000000000000..62bd9661e695
 +            return NULL;
 +        }
 +        timeout = prepare_notifications();
-+        for (item = items; item; item = item->next) count++;
++        for (item = items; item; item = item->next)
++            if (item->connection) count++;
 +        if (notification_connection) count++;
 +        connections = calloc( count, sizeof(*connections) );
 +        fds = calloc( count + 1, sizeof(*fds) );
@@ -933,6 +1001,7 @@ index 000000000000..62bd9661e695
 +        for (item = items; item; item = item->next)
 +        {
 +            DBusConnection *connection = item->connection;
++            if (!connection) continue;
 +            connections[index] = p_dbus_connection_ref( connection );
 +            fds[index + 1].fd = -1;
 +            p_dbus_connection_get_unix_fd( connection, &fds[index + 1].fd );
@@ -986,27 +1055,87 @@ index 000000000000..62bd9661e695
 +    return copy;
 +}
 +
++static void close_watcher( DBusConnection *connection )
++{
++    if (!connection) return;
++    p_dbus_connection_close( connection );
++    p_dbus_connection_unref( connection );
++}
++
 +static void free_item( struct sni_item *item )
 +{
-+    if (item->connection)
-+    {
-+        p_dbus_connection_close( item->connection );
-+        p_dbus_connection_unref( item->connection );
-+    }
++    close_watcher( item->connection );
 +    free( item->argb );
 +    free( item->title );
 +    free( item->id );
++    free( item->plasma_owner );
 +    free( item );
 +}
 +
-+int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
-+                  unsigned int height, const unsigned char *argb, int hidden )
++static int connect_watcher( struct sni_item *item, int require_owner )
 +{
 +    static const DBusObjectPathVTable vtable = {.message_function = handle_method};
-+    static const char match[] = "type='signal',sender='org.freedesktop.DBus',"
-+        "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'";
-+    struct sni_item *item;
++    static const char watcher[] = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
++                                  "member='NameOwnerChanged',arg0='" SNI_WATCHER "'";
++    static const char shell[] = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
++                                "member='NameOwnerChanged',arg0='" PLASMA_SHELL "'";
++    uint64_t token = item->token;
 +    DBusError error;
++
++    p_dbus_error_init( &error );
++    if (!(item->connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &error ))) goto dbus_failed;
++    p_dbus_connection_set_exit_on_disconnect( item->connection, FALSE );
++    if (require_owner && !p_dbus_bus_name_has_owner( item->connection, SNI_WATCHER, &error )) goto dbus_failed;
++    if (!p_dbus_connection_register_object_path( item->connection, ITEM_PATH, &vtable, (void *)(uintptr_t)token ) ||
++        !p_dbus_connection_register_object_path( item->connection, MENU_PATH, &vtable, (void *)(uintptr_t)token ) ||
++        !p_dbus_connection_add_filter( item->connection, watcher_changed, (void *)(uintptr_t)token, NULL ))
++        goto dbus_failed;
++    p_dbus_bus_add_match( item->connection, watcher, &error );
++    if (p_dbus_error_is_set( &error )) goto dbus_failed;
++    p_dbus_bus_add_match( item->connection, shell, NULL );
++    query_plasma_owner( item );
++    item->dirty = DIRTY_REGISTER;
++    return 1;
++dbus_failed:
++    if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++    return 0;
++}
++
++/* A tray manager can disappear while the panel's SNI watcher stays up.
++ * Keep the original icon and notification state, switching only its publication. */
++void sni_dbus_set_embedded( uint64_t token, int embedded )
++{
++    struct sni_item pending = {.token = token}, *item;
++    DBusConnection *old;
++
++    /* Do not hold the worker lock during bus setup or connection shutdown.
++     * A restarting watcher will register the item on NameOwnerChanged. */
++    if (!embedded && !connect_watcher( &pending, 0 ))
++    {
++        close_watcher( pending.connection );
++        return;
++    }
++    pthread_mutex_lock( &mutex );
++    if ((item = find_item( token )))
++    {
++        old = item->connection;
++        item->connection = pending.connection;
++        item->owner_serial = pending.owner_serial;
++        item->dirty = pending.dirty;
++        free( item->plasma_owner );
++        item->plasma_owner = NULL;
++        item->menu_open = item->pending_action = item->has_anchor = 0;
++        wake_worker();
++    }
++    else old = pending.connection;
++    pthread_mutex_unlock( &mutex );
++    close_watcher( old );
++}
++
++int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
++                  unsigned int height, const unsigned char *argb, int hidden, int embedded )
++{
++    struct sni_item *item;
 +    int ok;
 +
 +    if (!load_dbus()) return 0;
@@ -1015,19 +1144,11 @@ index 000000000000..62bd9661e695
 +    item->width = width;
 +    item->height = height;
 +    item->hidden = hidden;
-+    item->dirty = DIRTY_REGISTER;
-+    if (!(item->id = strdup( id )) || !(item->title = strdup( title ? title : "Wine application" ))) goto failed;
++    if (!(item->id = strdup( id ))) goto failed;
++    if (!(item->title = strdup( title ? title : "Wine application" ))) goto failed;
 +    item->argb = copy_pixels( width, height, argb );
 +    if (argb && width && height && !item->argb) goto failed;
-+    p_dbus_error_init( &error );
-+    if (!(item->connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &error ))) goto dbus_failed;
-+    p_dbus_connection_set_exit_on_disconnect( item->connection, FALSE );
-+    if (!p_dbus_bus_name_has_owner( item->connection, SNI_WATCHER, &error )) goto dbus_failed;
-+    if (!p_dbus_connection_register_object_path( item->connection, ITEM_PATH, &vtable, (void *)(uintptr_t)token ) ||
-+        !p_dbus_connection_register_object_path( item->connection, MENU_PATH, &vtable, (void *)(uintptr_t)token ) ||
-+        !p_dbus_connection_add_filter( item->connection, watcher_changed, NULL, NULL )) goto dbus_failed;
-+    p_dbus_bus_add_match( item->connection, match, &error );
-+    if (p_dbus_error_is_set( &error )) goto dbus_failed;
++    if (!embedded && !connect_watcher( item, 1 )) goto failed;
 +    pthread_mutex_lock( &mutex );
 +    if (find_item( token ) || stopping)
 +    {
@@ -1056,8 +1177,6 @@ index 000000000000..62bd9661e695
 +    wake_worker();
 +    pthread_mutex_unlock( &mutex );
 +    return 1;
-+dbus_failed:
-+    if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
 +failed:
 +    free_item( item );
 +    return 0;
@@ -1093,6 +1212,7 @@ index 000000000000..62bd9661e695
 +    }
 +    if (item->hidden != hidden)
 +    {
++        item->has_anchor = 0;
 +        item->hidden = hidden;
 +        item->pending_action = 0;
 +        item->menu_open = 0;
@@ -1248,7 +1368,8 @@ index 000000000000..62bd9661e695
 +
 +#else
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
-+                  unsigned int height, const unsigned char *argb, int hidden ) { return 0; }
++                  unsigned int height, const unsigned char *argb, int hidden, int embedded ) { return 0; }
++void sni_dbus_set_embedded( uint64_t token, int embedded ) {}
 +int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
 +                     const unsigned char *argb, int hidden ) { return 0; }
 +int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
@@ -1260,10 +1381,10 @@ index 000000000000..62bd9661e695
 +#endif
 diff --git a/dlls/winex11.drv/sni_dbus.h b/dlls/winex11.drv/sni_dbus.h
 new file mode 100644
-index 000000000000..3cccbcb9defc
+index 000000000000..9478e59cc1bb
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,56 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -1299,8 +1420,18 @@ index 000000000000..3cccbcb9defc
 +    SNI_ACTION_BALLOON_CLICK
 +};
 +
++/* Root-window pixels. A missing position is passed as NULL; (0,0) is a valid click. */
++struct sni_point
++{
++    int32_t x, y;
++};
++
++int sni_query_pointer( struct sni_point *point );
++int sni_queue_event( uint64_t token, unsigned int action, const struct sni_point *point );
++
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
-+                  unsigned int height, const unsigned char *argb, int hidden );
++                  unsigned int height, const unsigned char *argb, int hidden, int embedded );
++void sni_dbus_set_embedded( uint64_t token, int embedded );
 +int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
 +                     const unsigned char *argb, int hidden );
 +void sni_dbus_remove( uint64_t token );
@@ -1312,10 +1443,10 @@ index 000000000000..3cccbcb9defc
 +#endif
 diff --git a/dlls/winex11.drv/sni_event.c b/dlls/winex11.drv/sni_event.c
 new file mode 100644
-index 000000000000..f102f9f9f48a
+index 000000000000..67f66a056ad3
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_event.c
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,174 @@
 +/*
 + * StatusNotifierItem native-to-GUI event bridge
 + *
@@ -1351,11 +1482,13 @@ index 000000000000..f102f9f9f48a
 +    struct sni_event *next;
 +    uint64_t token;
 +    unsigned int action;
-+    int x, y;
++    BOOL positioned;
++    struct sni_point point;
 +};
 +
 +static pthread_mutex_t event_mutex = PTHREAD_MUTEX_INITIALIZER;
 +static Display *gui_display, *worker_display;
++static BOOL xwayland;
 +static Window collector;
 +static Atom event_atom;
 +static struct sni_event *event_head, *event_tail;
@@ -1364,6 +1497,7 @@ index 000000000000..f102f9f9f48a
 +BOOL sni_events_init(void)
 +{
 +    Display *display = x11drv_init_thread_data()->display;
++    int opcode, event, error;
 +    BOOL ret = FALSE;
 +
 +    pthread_mutex_lock( &event_mutex );
@@ -1374,6 +1508,7 @@ index 000000000000..f102f9f9f48a
 +    }
 +    if (!(worker_display = XOpenDisplay( DisplayString(display) ))) goto done;
 +    fcntl( ConnectionNumber(worker_display), F_SETFD, FD_CLOEXEC );
++    xwayland = XQueryExtension( worker_display, "XWAYLAND", &opcode, &event, &error );
 +    event_atom = XInternAtom( display, "_WINE_SNI_EVENT", False );
 +    collector = XCreateWindow( display, DefaultRootWindow(display), 0, 0, 1, 1, 0,
 +                               0, InputOnly, CopyFromParent, 0, NULL );
@@ -1411,8 +1546,21 @@ index 000000000000..f102f9f9f48a
 +    pthread_mutex_unlock( &event_mutex );
 +}
 +
++/* The worker owns this connection until sni_dbus_cleanup joins it. A Wayland
++ * panel does not move the X pointer while it has focus. */
++int sni_query_pointer( struct sni_point *point )
++{
++    Window root, child;
++    int x, y;
++    unsigned int mask;
++
++    if (xwayland) return FALSE;
++    return XQueryPointer( worker_display, DefaultRootWindow(worker_display), &root, &child,
++                          &point->x, &point->y, &x, &y, &mask );
++}
++
 +/* Safe on a native pthread: no Wine, Win32, HICON or HWND operation is performed here. */
-+BOOL sni_queue_event( uint64_t token, unsigned int action, int x, int y )
++int sni_queue_event( uint64_t token, unsigned int action, const struct sni_point *point )
 +{
 +    struct sni_event *event;
 +    XEvent wake = {0};
@@ -1423,8 +1571,8 @@ index 000000000000..f102f9f9f48a
 +    event->next = NULL;
 +    event->token = token;
 +    event->action = action;
-+    event->x = x;
-+    event->y = y;
++    event->positioned = !!point;
++    if (point) event->point = *point;
 +
 +    pthread_mutex_lock( &event_mutex );
 +    if (!gui_display) goto done;
@@ -1467,7 +1615,7 @@ index 000000000000..f102f9f9f48a
 +    {
 +        next = pending->next;
 +        /* Backend resolves the generation token again; a deleted item is never dereferenced. */
-+        sni_dispatch_event( pending->token, pending->action, pending->x, pending->y );
++        sni_dispatch_event( pending->token, pending->action, pending->positioned ? &pending->point : NULL );
 +        free( pending );
 +        pending = next;
 +    }
@@ -1475,10 +1623,10 @@ index 000000000000..f102f9f9f48a
 +}
 diff --git a/dlls/winex11.drv/sni_event.h b/dlls/winex11.drv/sni_event.h
 new file mode 100644
-index 000000000000..66fe01122fb0
+index 000000000000..7801930046ff
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_event.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,33 @@
 +/*
 + * StatusNotifierItem callbacks on the Explorer GUI thread
 + *
@@ -1503,20 +1651,21 @@ index 000000000000..66fe01122fb0
 +#include <stdint.h>
 +#include "sni_dbus.h"
 +
++extern BOOL systray_plug_event( XEvent *event );
++extern void systray_manager_changed( Display *display );
 +extern BOOL sni_events_init(void);
 +extern void sni_events_cleanup(void);
-+extern BOOL sni_queue_event( uint64_t token, unsigned int action, int x, int y );
 +extern BOOL sni_process_event( XClientMessageEvent *event );
-+extern void sni_dispatch_event( uint64_t token, unsigned int action, int x, int y );
++extern void sni_dispatch_event( uint64_t token, unsigned int action, const struct sni_point *point );
 +extern void X11DRV_SNI_ThreadDetach(void);
 +
 +#endif
 diff --git a/dlls/winex11.drv/systray.c b/dlls/winex11.drv/systray.c
 new file mode 100644
-index 000000000000..dfaa4bd850a7
+index 000000000000..9e98b66d57d6
 --- /dev/null
 +++ b/dlls/winex11.drv/systray.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,585 @@
 +/*
 + * X11 StatusNotifierItem integration
 + *
@@ -1541,6 +1690,8 @@ index 000000000000..dfaa4bd850a7
 +
 +#include "config.h"
 +
++#include <limits.h>
++#include <poll.h>
 +#include <stdio.h>
 +
 +#include "x11drv.h"
@@ -1556,11 +1707,16 @@ index 000000000000..dfaa4bd850a7
 +    UINT id, callback_message, version;
 +    DWORD state;
 +    uint64_t token;
++    Window plug, socket;
++    unsigned int width, height;
++    unsigned char *pixels;
 +};
 +
 +static struct list icon_list = LIST_INIT(icon_list);
 +static uint64_t next_token;
 +static Display *tray_display;
++static Window tray_manager;
++static int tray_dpi;
 +
 +static struct tray_icon *get_icon( HWND owner, UINT id )
 +{
@@ -1584,6 +1740,8 @@ index 000000000000..dfaa4bd850a7
 +{
 +    list_remove( &icon->entry );
 +    sni_dbus_remove( icon->token );
++    if (icon->plug) XDestroyWindow( tray_display, icon->plug );
++    free( icon->pixels );
 +    free( icon );
 +}
 +
@@ -1673,6 +1831,205 @@ index 000000000000..dfaa4bd850a7
 +    return ret;
 +}
 +
++/* GNOME Shell positions its XEmbed socket in stage coordinates. AppIndicators
++ * sends button events to the plug even when the pointer never entered XWayland. */
++static void dock_icon( struct tray_icon *icon )
++{
++    unsigned long info[] = {0, XEMBED_MAPPED};
++    char name[] = "wine", class[48];
++    XClassHint hint = {name, class};
++
++    icon->socket = None;
++    icon->plug = XCreateSimpleWindow( tray_display, root_window, 0, 0, 1, 1, 0, 0, 0 );
++    /* AppIndicators keys legacy icons by WM_CLASS and PID. Explorer owns many plugs. */
++    snprintf( class, sizeof(class), "WineTrayIcon-%lx", icon->plug );
++    XSetClassHint( tray_display, icon->plug, &hint );
++    XSetWindowBackgroundPixmap( tray_display, icon->plug, ParentRelative );
++    XSelectInput( tray_display, icon->plug, StructureNotifyMask );
++    XChangeProperty( tray_display, icon->plug, x11drv_atom(_XEMBED_INFO), x11drv_atom(_XEMBED_INFO),
++                     32, PropModeReplace, (unsigned char *)info, 2 );
++    request_systray_dock( tray_display, tray_manager, icon->plug );
++}
++
++/* Shell clones the XEmbed socket into the panel. The plug keeps the
++ * logical allocation for input, while its ParentRelative background
++ * comes from the socket pixmap at the display's pixel resolution. */
++static void paint_plug( struct tray_icon *icon, const XConfigureEvent *config )
++{
++    XWindowAttributes attr;
++    int width, height;
++
++    if (!icon->socket || !XGetWindowAttributes( tray_display, icon->plug, &attr )) return;
++    width = (attr.width * tray_dpi + 48) / 96;
++    height = (attr.height * tray_dpi + 48) / 96;
++    if (config && config->width == width && config->height == height) return;
++    if (tray_dpi != 96) XResizeWindow( tray_display, icon->socket, width, height );
++    draw_tray_icon( tray_display, icon->socket, width, height, icon->pixels, icon->width, icon->height );
++    XClearWindow( tray_display, icon->plug );
++}
++
++/* The launcher may supply a vector rendition for a particular ARGB
++ * frame. Other icons, including notification animations, pass through. */
++static void replace_plug_frame( struct tray_icon *icon )
++{
++    const char *dir = getenv( "WINE_X11_TRAY_ICONS" );
++    unsigned int hash = 2166136261u, i, size = (16 * tray_dpi + 48) / 96;
++    unsigned char *pixels;
++    char path[PATH_MAX];
++    FILE *file;
++
++    if (!dir || !icon->pixels || !size || size > 128) return;
++    for (i = 0; i < icon->width * icon->height * 4; i++) hash = (hash ^ icon->pixels[i]) * 16777619u;
++    snprintf( path, sizeof(path), "%s/%ux%u-%08x-%u.argb", dir, icon->width, icon->height, hash, size );
++    if (!(file = fopen( path, "rb" ))) return;
++    if ((pixels = malloc( size * size * 4 )) && fread( pixels, 4, size * size, file ) == size * size)
++    {
++        free( icon->pixels );
++        icon->pixels = pixels;
++        icon->width = icon->height = size;
++    }
++    else free( pixels );
++    fclose( file );
++}
++
++static void update_plug( struct tray_icon *icon, unsigned char *pixels, unsigned int width, unsigned int height )
++{
++    if (width)
++    {
++        free( icon->pixels );
++        icon->pixels = pixels;
++        icon->width = width;
++        icon->height = height;
++        replace_plug_frame( icon );
++    }
++    if (icon->state & NIS_HIDDEN)
++    {
++        if (icon->plug) XDestroyWindow( tray_display, icon->plug );
++        icon->socket = icon->plug = None;
++    }
++    else if (!icon->plug && tray_manager) dock_icon( icon );
++    else if (width) paint_plug( icon, NULL );
++}
++
++void systray_manager_changed( Display *display )
++{
++    struct tray_icon *icon;
++    BOOL switch_backend;
++    Window manager;
++
++    if (display != tray_display || !tray_dpi) return;
++    manager = XGetSelectionOwner( display, systray_atom );
++    if (manager == tray_manager) return;
++    switch_backend = !manager || !tray_manager;
++    tray_manager = manager;
++    if (manager) XSelectInput( display, manager, StructureNotifyMask );
++    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct tray_icon, entry )
++    {
++        if (icon->plug) XDestroyWindow( display, icon->plug );
++        icon->plug = icon->socket = None;
++        if (switch_backend) sni_dbus_set_embedded( icon->token, !!manager );
++        if (manager && !(icon->state & NIS_HIDDEN)) dock_icon( icon );
++    }
++}
++
++/* Shell caches the socket origin when it allocates the icon. Moving a panel
++ * container (e.g. when a neighbour disappears) can leave both the socket and
++ * the synthetic click at the old position. Report the current geometry once
++ * to request a fresh allocation, without moving or resizing the socket.
++ * An unchanged allocation sends no ConfigureNotify, so bound the wait. */
++static void refresh_tray_origin( struct tray_icon *icon, int *x, int *y )
++{
++    Window socket = icon->socket;
++    struct pollfd fd = {ConnectionNumber( tray_display ), POLLIN};
++    XEvent event = { .xconfigure = { .type = ConfigureNotify, .event = socket, .window = socket } };
++    XWindowAttributes attr;
++    DWORD start;
++    int remaining;
++
++    if (!socket || !XGetWindowAttributes( tray_display, socket, &attr )) return;
++    event.xconfigure.x = attr.x;
++    event.xconfigure.y = attr.y;
++    event.xconfigure.width = attr.width;
++    event.xconfigure.height = attr.height;
++    event.xconfigure.override_redirect = attr.override_redirect;
++    XSendEvent( tray_display, socket, False, NoEventMask, &event );
++    start = NtGetTickCount();
++    do
++    {
++        while (XCheckTypedWindowEvent( tray_display, socket, ConfigureNotify, &event ))
++        {
++            if (event.xconfigure.send_event) continue;
++            paint_plug( icon, &event.xconfigure );
++            if (event.xconfigure.x == *x && event.xconfigure.y == *y) continue;
++            *x = event.xconfigure.x;
++            *y = event.xconfigure.y;
++            return;
++        }
++        remaining = 180 - (NtGetTickCount() - start);
++    } while (remaining > 0 && poll( &fd, 1, remaining ) > 0);
++}
++
++BOOL systray_plug_event( XEvent *event )
++{
++    struct tray_icon *icon;
++    XWindowAttributes attr;
++    struct sni_point point;
++    unsigned int action;
++    int x, y;
++
++    if (event->xany.display != tray_display || !event->xany.window) return FALSE;
++    if (event->type == DestroyNotify && event->xdestroywindow.window == tray_manager)
++    {
++        systray_manager_changed( tray_display );
++        return TRUE;
++    }
++    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct tray_icon, entry )
++    {
++        if (icon->socket == event->xany.window && event->type == ConfigureNotify)
++        {
++            if (!event->xconfigure.send_event) paint_plug( icon, &event->xconfigure );
++            return TRUE;
++        }
++        if (icon->plug != event->xany.window) continue;
++        switch (event->type)
++        {
++        case ReparentNotify:
++            if (event->xreparent.send_event) break;
++            icon->socket = None;
++            if (event->xreparent.parent == root_window)
++                systray_manager_changed( tray_display );
++            else if (XGetWindowAttributes( tray_display, event->xreparent.parent, &attr ) && attr.override_redirect)
++            {
++                icon->socket = event->xreparent.parent;
++                XSelectInput( tray_display, icon->socket, StructureNotifyMask );
++            }
++            break;
++        case MapNotify:
++        case ConfigureNotify:
++            paint_plug( icon, NULL );
++            break;
++        case ButtonRelease:
++            action = event->xbutton.button == Button1 ? SNI_ACTION_ACTIVATE :
++                     event->xbutton.button == Button3 ? SNI_ACTION_CONTEXT_MENU :
++                     event->xbutton.button == Button2 ? SNI_ACTION_SECONDARY : 0;
++            /* Shell's synthetic event may use a requested size of 1x1. Use its
++             * origin and the center of the slot actually allocated by the panel. */
++            if (!action || !XGetWindowAttributes( tray_display, icon->plug, &attr )) break;
++            x = event->xbutton.x_root - event->xbutton.x;
++            y = event->xbutton.y_root - event->xbutton.y;
++            if (action == SNI_ACTION_CONTEXT_MENU) refresh_tray_origin( icon, &x, &y );
++            x += attr.width / 2;
++            y += attr.height / 2;
++            point.x = (x * tray_dpi + 48) / 96;
++            point.y = (y * tray_dpi + 48) / 96;
++            sni_dispatch_event( icon->token, action, &point );
++            break;
++        }
++        return TRUE;
++    }
++    return FALSE;
++}
++
 +static BOOL modify_icon( struct tray_icon *icon, const NOTIFYICONDATAW *data )
 +{
 +    unsigned char blank[4] = {0}, *pixels = NULL;
@@ -1689,9 +2046,15 @@ index 000000000000..dfaa4bd850a7
 +        ret = sni_dbus_update( icon->token, data->uFlags & NIF_TIP ? title : NULL, width, height,
 +                              pixels ? pixels : data->uFlags & NIF_ICON ? blank : NULL,
 +                              !!(state & NIS_HIDDEN) );
-+    free( pixels );
-+    if (!ret) return FALSE;
++    if (!ret)
++    {
++        free( pixels );
++        return FALSE;
++    }
 +    icon->state = state;
++    if (tray_dpi && (data->uFlags & (NIF_ICON | NIF_STATE)))
++        update_plug( icon, pixels, data->uFlags & NIF_ICON ? width : 0, height );
++    else free( pixels );
 +    if (data->uFlags & NIF_MESSAGE) icon->callback_message = data->uCallbackMessage;
 +    if (data->uFlags & NIF_INFO) return update_balloon( icon, data );
 +    if (state & NIS_HIDDEN) return sni_dbus_notify( icon->token, "", "", 0, 0, 0, 0, NULL );
@@ -1705,11 +2068,17 @@ index 000000000000..dfaa4bd850a7
 +    struct tray_icon *icon;
 +    char id[64], title[384] = "Wine";
 +    const char *backend = getenv( "WINE_X11_TRAY_BACKEND" );
++    const char *dpi = getenv( "WINE_X11_GNOME_TRAY_DPI" );
 +
 +    if (get_icon( data->hWnd, data->uID )) return FALSE;
 +    if (backend && !strcmp( backend, "xembed" )) return -1;
 +    if (!sni_events_init()) return -1;
-+    tray_display = x11drv_thread_data()->display;
++    if (!tray_display)
++    {
++        tray_display = x11drv_thread_data()->display;
++        if (!backend && dpi && systray_atom && xrender_error_base) tray_dpi = atoi( dpi );
++        systray_manager_changed( tray_display );
++    }
 +    if (!(icon = calloc( 1, sizeof(*icon) ))) return FALSE;
 +    if ((data->uFlags & NIF_ICON) && data->hIcon &&
 +        !(pixels = get_icon_pixels( data->hIcon, &width, &height )))
@@ -1726,13 +2095,14 @@ index 000000000000..dfaa4bd850a7
 +    if (data->uFlags & NIF_STATE) icon->state = data->dwState & data->dwStateMask;
 +    snprintf( id, sizeof(id), "wine-%08x-%u", HandleToUlong(icon->owner), icon->id );
 +    if (!sni_dbus_add( icon->token, id, title, width, height, pixels ? pixels : blank,
-+                       !!(icon->state & NIS_HIDDEN) ))
++                       !!(icon->state & NIS_HIDDEN), !!tray_manager ))
 +    {
 +        free( pixels );
 +        free( icon );
 +        return -1;
 +    }
-+    free( pixels );
++    if (tray_dpi) update_plug( icon, pixels, width, height );
++    else free( pixels );
 +    list_add_tail( &icon_list, &icon->entry );
 +    if ((data->uFlags & NIF_INFO) && !update_balloon( icon, data ))
 +    {
@@ -1819,7 +2189,7 @@ index 000000000000..dfaa4bd850a7
 +    return point;
 +}
 +
-+void sni_dispatch_event( uint64_t token, unsigned int action, int x, int y )
++void sni_dispatch_event( uint64_t token, unsigned int action, const struct sni_point *anchor )
 +{
 +    struct tray_icon *icon = get_icon_token( token );
 +    UINT context, version, down, up;
@@ -1836,7 +2206,7 @@ index 000000000000..dfaa4bd850a7
 +    if (action >= SNI_ACTION_BALLOON_SHOW)
 +    {
 +        static const UINT messages[] = {NIN_BALLOONSHOW, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK};
-+        point = (POINT){x, y};
++        point = (POINT){0};
 +        if (action == SNI_ACTION_BALLOON_CLICK)
 +        {
 +            root = NtUserGetAncestor( icon->owner, GA_ROOTOWNER );
@@ -1848,9 +2218,12 @@ index 000000000000..dfaa4bd850a7
 +    }
 +    context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE );
 +    root = NtUserGetAncestor( icon->owner, GA_ROOTOWNER );
-+    point = get_menu_anchor( root );
-+    /* These actions follow a real shell activation. AllowSetForegroundWindow is still a Wine stub. */
-+    if (root && root != NtUserGetDesktopWindow() && !NtUserSetForegroundWindowInternal(root))
++    point = anchor ? root_to_virtual_screen( anchor->x, anchor->y ) : get_menu_anchor( root );
++    /* Activating a minimized owner restores it asynchronously. The resulting
++     * focus change dismisses the context menu just as it opens. */
++    if (root && root != NtUserGetDesktopWindow() &&
++        (action != SNI_ACTION_CONTEXT_MENU || !(NtUserGetWindowLongW( root, GWL_STYLE ) & WS_MINIMIZE)) &&
++        !NtUserSetForegroundWindowInternal( root ))
 +        WARN( "could not activate tray owner root %p\n", root );
 +    if (action == SNI_ACTION_CONTEXT_MENU) down = WM_RBUTTONDOWN;
 +    else if (action == SNI_ACTION_SECONDARY) down = WM_MBUTTONDOWN;
@@ -1870,13 +2243,12 @@ index 000000000000..dfaa4bd850a7
 +    struct tray_icon *icon, *next;
 +
 +    if (!data || data->display != tray_display) return;
-+    sni_dbus_cleanup();
 +    LIST_FOR_EACH_ENTRY_SAFE( icon, next, &icon_list, struct tray_icon, entry )
-+    {
-+        list_remove( &icon->entry );
-+        free( icon );
-+    }
++        delete_icon( icon );
++    sni_dbus_cleanup();
 +    sni_events_cleanup();
++    tray_manager = None;
++    tray_dpi = 0;
 +    tray_display = NULL;
 +}
 diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
@@ -1911,7 +2283,7 @@ index 185414417c90..e226817a02af 100644
          if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
              ExitProcess(EXIT_SUCCESS);
 diff --git a/programs/explorer/systray.c b/programs/explorer/systray.c
-index d662f2168e70..87592c4e5d59 100644
+index d662f2168e70..6c8315d16f04 100644
 --- a/programs/explorer/systray.c
 +++ b/programs/explorer/systray.c
 @@ -404,6 +404,8 @@ static void paint_layered_icon( struct icon *icon )
@@ -1923,7 +2295,44 @@ index d662f2168e70..87592c4e5d59 100644
      pos.x = (size.cx - width) / 2;
      pos.y = (size.cy - height) / 2;
  
-@@ -873,7 +875,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+@@ -461,20 +463,28 @@ done:
+ 
+ static BOOL notify_owner( struct icon *icon, UINT msg, LPARAM lparam )
+ {
+-    WPARAM wp = icon->id;
+-    LPARAM lp = msg;
++    struct wine_notify_icon_params params = {icon->callback_message, icon->id, msg};
++    BOOL context = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU;
++    BOOL sent;
+ 
++    if (context || icon->version >= NOTIFYICON_VERSION_4)
++    {
++        params.point.x = (short)LOWORD(lparam);
++        params.point.y = (short)HIWORD(lparam);
++        ClientToScreen( icon->window, &params.point );
++    }
+     if (icon->version >= NOTIFYICON_VERSION_4)
+     {
+-        POINT pt = {.x = (short)LOWORD(lparam), .y = (short)HIWORD(lparam)};
+-        ClientToScreen( icon->window, &pt );
+-        wp = MAKEWPARAM( pt.x, pt.y );
+-        lp = MAKELPARAM( msg, icon->id );
++        params.wparam = MAKEWPARAM( params.point.x, params.point.y );
++        params.lparam = MAKELPARAM( msg, icon->id );
+     }
+ 
++    /* A standalone or embedded icon gets the click instead of its owner.
++     * Give its right-click callback the same foreground scope as SNI. */
+     TRACE( "relaying 0x%x\n", msg );
+-    if (!SendNotifyMessageW( icon->owner, icon->callback_message, wp, lp ) &&
+-        (GetLastError() == ERROR_INVALID_WINDOW_HANDLE))
++    if (context) sent = SendNotifyMessageW( icon->owner, WM_WINE_NOTIFYICON, 0, (LPARAM)&params );
++    else sent = SendNotifyMessageW( icon->owner, params.callback_message, params.wparam, params.lparam );
++    if (!sent && GetLastError() == ERROR_INVALID_WINDOW_HANDLE)
+     {
+         WARN( "application window was destroyed, removing icon %u\n", icon->id );
+         delete_icon( icon );
+@@ -873,7 +883,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
  
      /* FIXME: if statement only needed because we don't support interprocess
       * icon handles */
@@ -1933,7 +2342,7 @@ index d662f2168e70..87592c4e5d59 100644
      {
          LONG cbMaskBits;
          LONG cbColourBits;
-@@ -891,7 +894,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+@@ -891,7 +902,8 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
          icon_data += cbMaskBits + cbColourBits;
      }
  
@@ -1943,7 +2352,7 @@ index d662f2168e70..87592c4e5d59 100644
      {
          /* Balloon icon */
          LONG cbMaskBits;
-@@ -909,7 +913,7 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
+@@ -909,7 +921,7 @@ static BOOL handle_incoming(HWND hwndSource, COPYDATASTRUCT *cds)
                                        icon_data, icon_data + cbMaskBits);
      }
      /* try forwarding to the display driver first */
@@ -1952,3 +2361,14 @@ index d662f2168e70..87592c4e5d59 100644
      {
          if ((ret = NtUserMessageCall( hwndSource, WINE_SYSTRAY_NOTIFY_ICON, cds->dwData, 0,
                                        &nid, NtUserSystemTrayCall, FALSE )) != -1)
+@@ -1259,7 +1271,9 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
+     else
+     {
+         SIZE size = get_window_size();
+-        tray_window = CreateWindowExW( 0, shell_traywnd_class.lpszClassName, L"", WS_CAPTION | WS_SYSMENU,
++        /* Advertise the same MA_NOACTIVATE policy to the host window manager. */
++        tray_window = CreateWindowExW( WS_EX_NOACTIVATE, shell_traywnd_class.lpszClassName, L"",
++                                       WS_CAPTION | WS_SYSMENU,
+                                        CW_USEDEFAULT, CW_USEDEFAULT, size.cx, size.cy, 0, 0, 0, 0 );
+         NtUserMessageCall( tray_window, WINE_SYSTRAY_DOCK_INIT, 0, 0, NULL, NtUserSystemTrayCall, FALSE );
+     }

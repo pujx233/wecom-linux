@@ -139,11 +139,15 @@ with desktop(qa, allow_eval=True) as env:
                 attached = (shadow['frame'] == state[owner]['frame'] if owner else
                             shadow['frame'] not in (state['main']['frame'], state['preview']['frame']))
                 region = input_region(env, shadow['body'])
-                if attached and (not region if passive else bool(region)) or time.monotonic() >= deadline:
+                settled = attached and (not region if passive else bool(region))
+                if not passive:
+                    rect = shadow['rect']
+                    settled &= native_rect(shadow['body'])[:2] == rect[:2] and mapped(shadow['body'])
+                if settled or time.monotonic() >= deadline:
                     break
                 state = snapshot()
             report['cases'].append({'name': name, 'shadow': shadow, 'input_region': region,
-                                    'passed': attached and (not region if passive else bool(region)) and
+                                    'passed': settled and mapped(shadow['body']) != passive and
                                               bool(shadow['margin_hit']) == (not passive) and
                                               shadow['exstyle'] == shadow['expected_exstyle'] and
                                               not shadow['exstyle'] & 0x20})
@@ -161,6 +165,7 @@ with desktop(qa, allow_eval=True) as env:
                             entry['frame'] not in (state['main']['frame'], state['preview']['frame']))
                 report['cases'].append({'name': name + '-input-role', 'state': entry, 'input_region': region,
                                         'passed': attached and (not region if passive else bool(region)) and
+                                                  mapped(entry['body']) != passive and
                                                   bool(entry['margin_hit']) == (not passive) and
                                                   entry['exstyle'] == entry['expected_exstyle'] and
                                                   not entry['exstyle'] & 0x20})
@@ -207,7 +212,7 @@ with desktop(qa, allow_eval=True) as env:
                 entry = state[target]
                 passed = (entry['repeat_shows'] == 2 and entry['repeat_positions'] >= 2 and
                           entry['rank'] < state['class-prefix']['rank'] and
-                          (index < body_index if passive else index > body_index) and
+                          (not mapped(entry['body']) if passive else mapped(entry['body']) and index > body_index) and
                           entry['exstyle'] == entry['expected_exstyle'])
                 report['cases'].append({'name': name, 'state': state, 'native_stack': stack, 'passed': passed})
         except Exception as error:

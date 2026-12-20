@@ -24,15 +24,18 @@ static void state(void)
     GetWindowRect(window, &rect);
     if (shadow) GetWindowRect(shadow, &shadow_rect);
     printf("{\"event\":\"state\",\"rect\":[%ld,%ld,%ld,%ld],\"selected_monitor\":%d,\"maximized\":%d,"
-           "\"minimized\":%d,\"fullscreen_callbacks\":%u,\"layout_callbacks\":%u,"
+           "\"minimized\":%d,\"paint_pending\":%d,\"fullscreen_callbacks\":%u,\"layout_callbacks\":%u,"
            "\"body\":%lu,\"frame\":%lu,\"shadow\":%lu,\"shadow_visible\":%d,"
-           "\"shadow_rect\":[%ld,%ld,%ld,%ld],\"max_proposals\":%u,\"proposal_wrong_monitor\":%d,"
+           "\"resize_border\":[%d,%d],\"shadow_rect\":[%ld,%ld,%ld,%ld],\"max_proposals\":%u,\"proposal_wrong_monitor\":%d,"
            "\"first_proposal\":[%ld,%ld,%ld,%ld]}\n", rect.left, rect.top, rect.right, rect.bottom,
            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == selected_monitor, IsZoomed(window),
-           IsIconic(window), fullscreen_callbacks, layout_callbacks,
+           IsIconic(window), hold_paint && GetUpdateRect(window, NULL, FALSE),
+           fullscreen_callbacks, layout_callbacks,
            (unsigned long)(ULONG_PTR)GetPropA(window, "__wine_x11_whole_window"),
            (unsigned long)(ULONG_PTR)GetPropA(window, "__wine_x11_wm_window"),
            (unsigned long)(ULONG_PTR)GetPropA(shadow, "__wine_x11_whole_window"), IsWindowVisible(shadow),
+           GetSystemMetricsForDpi(SM_CXSIZEFRAME, GetDpiForWindow(window)),
+           GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(window)),
            shadow_rect.left, shadow_rect.top, shadow_rect.right, shadow_rect.bottom,
            max_proposals, proposal_wrong_monitor,
            first_proposal.left, first_proposal.top, first_proposal.right, first_proposal.bottom);

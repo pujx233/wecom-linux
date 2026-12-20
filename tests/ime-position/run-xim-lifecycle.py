@@ -20,7 +20,7 @@ r.mkdir(parents=True, exist_ok=True)
 def function(name, source=None):
     if source is None:
         source = src
-    match = re.search(r'^(?:static )?(?:void|BOOL|int) (?:WINAPI )?' + name + r'\([^;]*?\n\{', source, re.M)
+    match = re.search(r'^(?:static )?(?:void|BOOL|int|UINT) (?:WINAPI )?' + name + r'\([^;]*?\n\{', source, re.M)
     assert match, name
     end, depth = match.end(), 1
     while depth:
@@ -118,7 +118,10 @@ NtUserMessageCall (HWND hwnd, UINT msg, uintptr_t p, intptr_t value, void *data,
     assert (msg == WM_WINE_IME_RESET);
     xim_reset (hwnd);
 }
-static unsigned updates, notifications, resets;
+#define LOWORD(x) ((x) & 0xffff)
+#define HIWORD(x) ((x) >> 16)
+#define MAKELONG(a,b) ((a) | ((b) << 16))
+static unsigned updates, notifications, resets, last_cursor;
 static XIC last_reset;
 static int destroy_during_reset, destroy_callback;
 static struct xim_input_context *explicit_destroy_context;
@@ -153,6 +156,7 @@ static void
 post_ime_update (HWND hwnd, UINT pos, WCHAR *comp, WCHAR *result)
 {
     updates++;
+    last_cursor = pos;
 }
 struct thread_data
 {
@@ -179,7 +183,7 @@ X11DRV_get_ic (HWND hwnd)
 #define XFree(p) free (p)
 #define XFlush(d) ((void)0)
 '''
-source_functions = ['release_xim_context', 'xim_update_comp_string', 'xic_preedit_start',
+source_functions = ['release_xim_context', 'xim_utf16_offset', 'post_preedit', 'xim_update_comp_string', 'xic_preedit_start',
                     'xic_preedit_done', 'xic_destroy', 'xim_reset', 'xim_destroy_ic', 'xim_set_focus']
 functions = '\n'.join(function(name) for name in source_functions)
 functions += '\n' + function('reset_native_ime', imm) + function('ImeSetActiveContext', imm)
@@ -257,6 +261,19 @@ destroy_ic (XIC xic)
 int
 main (void)
 {
+    struct xim_input_context preedit = {0};
+    const WCHAR supplementary[] = {0xd842, 0xdfb7, 'a'};
+    xim_update_comp_string (&preedit, 0, 0, supplementary, 3);
+    preedit.cursor_pos = MAKELONG (1, 2);
+    post_preedit (&preedit);
+    assert (last_cursor == MAKELONG (2, 3));
+    xim_update_comp_string (&preedit, 0, 1, NULL, 0);
+    preedit.cursor_pos = MAKELONG (0, 1);
+    post_preedit (&preedit);
+    assert (last_cursor == MAKELONG (0, 1));
+    assert (preedit.comp_str[0] == 'a' && !preedit.comp_str[1]);
+    free (preedit.comp_str);
+
     for (unsigned i = 0; i < 100; i++)
         {
             create (1);

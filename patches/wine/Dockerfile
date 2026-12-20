@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
     g++-mingw-w64-x86-64 g++-mingw-w64-i686 \
     libdbus-1-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev libxext-dev \
-    libxi-dev libxrandr-dev libxrender-dev libxcursor-dev libxcomposite-dev libxdamage-dev \
+    libxi-dev libxrandr-dev libxrender-dev libxcursor-dev libxcomposite-dev \
     libxinerama-dev libxfixes-dev libxkbcommon-dev libxkbregistry-dev libwayland-dev \
     libasound2-dev libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libusb-1.0-0-dev \
     libavcodec-dev libavformat-dev libavutil-dev libgnutls28-dev libkrb5-dev \

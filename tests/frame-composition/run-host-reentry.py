@@ -61,16 +61,18 @@ with desktop(qa) as env:
                 (r'Absolute upper-left X:\s+(-?\d+)', r'Absolute upper-left Y:\s+(-?\d+)')]
 
     def move(xid, point):
-        x.XMoveWindow(display, xid, *point)
+        native = [v - border for v in point]
+        x.XMoveWindow(display, xid, *native)
         x.XSync(display, 0)
         deadline = time.monotonic() + 3
-        while position(xid) != point:
+        while position(xid) != native:
             assert time.monotonic() < deadline, 'private WM did not apply external move'
             time.sleep(.01)
 
     try:
         for frame in (('0', '1') if args.frames == 'both' else (args.frames,)):
             env['WINE_X11_OWNED_FRAME'] = frame
+            border = 4 if frame == '1' else 0  # System sizing border at 96 DPI
             for mode in ('host', 'frame', 'application', 'adjust'):
                 name = f'frame-{frame}-{mode}'
                 case = report['cases'][name] = {'events': [], 'passed': False}
@@ -115,7 +117,8 @@ with desktop(qa) as env:
                         final = wait('dispatch')
                         expected = [600, 350] if mode in ('host', 'frame') else [800, 400]
                         case['expected'] = expected
-                        case['passed'] = final['rect'][:2] == expected and final['native_position'] == expected
+                        case['passed'] = final['rect'][:2] == expected and final['native_position'] == [
+                            v - border for v in expected]
                     except Exception as error:
                         case['error'] = str(error) or type(error).__name__
                     finally:

@@ -1,4 +1,4 @@
-/* Hold the message loop between layout, painting, and the final shared-frame copy. */
+/* Check the pending resize before the native size acknowledgement. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -82,7 +82,7 @@ int main(void)
             paint(RGB(64, 96, 192));
             fputs("FRAME_SYNC_RESIZE_END\n", stderr);
             fflush(stderr);
-            /* No message dispatch here: the frame copy is still queued. */
+            /* Keep the native size acknowledgement queued. */
         }
         else if (!strcmp(command, "layout"))
         {

@@ -42,10 +42,14 @@ with tempfile.TemporaryDirectory(prefix='run-', dir=qa) as temporary:
         "runpy.run_path(str(pathlib.Path(__file__).with_name('prepare-startup-real.py')), run_name='__main__')\n")
     (scripts / 'ibus-xim.py').write_text("import os, sys\nos.environ['TEST_XIM_LAUNCH'] = '1'\n"
                                          "os.execvp(sys.argv[1], sys.argv[1:])\n")
+    # The panel runs at 200% while the client below uses WECOM_DPI=96.
+    (scripts / 'display_geometry.py').write_text('print(192)\n')
     (scripts.parent / 'configs').mkdir()
     (scripts.parent / 'configs/dll-overrides.txt').write_text('')
     for name in ('fonts-install.reg', 'fonts-replacements.reg'):
         (scripts.parent / 'configs' / name).write_text('REGEDIT4\n')
+    (scripts.parent / 'configs/application.sha256').write_text('test-app test-mail\n')
+    (scripts.parent / 'configs/fonts.sha256').write_text('test-fonts\n')
     fonts = files / 'template/drive_c/windows/Fonts'
     fonts.mkdir(parents=True)
     (fonts / 'test.ttf').write_bytes(b'test font')
@@ -56,12 +60,13 @@ with tempfile.TemporaryDirectory(prefix='run-', dir=qa) as temporary:
     for name in ('system.reg', 'user.reg', 'userdef.reg'):
         (files / 'template' / name).write_text('"USERNAME"="wecom"\n')
     (files / 'template/.wecom-application').write_text('test-revision\n')
+    (files / 'template/.wecom-application.sha256').write_text('test-revision test-app test-mail\n')
     manifest = files / 'wine-prefix-files.json'
+    package = runpy.run_path(str(repo / 'packaging/package.py'))
+    spec = json.loads((repo / 'packaging/release.json').read_text())
     if installed:
         shutil.copy2(installed / manifest.name, manifest)
     else:
-        spec = json.loads((repo / 'packaging/release.json').read_text())
-        package = runpy.run_path(str(repo / 'packaging/package.py'))
         manifest.write_text(json.dumps(package['prefix_components'](spec['wine_components'])))
     for source in set(json.loads(manifest.read_text()).values()):
         path = files / source
@@ -77,6 +82,46 @@ with tempfile.TemporaryDirectory(prefix='run-', dir=qa) as temporary:
     backup = Path('AppData/Roaming/Tencent/WeMail/WeMailBak/Base')
     (files / 'template/drive_c/users/wecom' / backup).mkdir(parents=True)
     (files / 'template/drive_c/users/wecom' / backup / 'base.ini').write_text('new')
+
+    def check_template_digests():
+        stage = root / 'template-modes'
+        staged = stage / 'files'
+        shutil.copytree(files, staged)
+        template = staged / 'template'
+        application = (template / app).parent
+        mail = template / 'drive_c/users/wecom' / backup
+        fonts = template / 'drive_c/windows/Fonts'
+        wemail = application / spec['wecom_version'] / 'wemail'
+        (wemail / 'platforms').mkdir(parents=True)
+        (wemail / 'WeMail.exe').touch()
+        (wemail / 'platforms/qwindows.dll').touch()
+        symbol = wemail.parent / ('FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/'
+                                  'assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg')
+        symbol.parent.mkdir(parents=True)
+        symbol.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+                          '<rect width="8" height="16" fill="#336699"/></svg>')
+        # A build with umask 002 must describe the same installed files as one with umask 022.
+        for path in (template / app, mail / 'base.ini', fonts / 'test.ttf'):
+            path.chmod(0o664)
+        build = argparse.Namespace(stage=stage, wine_source=manifest, xlib_source=manifest)
+        with patch('builtins.print'):
+            package['write_metadata'](build, repo, dict(spec, wine_components={}), staged,
+                                      template, application, manifest, b'')
+        package['normalize_modes'](stage)
+        for size in (16, 32):
+            rendered = template / f'wecom-compat/tray/64x64-cfc71b83-{size}.argb'
+            row = bytes.fromhex('ff336699') * (size // 2) + bytes(2 * size)
+            assert rendered.read_bytes() == row * size
+        configs = template / 'wecom-compat/configs'
+        digest = package['digest_runtime']
+        expected = [digest(application), digest(mail), digest(fonts)]
+        actual = (configs / 'application.sha256').read_text().split() + (configs / 'fonts.sha256').read_text().split()
+        assert actual == expected, (actual, expected)
+        recorded = (template / '.wecom-application.sha256').read_text().split()
+        assert recorded == [spec['package_version'], *expected[:2]], recorded
+        report.append({'case': stage.name, 'passed': True})
+
+    check_template_digests()
     for name in ('wine', 'wineserver'):
         executable = files / 'wine/bin' / name
         executable.write_text('''#!/usr/bin/env python3
@@ -106,6 +151,8 @@ with open(os.environ['TEST_CALLS'], 'a') as output:
                             'registry_import': registry_import,
                             'startup_prepared': os.environ.get('WECOM_STARTUP_PREPARED'),
                             'private_xim': os.environ.get('TEST_XIM_LAUNCH'),
+                            'tray_dpi': os.environ.get('WINE_X11_GNOME_TRAY_DPI'),
+                            'tray_icons': os.environ.get('WINE_X11_TRAY_ICONS'),
                             'frame': os.environ.get('WINE_X11_OWNED_FRAME'),
                             'preload': os.environ.get('LD_PRELOAD'),
                             'locale': {key: os.environ.get(key) for key in
@@ -196,6 +243,7 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
             env['WECOM_SHARED_PE_IMAGE'] = pe_cache
         if not args.clean_env:
             env.update({key: 'inherited-invalid-value' for key in blocked})
+            env.update(WINE_X11_GNOME_TRAY_DPI='144', WINE_X11_TRAY_ICONS='/old/tray')
         env.update(WECOM_PREFIX=str(prefix), WINEPREFIX=str(prefix), XDG_DATA_HOME=str(data),
                    WECOM_WINE_BIN=str(files / 'wine/bin/wine'),
                    WECOM_WINESERVER=str(files / 'wine/bin/wineserver'), TEST_CALLS=str(calls),
@@ -223,7 +271,7 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
             stamp_path.write_text(json.dumps({'runtime': 'other-runtime' if other_runtime else 'test-runtime'}))
         if configured or font_state_current:
             language = subprocess.check_output(['python3', str(scripts / 'select-locale.py')], env=env, text=True).strip()
-            revision = hashlib.sha256((files / 'application-version').read_bytes() + b'REGEDIT4\nREGEDIT4\n').hexdigest()
+            revision = hashlib.sha256(b'test-fonts\nREGEDIT4\nREGEDIT4\n').hexdigest()
             destination = prefix / 'drive_c/windows/Fonts'
             destination.mkdir(parents=True, exist_ok=True)
             shutil.copy2(fonts / 'test.ttf', destination / 'test.ttf')
@@ -315,8 +363,8 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
                 if mode == 'upgrade' and not busy:
                     stamp = json.loads((prefix / '.wecom-display-fonts.json').read_text())
                     assert stamp['locale'] == language['LC_CTYPE'], stamp
-                named = (mode != 'direct' and session == 'wayland' and 'GNOME' in desktop.split(':')
-                         and xim == '@im=ibus' and os.access('/usr/libexec/ibus-x11', os.X_OK))
+                gnome = session == 'wayland' and 'GNOME' in desktop.split(':')
+                named = mode != 'direct' and gnome and xim == '@im=ibus' and os.access('/usr/libexec/ibus-x11', os.X_OK)
                 assert bool(launch['private_xim']) == named, (name, launch)
                 assert all(not event['private_xim'] for event in events if event is not launch), (name, events)
                 native_ime = (cef_ime if cef_ime is not None else '1') == '1'
@@ -326,6 +374,8 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
                 use_explorer = not reuse_desktop
                 if mode != 'direct':
                     assert launch['frame'] == '1', (name, launch)
+                    assert launch['tray_dpi'] == ('192' if gnome else None), (name, launch)
+                    assert launch['tray_icons'] == (str(scripts.parent / 'tray') if gnome else None), (name, launch)
                 if use_explorer:
                     assert launch['args'][:2] == ['explorer.exe', '/desktop'], (name, launch)
                 else:
@@ -441,6 +491,7 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
     first_target = next(t for t, src in modules.items() if src == first)
     replacement = root / 'replacement'
     shutil.copytree(files, replacement)
+    (replacement / 'template/wecom-compat/configs/application.sha256').write_text('new-app test-mail\n')
     (replacement / 'application-version').write_text('5.0.test changed-revision\n')
     (replacement / 'wine-runtime-id').write_text('replacement-runtime\n')
     (replacement / 'template' / app).write_bytes(b'changed application')
@@ -485,6 +536,44 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
         assert json.loads(settings.read_text())['runtime'] == (selected / 'wine-runtime-id').read_text().strip()
         report.append({'case': name, 'passed': True})
 
+    def runtime_only_upgrade():
+        data = root / 'wine-only-upgrade'
+        prefix = data / 'wecom/prefix'
+        # Let start.sh relocate the template profile just as it does for a new user.
+        env = os.environ | dict(XDG_DATA_HOME=str(data), TEST_CALLS=str(data / 'calls'),
+                                TEST_PREPARES=str(data / 'prepares'), WECOM_DPI='96')
+        subprocess.run(['bash', files / 'start.sh'], env=env, check=True, capture_output=True, timeout=12)
+        update = root / 'runtime-only'
+        shutil.copytree(files, update)
+        (update / 'application-version').write_text('5.0.test another-revision\n')
+        (update / 'wine-runtime-id').write_text('another-runtime\n')
+        (update / first).write_bytes(b'new module')
+        paths = [prefix / app, prefix / 'drive_c/windows/Fonts/test.ttf',
+                 prefix / 'drive_c/users' / os.environ['USER'] / backup / 'base.ini']
+        before = [p.stat().st_ctime_ns for p in paths]
+        subprocess.run(['bash', update / 'start.sh'], env=env, check=True, capture_output=True, timeout=12)
+        assert (prefix / first_target).read_bytes() == b'new module'
+        assert (prefix / '.wecom-application').read_text().strip() == 'another-revision'
+        assert (prefix / '.wecom-application.sha256').read_text() == 'another-revision test-app test-mail\n'
+        assert [p.stat().st_ctime_ns for p in paths] == before
+        report.append({'case': data.name, 'passed': True})
+
+        # A pre-digest launcher overwrites the files and release marker but leaves the new digest behind.
+        marker = prefix / '.wecom-application'
+        marker.write_text('5.0.13.6005-5\n')
+        paths[0].write_bytes(b'old application')
+        paths[2].write_bytes(b'old mail')
+        calls = data / 'calls'
+        calls.write_text('')
+        subprocess.run(['bash', update / 'start.sh'], env=env, check=True, capture_output=True, timeout=12)
+        assert paths[0].read_bytes() == b'new application' and paths[2].read_text() == 'new'
+        assert marker.read_text().strip() == 'another-revision'
+        commands = [json.loads(line)['args'] for line in calls.read_text().splitlines()]
+        settings = {cmd[4]: cmd[8] for cmd in commands if cmd[:2] == ['reg', 'add']}
+        assert settings == {'Version': '5.0.test', 'WeMeetDir': r'C:\Program Files (x86)\WXWork\5.0.test\WeMeet'}
+        report.append({'case': 'upgrade-after-legacy-downgrade', 'passed': True})
+
+    runtime_only_upgrade()
     for failure in ('reg-add', 'second-dll'):
         for retry in (False, True):
             interrupted_update(failure, retry)
@@ -517,6 +606,25 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
         assert settings['dpi'] == expected and settings['manual'] == manual and 'pending_dpi' not in settings
         report.append({'case': data.name, 'passed': True})
 
+    # A restored template must not turn its 192 DPI into a manual override.
+    data = root / 'restore-both-registries'
+    prefix = data / 'wecom/prefix'
+    prefix.mkdir(parents=True)
+    stamp = prefix / '.wecom-display-fonts.json'
+    stamp.write_text(json.dumps({'dpi': 120, 'manual': False}))
+    template = data / 'staged'
+    shutil.copytree(files / 'template', template)
+    (template / 'user.reg').write_text('[Control Panel\\\\Desktop]\n"LogPixels"=dword:000000c0\n')
+    subprocess.run([sys.executable, str(files / 'relocate-prefix.py'), str(template), os.environ['USER'],
+                    '--restore-to', str(prefix)], check=True)
+    with patch.dict(os.environ, TEST_CALLS=str(data / 'calls')), patch('builtins.print'), \
+            patch.dict(configure.__globals__, desktop_dpi=lambda: 120):
+        os.environ.pop('WECOM_DPI', None)
+        configure(files, prefix, idle_checked=True)
+    restored = json.loads(stamp.read_text())
+    assert restored['dpi'] == 120 and not restored['manual'], restored
+    report.append({'case': data.name, 'passed': True})
+
     proc = root / 'proc'
     process = proc / '1234'
     process.mkdir(parents=True)
@@ -526,6 +634,10 @@ if pathlib.Path(sys.argv[0]).name == 'wineserver' and os.environ.get('TEST_BUSY'
     (process / 'cmdline').write_bytes(b'WXWork.exe\0')
     assert prefix_state(root, proc) == State.WECOM
     assert prefix_state(files, proc) == State.IDLE
+    with patch.object(subprocess, 'run') as waits:
+        assert wait_idle(root, server, proc) == 124
+        waits.assert_not_called()
+    report.append({'case': 'running-client-no-server-wait', 'passed': True})
     with patch.object(Path, 'read_bytes', side_effect=PermissionError()), \
             patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 124)) as calls:
         assert wait_idle(root, server, proc) == 2

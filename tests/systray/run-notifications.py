@@ -147,7 +147,7 @@ with desktop(qa, bare=True) as env:
         for bits, compiler in (('32', 'i686-w64-mingw32-gcc'), ('64', 'x86_64-w64-mingw32-gcc')):
             executable = qa / ('notify-' + bits + '.exe')
             subprocess.run([compiler, '-O2', '-Wall', '-Wextra', '-Werror',
-                str(Path(__file__).with_name('tray.c')), '-o', str(executable), '-lshell32', '-lgdi32', '-luser32'],
+                str(Path(__file__).with_name('tray.c')), '-o', str(executable), '-limm32', '-lshell32', '-lgdi32', '-luser32'],
                 capture_output=True, text=True, check=True)
             with (qa / ('wine-' + bits + '.log')).open('w') as log:
                 app = subprocess.Popen([str(qa / 'wine/bin/wine'), str(executable)], env=env,

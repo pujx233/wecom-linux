@@ -132,10 +132,11 @@ def desktop(qa, size='1600x1000', bare=False, second_monitor=None, software=True
                 if lock in activated:
                     continue
                 try:
-                    owner_pid = int(lock.read_text().strip())
+                    owner = lock.read_text().strip()
                 except FileNotFoundError:
                     continue
-                if owner_pid in shell_pids:
+                # Another X server can create its lock just before writing the PID.
+                if owner and int(owner) in shell_pids:
                     number = lock.name[2:-5]
                     with socket.socket(socket.AF_UNIX) as client:
                         client.settimeout(1)

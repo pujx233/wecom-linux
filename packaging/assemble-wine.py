@@ -7,16 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from package import digest, digest_runtime, require
-
-
-def source_tree(source, directory):
-    # Hash the archive bytes, including the CRLF data files under ws2_32.
-    index = directory / 'index.git'
-    subprocess.run(['git', 'init', '-q', '--bare', '--object-format=sha1', index], check=True)
-    git = ['git', '-c', 'core.autocrlf=false', f'--git-dir={index}', f'--work-tree={source}']
-    subprocess.run([*git, 'add', '--force', '--all', '--', '.'], cwd=source, check=True)
-    return subprocess.check_output([*git, 'write-tree'], cwd=source, text=True).strip()
+from package import digest, digest_runtime, require, source_tree
 
 
 def main():

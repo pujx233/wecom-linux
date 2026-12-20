@@ -1,5 +1,5 @@
 diff --git a/dlls/imm32/ime.c b/dlls/imm32/ime.c
-index a6663d797221..406613d8bf52 100644
+index a6663d797221..d5f771ce0d77 100644
 --- a/dlls/imm32/ime.c
 +++ b/dlls/imm32/ime.c
 @@ -56,6 +56,8 @@ struct ime_private
@@ -350,7 +350,26 @@ index a6663d797221..406613d8bf52 100644
      }
      return TRUE;
  }
-@@ -723,6 +786,9 @@ BOOL WINAPI NotifyIME( HIMC himc, DWORD action, DWORD index, DWORD value )
+@@ -563,6 +626,18 @@ BOOL WINAPI ImeProcessKey( HIMC himc, UINT vkey, LPARAM lparam, BYTE *state )
+     ret = TRUE; /* TODO: should be ctx->fOpen */
+     switch (LOWORD(vkey))
+     {
++        case VK_ESCAPE:
++        {
++            struct ime_private *priv;
++
++            /* An idle input context must not turn a menu's Escape into VK_PROCESSKEY. */
++            if ((priv = ImmLockIMCC( ctx->hPrivate )))
++            {
++                ret = priv->in_composition;
++                ImmUnlockIMCC( ctx->hPrivate );
++            }
++            break;
++        }
+         case VK_SHIFT:
+         case VK_CONTROL:
+         case VK_CAPITAL:
+@@ -723,6 +798,9 @@ BOOL WINAPI NotifyIME( HIMC himc, DWORD action, DWORD index, DWORD value )
      case NI_CONTEXTUPDATED:
          switch (value)
          {
@@ -360,7 +379,7 @@ index a6663d797221..406613d8bf52 100644
          case IMC_SETCOMPOSITIONFONT:
              if ((priv = ImmLockIMCC( ctx->hPrivate )))
              {
-@@ -771,7 +837,12 @@ BOOL WINAPI NotifyIME( HIMC himc, DWORD action, DWORD index, DWORD value )
+@@ -771,7 +849,12 @@ BOOL WINAPI NotifyIME( HIMC himc, DWORD action, DWORD index, DWORD value )
          case CPS_CANCEL:
              input_context_set_comp_str( ctx, NULL, 0 );
              if ((msg = ime_set_composition_status( himc, FALSE )))
@@ -855,7 +874,7 @@ index 28acfe8bc244..e52956c7c8ea 100644
      default:
          ERR( "Unknown IME driver call %#x\n", call );
 diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
-index df09c34122e8..f8a7ec058f5a 100644
+index df09c34122e8..34193d1c55ee 100644
 --- a/dlls/win32u/input.c
 +++ b/dlls/win32u/input.c
 @@ -39,6 +39,7 @@
@@ -883,12 +902,27 @@ index df09c34122e8..f8a7ec058f5a 100644
      struct object_lock lock = OBJECT_LOCK_INIT;
      const desktop_shm_t *desktop_shm;
      BOOL ret = TRUE;
-@@ -845,6 +849,13 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
+@@ -845,6 +849,28 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
      RECT rect;
  
      if (!pt) return FALSE;
 +    if (context && context->generation == thread_info->mouse_input_generation)
 +    {
++        POINT pointer = {0};
++
++        /* A menu can poll without dispatching mouse messages. The initial host
++         * pointer may differ from the menu anchor, so compare successive samples. */
++        if (user_driver->pGetCursorPos( &pointer ))
++        {
++            if (context->sampled && (context->pointer.x != pointer.x || context->pointer.y != pointer.y))
++            {
++                thread_info->mouse_input_generation++;
++                *pt = pointer;
++                goto map_point;
++            }
++            context->pointer = pointer;
++            context->sampled = TRUE;
++        }
 +        *pt = context->point;
 +        TRACE_(cursor)( "tray cursor scope hit point %s generation %s\n",
 +                        wine_dbgstr_point(pt), wine_dbgstr_longlong(context->generation) );
@@ -897,7 +931,7 @@ index df09c34122e8..f8a7ec058f5a 100644
  
      while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
      {
-@@ -858,6 +869,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
+@@ -858,6 +884,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
      if (NtGetTickCount() - last_change > 100) ret = user_driver->pGetCursorPos( pt );
      if (!ret) return FALSE;
  
@@ -905,7 +939,7 @@ index df09c34122e8..f8a7ec058f5a 100644
      SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
      rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
      *pt = *(POINT *)&rect.left;
-@@ -2077,7 +2089,7 @@ BOOL WINAPI NtUserReleaseCapture(void)
+@@ -2077,7 +2104,7 @@ BOOL WINAPI NtUserReleaseCapture(void)
   */
  static HWND set_focus_window( HWND hwnd )
  {
@@ -914,7 +948,7 @@ index df09c34122e8..f8a7ec058f5a 100644
      BOOL ret;
  
      SERVER_START_REQ( set_focus_window )
-@@ -2094,19 +2106,13 @@ static HWND set_focus_window( HWND hwnd )
+@@ -2094,19 +2121,13 @@ static HWND set_focus_window( HWND hwnd )
      {
          send_message( previous, WM_KILLFOCUS, (WPARAM)hwnd, 0 );
  
@@ -936,7 +970,34 @@ index df09c34122e8..f8a7ec058f5a 100644
  
          NtUserNotifyWinEvent( EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, 0 );
  
-@@ -2386,6 +2392,7 @@ static void display_caret( HWND hwnd, const RECT *r )
+@@ -2226,7 +2247,12 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+ done:
+     if (hwnd)
+     {
+-        if (hwnd == NtUserGetForegroundWindow()) user_driver->pActivateWindow( hwnd, previous );
++        const struct notify_icon_cursor_context *tray = get_user_thread_info()->notify_icon_cursor;
++
++        /* A tray callback may foreground its owner for keyboard input. Native
++         * activation would also restore a minimized window and dismiss the menu. */
++        if (hwnd == NtUserGetForegroundWindow() && !(tray && tray->menu_owner == hwnd && is_iconic( hwnd )))
++            user_driver->pActivateWindow( hwnd, previous );
+         clip_fullscreen_window( hwnd, FALSE );
+     }
+     return TRUE;
+@@ -2326,7 +2352,11 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
+  */
+ BOOL WINAPI NtUserSetForegroundWindow( HWND hwnd )
+ {
+-    return set_foreground_window( hwnd, FALSE, FALSE );
++    const struct notify_icon_cursor_context *tray = get_user_thread_info()->notify_icon_cursor;
++
++    /* The shell click is delivered via D-Bus, so it does not update the
++     * application's last input time. Only the tray owner may use that click. */
++    return set_foreground_window( hwnd, FALSE, tray && tray->menu_owner == hwnd );
+ }
+ 
+ /*******************************************************************
+@@ -2386,6 +2416,7 @@ static void display_caret( HWND hwnd, const RECT *r )
      /* do not use DCX_CACHE here, since coördinates are in logical units */
      if (!(dc = NtUserGetDCEx( hwnd, 0, DCX_USESTYLE )))
          return;
@@ -944,7 +1005,7 @@ index df09c34122e8..f8a7ec058f5a 100644
      mem_dc = NtGdiCreateCompatibleDC(dc);
      if (mem_dc)
      {
-@@ -2396,7 +2403,8 @@ static void display_caret( HWND hwnd, const RECT *r )
+@@ -2396,7 +2427,8 @@ static void display_caret( HWND hwnd, const RECT *r )
          NtGdiSelectBitmap( mem_dc, prev_bitmap );
          NtGdiDeleteObjectApp( mem_dc );
      }
@@ -954,7 +1015,7 @@ index df09c34122e8..f8a7ec058f5a 100644
  }
  
  static unsigned int get_caret_registry_timeout(void)
-@@ -2473,7 +2481,7 @@ BOOL WINAPI NtUserCreateCaret( HWND hwnd, HBITMAP bitmap, int width, int height
+@@ -2473,7 +2505,7 @@ BOOL WINAPI NtUserCreateCaret( HWND hwnd, HBITMAP bitmap, int width, int height
                  }
                  NtGdiDeleteObjectApp( mem_dc );
              }
@@ -963,7 +1024,7 @@ index df09c34122e8..f8a7ec058f5a 100644
          }
      }
      if (!caret_bitmap) return FALSE;
-@@ -2541,6 +2549,10 @@ BOOL WINAPI NtUserDestroyCaret(void)
+@@ -2541,6 +2573,10 @@ BOOL WINAPI NtUserDestroyCaret(void)
      }
      if (caret.bitmap) NtGdiDeleteObjectApp( caret.bitmap );
      caret.bitmap = 0;
@@ -974,7 +1035,7 @@ index df09c34122e8..f8a7ec058f5a 100644
      return ret;
  }
  
-@@ -2589,12 +2601,19 @@ BOOL WINAPI NtUserGetCaretPos( POINT *pt )
+@@ -2589,12 +2625,19 @@ BOOL WINAPI NtUserGetCaretPos( POINT *pt )
      return ret;
  }
  
@@ -999,7 +1060,7 @@ index df09c34122e8..f8a7ec058f5a 100644
  }
  
  /*****************************************************************
-@@ -2635,7 +2654,7 @@ BOOL WINAPI NtUserSetCaretPos( INT x, INT y )
+@@ -2635,7 +2678,7 @@ BOOL WINAPI NtUserSetCaretPos( INT x, INT y )
          r.left = x;
          r.top = y;
          display_caret( hwnd, &r );
@@ -1008,7 +1069,7 @@ index df09c34122e8..f8a7ec058f5a 100644
          NtUserSetSystemTimer( hwnd, SYSTEM_TIMER_CARET, caret.timeout );
      }
      return ret;
-@@ -2670,7 +2689,7 @@ BOOL WINAPI NtUserShowCaret( HWND hwnd )
+@@ -2670,7 +2713,7 @@ BOOL WINAPI NtUserShowCaret( HWND hwnd )
      if (ret && hidden == 1)  /* hidden was 1 so it's now 0 */
      {
          display_caret( hwnd, &r );
@@ -1104,7 +1165,7 @@ index 270fdfb40e6d..e1abb156334c 100644
          NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
          return 0;
 diff --git a/dlls/winex11.drv/xim.c b/dlls/winex11.drv/xim.c
-index e1de83e3077c..176ffae1a703 100644
+index e1de83e3077c..faced298bf42 100644
 --- a/dlls/winex11.drv/xim.c
 +++ b/dlls/winex11.drv/xim.c
 @@ -43,8 +43,24 @@ WINE_DEFAULT_DEBUG_CHANNEL(xim);
@@ -1151,7 +1212,7 @@ index e1de83e3077c..176ffae1a703 100644
  }
  
  static BOOL is_ime_hkl( HKL hkl )
-@@ -116,31 +140,38 @@ static void activate_ime_hkl( HWND hwnd )
+@@ -116,31 +140,64 @@ static void activate_ime_hkl( HWND hwnd )
  
  static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR *comp_str, WCHAR *result_str )
  {
@@ -1166,6 +1227,28 @@ index e1de83e3077c..176ffae1a703 100644
      NtUserMessageCall( hwnd, WINE_IME_POST_UPDATE, cursor_pos, (LPARAM)strings,
                         NULL, NtUserImeDriverCall, FALSE );
 +    free( copy );
++}
++
++/* XIM indexes characters. Win32 composition strings and cursor ranges use UTF-16 units. */
++static UINT xim_utf16_offset( const WCHAR *str, UINT chars )
++{
++    UINT i = 0;
++
++    if (!str) return 0;
++    while (chars-- && str[i])
++    {
++        if (str[i] >= 0xd800 && str[i] <= 0xdbff && str[i + 1] >= 0xdc00 && str[i + 1] <= 0xdfff) i++;
++        i++;
++    }
++    return i;
++}
++
++static void post_preedit( struct xim_input_context *context )
++{
++    UINT start = xim_utf16_offset( context->comp_str, LOWORD( context->cursor_pos ) );
++    UINT end = xim_utf16_offset( context->comp_str, HIWORD( context->cursor_pos ) );
++
++    post_ime_update( context->hwnd, MAKELONG( start, end ), context->comp_str, NULL );
  }
  
 -static void xim_update_comp_string( UINT offset, UINT old_len, const WCHAR *text, UINT new_len )
@@ -1173,10 +1256,15 @@ index e1de83e3077c..176ffae1a703 100644
 +                                    const WCHAR *text, UINT new_len )
  {
 -    UINT len = ime_comp_buf ? wcslen( ime_comp_buf ) : 0;
+-    int diff = new_len - old_len;
 +    UINT len = context->comp_str ? wcslen( context->comp_str ) : 0;
-     int diff = new_len - old_len;
++    int diff;
      WCHAR *ptr;
  
++    offset = xim_utf16_offset( context->comp_str, offset );
++    old_len = context->comp_str ? xim_utf16_offset( context->comp_str + offset, old_len ) : 0;
++    diff = new_len - old_len;
++
      TRACE( "offset %u, old_len %u, text %s\n", offset, old_len, debugstr_wn(text, new_len) );
  
 -    if (!(ptr = realloc( ime_comp_buf, (len + max(0, diff) + 1) * sizeof(WCHAR) )))
@@ -1197,7 +1285,7 @@ index e1de83e3077c..176ffae1a703 100644
  }
  
  void xim_set_result_string( HWND hwnd, const char *str, UINT count )
-@@ -163,9 +194,11 @@ static BOOL xic_preedit_state_notify( XIC xic, XPointer user, XPointer arg )
+@@ -163,9 +220,11 @@ static BOOL xic_preedit_state_notify( XIC xic, XPointer user, XPointer arg )
  {
      XIMPreeditStateNotifyCallbackStruct *params = (void *)arg;
      const XIMPreeditState state = params->state;
@@ -1210,7 +1298,7 @@ index e1de83e3077c..176ffae1a703 100644
  
      switch (state)
      {
-@@ -183,31 +216,45 @@ static BOOL xic_preedit_state_notify( XIC xic, XPointer user, XPointer arg )
+@@ -183,31 +242,45 @@ static BOOL xic_preedit_state_notify( XIC xic, XPointer user, XPointer arg )
  
  static int xic_preedit_start( XIC xic, XPointer user, XPointer arg )
  {
@@ -1264,7 +1352,7 @@ index e1de83e3077c..176ffae1a703 100644
  
      return 0;
  }
-@@ -242,7 +289,8 @@ static DWORD get_comp_cursor_pos( XIMPreeditDrawCallbackStruct *params )
+@@ -242,7 +315,8 @@ static DWORD get_comp_cursor_pos( XIMPreeditDrawCallbackStruct *params )
  static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
  {
      XIMPreeditDrawCallbackStruct *params = (void *)arg;
@@ -1274,7 +1362,7 @@ index e1de83e3077c..176ffae1a703 100644
      size_t text_len;
      XIMText *text;
      WCHAR *output;
-@@ -251,7 +299,7 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
+@@ -251,7 +325,7 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
  
      TRACE( "xic %p, hwnd %p, arg %p\n", xic, hwnd, arg );
  
@@ -1283,7 +1371,7 @@ index e1de83e3077c..176ffae1a703 100644
  
      if (!(text = params->text)) str = NULL;
      else if (!text->encoding_is_wchar) str = text->string.multi_byte;
-@@ -263,18 +311,18 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
+@@ -263,18 +337,18 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
      }
  
      if (!str || !(text_len = strlen( str )) || !(output = malloc( text_len * sizeof(WCHAR) )))
@@ -1302,11 +1390,11 @@ index e1de83e3077c..176ffae1a703 100644
 -    ime_comp_cursor_pos = get_comp_cursor_pos( params );
 -    post_ime_update( hwnd, ime_comp_cursor_pos, ime_comp_buf, NULL );
 +    context->cursor_pos = get_comp_cursor_pos( params );
-+    post_ime_update( hwnd, context->cursor_pos, context->comp_str, NULL );
++    post_preedit( context );
  
      return 0;
  }
-@@ -282,14 +330,15 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
+@@ -282,14 +356,15 @@ static int xic_preedit_draw( XIC xic, XPointer user, XPointer arg )
  static int xic_preedit_caret( XIC xic, XPointer user, XPointer arg )
  {
      XIMPreeditCaretCallbackStruct *params = (void *)arg;
@@ -1325,7 +1413,7 @@ index e1de83e3077c..176ffae1a703 100644
      switch (params->direction)
      {
      case XIMForwardChar:
-@@ -322,11 +371,11 @@ static int xic_preedit_caret( XIC xic, XPointer user, XPointer arg )
+@@ -322,11 +397,11 @@ static int xic_preedit_caret( XIC xic, XPointer user, XPointer arg )
      /* uim implements the preedit_caret callback. This callback is only
         valid when the xim is in non-converted state (ATTR_INPUT).
       */
@@ -1337,11 +1425,11 @@ index e1de83e3077c..176ffae1a703 100644
 -        ime_comp_cursor_pos = MAKELONG( pos, pos );
 -        post_ime_update( hwnd, ime_comp_cursor_pos, ime_comp_buf, NULL );
 +        context->cursor_pos = MAKELONG( pos, pos );
-+        post_ime_update( hwnd, context->cursor_pos, context->comp_str, NULL );
++        post_preedit( context );
      }
  
      return 0;
-@@ -334,21 +383,24 @@ static int xic_preedit_caret( XIC xic, XPointer user, XPointer arg )
+@@ -334,21 +409,24 @@ static int xic_preedit_caret( XIC xic, XPointer user, XPointer arg )
  
  static int xic_status_start( XIC xic, XPointer user, XPointer arg )
  {
@@ -1369,7 +1457,7 @@ index e1de83e3077c..176ffae1a703 100644
      TRACE( "xic %p, hwnd %p, arg %p\n", xic, hwnd, arg );
      return 0;
  }
-@@ -372,7 +424,7 @@ void X11DRV_NotifyIMEStatus( HWND hwnd, UINT status )
+@@ -372,7 +450,7 @@ void X11DRV_NotifyIMEStatus( HWND hwnd, UINT status )
          XFree( attr );
      }
  
@@ -1378,7 +1466,7 @@ index e1de83e3077c..176ffae1a703 100644
      XFlush( x11drv_thread_data()->display );
  }
  
-@@ -385,12 +437,14 @@ BOOL xim_init( const WCHAR *input_style )
+@@ -385,12 +463,14 @@ BOOL xim_init( const WCHAR *input_style )
      static const WCHAR overthespotW[] = {'o','v','e','r','t','h','e','s','p','o','t',0};
      static const WCHAR rootW[] = {'r','o','o','t',0};
  
@@ -1394,7 +1482,7 @@ index e1de83e3077c..176ffae1a703 100644
      {
          WARN("Could not set locale modifiers.\n");
          return FALSE;
-@@ -409,7 +463,6 @@ BOOL xim_init( const WCHAR *input_style )
+@@ -409,7 +489,6 @@ BOOL xim_init( const WCHAR *input_style )
      return TRUE;
  }
  
@@ -1402,7 +1490,7 @@ index e1de83e3077c..176ffae1a703 100644
  static void xim_destroy( XIM xim, XPointer user, XPointer arg );
  
  static XIM xim_create( struct x11drv_thread_data *data )
-@@ -458,21 +511,25 @@ static XIM xim_create( struct x11drv_thread_data *data )
+@@ -458,21 +537,25 @@ static XIM xim_create( struct x11drv_thread_data *data )
      return xim;
  }
  
@@ -1437,7 +1525,7 @@ index e1de83e3077c..176ffae1a703 100644
  }
  
  void xim_thread_attach( struct x11drv_thread_data *data )
-@@ -481,47 +538,63 @@ void xim_thread_attach( struct x11drv_thread_data *data )
+@@ -481,47 +564,63 @@ void xim_thread_attach( struct x11drv_thread_data *data )
      int i, count;
      char **list;
  
@@ -1515,7 +1603,7 @@ index e1de83e3077c..176ffae1a703 100644
      TRACE( "xim %p, hwnd %p/%lx\n", xim, hwnd, win );
  
      preedit = XVaCreateNestedList( 0, XNFontSet, fontSet,
-@@ -542,6 +615,8 @@ static XIC xic_create( XIM xim, HWND hwnd, Window win )
+@@ -542,6 +641,8 @@ static XIC xic_create( XIM xim, HWND hwnd, Window win )
  
      XFree( preedit );
      XFree( status );
@@ -1524,7 +1612,7 @@ index e1de83e3077c..176ffae1a703 100644
  
      return xic;
  }
-@@ -555,7 +630,7 @@ XIC X11DRV_get_ic( HWND hwnd )
+@@ -555,7 +656,7 @@ XIC X11DRV_get_ic( HWND hwnd )
      if (!(data = get_win_data( hwnd ))) return 0;
      x11drv_thread_data()->last_xic_hwnd = hwnd;
      if (!(ret = data->xic) && (xim = x11drv_thread_data()->xim))
@@ -1533,7 +1621,7 @@ index e1de83e3077c..176ffae1a703 100644
      release_win_data( data );
  
      return ret;
-@@ -563,23 +638,158 @@ XIC X11DRV_get_ic( HWND hwnd )
+@@ -563,23 +664,158 @@ XIC X11DRV_get_ic( HWND hwnd )
  
  void xim_set_focus( HWND hwnd, BOOL focus )
  {
@@ -1701,7 +1789,7 @@ index e1de83e3077c..176ffae1a703 100644
  
      if (!(data = get_win_data( hwnd )) || !data->xic)
      {
-@@ -587,16 +797,44 @@ BOOL X11DRV_SetIMECompositionRect( HWND hwnd, RECT rect )
+@@ -587,16 +823,44 @@ BOOL X11DRV_SetIMECompositionRect( HWND hwnd, RECT rect )
          return FALSE;
      }
  

@@ -143,6 +143,11 @@ int main(int argc, char **argv)
                 UpdateWindow(shadow);
             }
         }
+        else if (!strcmp(command, "move-pending"))
+        {
+            api_ok &= SetWindowPos(body, NULL, 420, 320, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            api_ok &= SetWindowPos(body, NULL, 400, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         else if (!strcmp(command, "move-hidden"))
             api_ok &= SetWindowPos(body, NULL, 650, 320, 380, 280, SWP_NOZORDER | SWP_NOACTIVATE);
         else if (!strcmp(command, "maximize")) ShowWindow(body, SW_MAXIMIZE);

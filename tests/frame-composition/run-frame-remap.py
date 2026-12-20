@@ -167,11 +167,11 @@ try:
                 assert ready['rect'] == normal and initial['body_rect'] == normal, (ready, initial)
                 assert initial['parent'] != initial['root'], 'WM container was not installed'
                 case['checks']['native_role'] = (ready['frame'] != ready['body']) == (frame == '1')
-                expected_extents = [10, 10, 10, 10] if decoration == 'shadow' else [0, 0, 0, 0]
+                expected_extents = [4] * 4 if frame == '1' else [0] * 4
                 case['checks']['declared_extents'] = initial['gtk_extents'] == expected_extents
                 original_frame = initial['frame_rect']
                 if operation == 'initial-move':
-                    case['checks']['first_map_request'] = initial['first_map_xy'] == normal[:2]
+                    case['checks']['first_map_request'] = initial['first_map_xy'] == original_frame[:2]
                 if operation == 'maximize':
                     maximized = request('maximize')
                     maximum = native()
@@ -208,7 +208,7 @@ try:
                                       if operation == 'hidden-move' else original_frame)
                     if operation == 'maximize':
                         expected = [0, 0, 1600, 960]
-                        expected_frame = expected
+                        expected_frame = [-4, -4, 1604, 964] if frame == '1' else expected
                         states = subprocess.check_output(['xprop', '-id', str(shown['frame']), '_NET_WM_STATE'],
                                                          env=env, text=True)
                         case['shown_state'] = states.strip()
@@ -297,28 +297,35 @@ try:
                 and ready['rect'] == [400, 300, 640, 460])
             if clean:
                 case['checks']['unconsumed_native_origin'] = before['body_rect'] == [0, 0, 240, 160]
+            else:
+                # Temporary reparent coordinates can become the final WM placement if there
+                # is no later client move (readback). Queue a known move behind the stale event.
+                pending_request('move-pending')
+                before = barrier()
+                case['checks']['explicit_move_pending'] = (
+                    before['mapping_held'] and before['frame_rect'] == [400, 300, 640, 460] and
+                    before['held_requests'] and before['held_requests'][-1]['x'] == 400 and
+                    before['held_requests'][-1]['y'] == 300)
             attached = pending_request('attach')
             case['checks']['late_declared_layer'] = attached['shadow_frame'] == ready['frame']
-            deadline = time.monotonic() + 5
-            while True:
-                pending = pending_native()
-                layer_requests = [request for request in pending['held_requests'] if request['mask'] & 0x0c]
-                if layer_requests: break
-                assert time.monotonic() < deadline, 'Declared layer did not submit its bounds before the Map ACK'
-                pending_request('dispatch')
-            case['pending_layout_requests'] = layer_requests
-            case['checks']['pending_native_config'] = all(
-                (request['x'], request['y'], request['width'], request['height']) == (390, 290, 260, 180)
-                for request in layer_requests) and all(
-                (request['x'], request['y']) in ((400, 300), (390, 290)) for request in pending['held_requests'])
+            # The owner is still waiting for the Map ACK. A late shadow must not
+            # move or resize that native window, even at a temporary WM origin.
+            pending = barrier()
+            case['checks']['pending_native_config'] = (
+                pending['frame_rect'] == before['frame_rect'] and
+                pending['held_requests'] == before['held_requests'])
             case['checks']['pending_application_position'] = attached['rect'] == [400, 300, 640, 460]
-            expected, frame_rect = [400, 300, 640, 460], [390, 290, 650, 470]
+            expected, frame_rect = [400, 300, 640, 460], [400, 300, 640, 460]
+            if variant == 'readback':
+                # No application move is outstanding. Once acknowledged, the WM's origin is authoritative.
+                assert pending['frame_rect'] == [0, 0, 240, 160] and not pending['held_requests']
+                expected = frame_rect = [0, 0, 240, 160]
             if variant == 'wm-placement':
-                host('host-config-pending 690 490 260 180')
+                host('host-config-pending 700 500 240 160')
                 moved = barrier()
                 case['checks']['post_map_native_config'] = (moved['mapping_held'] and
                     moved['body_rect'] == [700, 500, 940, 660])
-                expected, frame_rect = [700, 500, 940, 660], [690, 490, 950, 670]
+                expected, frame_rect = [700, 500, 940, 660], [700, 500, 940, 660]
             host('release-map')
             deadline = time.monotonic() + 5
             while True:
@@ -330,7 +337,7 @@ try:
                 and native['body_rect'] == final['rect'] and native['frame_rect'] == frame_rect
                 and final['frame'] == ready['frame'] and final['body'] == ready['body'])
             if variant == 'wm-placement':
-                host('host-move 790 590 260 180')
+                host('host-move 800 600 240 160')
                 barrier()
                 moved = pending_request('dispatch')
                 case['checks']['normal_wm_move'] = (moved['rect'] == [800, 600, 1040, 760]

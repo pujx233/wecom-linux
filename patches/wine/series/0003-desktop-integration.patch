@@ -1631,11 +1631,52 @@ index 749dd03c3e66..198219fc6fba 100644
      if(!mask)
      {
          hr = DV_E_TYMED;
+diff --git a/dlls/shell32/ebrowser.c b/dlls/shell32/ebrowser.c
+index dc31421da91c..92f82e16fada 100644
+--- a/dlls/shell32/ebrowser.c
++++ b/dlls/shell32/ebrowser.c
+@@ -547,6 +547,17 @@ static LRESULT navpane_splitter_endresize(ExplorerBrowserImpl *This, HWND hwnd,
+     return TRUE;
+ }
+ 
++static void add_xdg_place( INameSpaceTreeControl2 *tree, const char *key )
++{
++    WCHAR path[MAX_PATH];
++    IShellItem *item;
++
++    if (!SHELL32_GetXdgFolder( key, path )) return;
++    if (FAILED(SHCreateItemFromParsingName( path, NULL, &IID_IShellItem, (void **)&item ))) return;
++    INameSpaceTreeControl2_AppendRoot( tree, item, SHCONTF_FOLDERS, NSTCRS_VISIBLE, NULL );
++    IShellItem_Release( item );
++}
++
+ static LRESULT navpane_on_wm_create(HWND hwnd, CREATESTRUCTW *crs)
+ {
+     ExplorerBrowserImpl *This = crs->lpCreateParams;
+@@ -609,6 +620,9 @@ static LRESULT navpane_on_wm_create(HWND hwnd, CREATESTRUCTW *crs)
+                 ILFree(pidl);
+             }
+ 
++            add_xdg_place( pnstc2, "XDG_DOWNLOAD_DIR" );
++            add_xdg_place( pnstc2, "XDG_PICTURES_DIR" );
++
+             SHGetDesktopFolder(&psfdesktop);
+             hr = SHGetItemFromObject((IUnknown*)psfdesktop, &IID_IShellItem, (void**)&psi);
+             IShellFolder_Release(psfdesktop);
 diff --git a/dlls/shell32/shell32_main.h b/dlls/shell32/shell32_main.h
-index 299fc1978fe9..d991bd43e5d2 100644
+index 299fc1978fe9..9aad0bc43613 100644
 --- a/dlls/shell32/shell32_main.h
 +++ b/dlls/shell32/shell32_main.h
-@@ -272,5 +272,7 @@ typedef struct
+@@ -45,6 +45,8 @@ extern HINSTANCE shell32_hInstance;
+ 
+ extern CLSID CLSID_ShellImageDataFactory;
+ 
++BOOL SHELL32_GetXdgFolder( const char *key, WCHAR *path );
++
+ /* Iconcache */
+ #define INVALID_INDEX -1
+ void SIC_Destroy(void);
+@@ -272,5 +274,7 @@ typedef struct
  } CWTESTPATHSTRUCT;
  
  WCHAR *shell_get_resource_string(UINT id);
@@ -1643,6 +1684,117 @@ index 299fc1978fe9..d991bd43e5d2 100644
 +HRESULT SHELL_open_native_folder(const WCHAR *folder, UINT count, const WCHAR **items);
  
  #endif
+diff --git a/dlls/shell32/shellpath.c b/dlls/shell32/shellpath.c
+index ccc44d09507e..6b961d9da8c4 100644
+--- a/dlls/shell32/shellpath.c
++++ b/dlls/shell32/shellpath.c
+@@ -2800,6 +2800,44 @@ static char *get_xdg_path( const char *var )
+     return ret;
+ }
+ 
++/* File views may use host folders even when the profile already contains a
++ * real Documents directory. Keep the application's profile and registry intact. */
++BOOL SHELL32_GetXdgFolder( const char *key, WCHAR *path )
++{
++    char *value = get_xdg_path( key ), absolute[MAX_PATH * 4];
++    WCHAR *dos;
++    DWORD attributes;
++    BOOL found = FALSE;
++
++    if (!value) return FALSE;
++    if (!strncmp( value, "$HOME/", 6 ))
++    {
++        const WCHAR *home = _wgetenv( L"WINE_HOST_HOME" );
++        int len;
++
++        if (!home || !value[6]) goto done;
++        len = WideCharToMultiByte( CP_UNIXCP, 0, home, -1, absolute, sizeof(absolute), NULL, NULL );
++        if (!len || len + strlen(value + 5) > sizeof(absolute)) goto done;
++        strcpy( absolute + len - 1, value + 5 );
++    }
++    else
++    {
++        if (strlen(value) >= sizeof(absolute)) goto done;
++        strcpy( absolute, value );
++    }
++    if (!(dos = wine_get_dos_file_name( absolute ))) goto done;
++    attributes = GetFileAttributesW( dos );
++    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) && wcslen(dos) < MAX_PATH)
++    {
++        wcscpy( path, dos );
++        found = TRUE;
++    }
++    HeapFree( GetProcessHeap(), 0, dos );
++done:
++    free( value );
++    return found;
++}
++
+ static BOOL link_folder( HANDLE mgr, const UNICODE_STRING *path, const char *link )
+ {
+     struct mountmgr_shell_folder *ioctl;
+diff --git a/dlls/shell32/shfldr_desktop.c b/dlls/shell32/shfldr_desktop.c
+index 49de36aa741a..2a9fa6996e56 100644
+--- a/dlls/shell32/shfldr_desktop.c
++++ b/dlls/shell32/shfldr_desktop.c
+@@ -305,10 +305,9 @@ static void add_shell_namespace_extensions(IEnumIDListImpl *list, HKEY root)
+ /**************************************************************************
+  *  CreateDesktopEnumList()
+  */
+-static BOOL CreateDesktopEnumList(IEnumIDListImpl *list, DWORD dwFlags)
++static BOOL CreateDesktopEnumList(IEnumIDListImpl *list, DWORD dwFlags, const WCHAR *target)
+ {
+     BOOL ret = TRUE;
+-    WCHAR szPath[MAX_PATH];
+ 
+     TRACE("(%p)->(flags=0x%08lx)\n", list, dwFlags);
+ 
+@@ -320,11 +319,7 @@ static BOOL CreateDesktopEnumList(IEnumIDListImpl *list, DWORD dwFlags)
+         add_shell_namespace_extensions(list, HKEY_CURRENT_USER);
+     }
+ 
+-    /* enumerate the elements in %windir%\desktop */
+-    ret = ret && SHGetSpecialFolderPathW(0, szPath, CSIDL_DESKTOPDIRECTORY, FALSE);
+-    ret = ret && CreateFolderEnumList(list, szPath, dwFlags);
+-
+-    return ret;
++    return ret && CreateFolderEnumList(list, target, dwFlags);
+ }
+ 
+ /**************************************************************************
+@@ -341,7 +336,7 @@ static HRESULT WINAPI ISF_Desktop_fnEnumObjects (IShellFolder2 * iface,
+ 
+     if (!(list = IEnumIDList_Constructor()))
+         return E_OUTOFMEMORY;
+-    CreateDesktopEnumList(list, dwFlags);
++    CreateDesktopEnumList(list, dwFlags, This->sPathTarget);
+     *ppEnumIDList = &list->IEnumIDList_iface;
+ 
+     TRACE ("-- (%p)->(new ID List: %p)\n", This, *ppEnumIDList);
+@@ -914,7 +909,8 @@ HRESULT WINAPI ISF_Desktop_Constructor (
+     {
+         IDesktopFolderImpl *sf;
+ 
+-        if (!SHGetSpecialFolderPathW( 0, szMyPath, CSIDL_DESKTOPDIRECTORY, FALSE ))
++        if (!SHELL32_GetXdgFolder( "XDG_DESKTOP_DIR", szMyPath ) &&
++            !SHGetSpecialFolderPathW( 0, szMyPath, CSIDL_DESKTOPDIRECTORY, FALSE ))
+             return E_UNEXPECTED;
+ 
+         sf = LocalAlloc( LMEM_ZEROINIT, sizeof (IDesktopFolderImpl) );
+diff --git a/dlls/shell32/shfldr_fs.c b/dlls/shell32/shfldr_fs.c
+index 40ce8327ba20..a4e6bf35d39e 100644
+--- a/dlls/shell32/shfldr_fs.c
++++ b/dlls/shell32/shfldr_fs.c
+@@ -1408,7 +1408,8 @@ IFSFldr_PersistFolder3_Initialize (IPersistFolder3 * iface, LPCITEMIDLIST pidl)
+     {
+         if (IsEqualCLSID( This->pclsid, &CLSID_MyDocuments ))
+         {
+-            if (!SHGetSpecialFolderPathW( 0, wszTemp, CSIDL_PERSONAL, FALSE )) return E_FAIL;
++            if (!SHELL32_GetXdgFolder( "XDG_DOCUMENTS_DIR", wszTemp ) &&
++                !SHGetSpecialFolderPathW( 0, wszTemp, CSIDL_PERSONAL, FALSE )) return E_FAIL;
+         }
+         else lstrcpyW( wszTemp, L"\\\\?\\unix\\" );
+     }
 diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
 index d2a6d5700d49..40f15a265ae8 100644
 --- a/dlls/shell32/shlexec.c
@@ -1982,11 +2134,60 @@ index 4a05d40dc1e5..70ddf25a0c49 100644
          break;
      case CF_PALETTE:
 diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
-index e2e07a636a43..5e376ae2bc64 100644
+index e2e07a636a43..ae115a671e1c 100644
 --- a/dlls/winex11.drv/clipboard.c
 +++ b/dlls/winex11.drv/clipboard.c
-@@ -1514,13 +1514,17 @@ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target,
+@@ -171,6 +171,7 @@ static const struct
+     { 0, CF_WAVE,            XATOM_WCF_WAVE,            import_data,          export_data },
+     { 0, CF_ENHMETAFILE,     XATOM_WCF_ENHMETAFILE,     import_data,          export_data },
+     { 0, CF_HDROP,           XATOM_text_uri_list,       import_text_uri_list, export_hdrop },
++    { 0, CF_HDROP,           XATOM_gnome_copied_files,  NULL,                 export_hdrop },
+     { 0, CF_DIB,             XATOM_image_bmp,           import_image_bmp,     export_image_bmp },
+     { RichTextFormatW, 0,    XATOM_text_rtf,            import_data,          export_data },
+     { RichTextFormatW, 0,    XATOM_text_richtext,       import_data,          export_data },
+@@ -1191,7 +1192,7 @@ struct format_entry *import_xdnd_selection( Display *display, Window win, Atom s
+     for (i = 0; i < count; i++)
+     {
+         if (!(format = find_x11_format( targets[i] ))) continue;
+-        if (format->id != CF_HDROP) continue;
++        if (format->id != CF_HDROP || !format->import) continue;
+         have_hdrop = TRUE;
+         break;
+     }
+@@ -1453,7 +1454,7 @@ static BOOL export_text_html( Display *display, Window win, Atom prop, Atom targ
+ /**************************************************************************
+  *      export_hdrop
+  *
+- *  Export CF_HDROP format to text/uri-list.
++ *  Export CF_HDROP as text/uri-list or the file manager copy selection.
+  */
+ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target, void *data, size_t size )
+ {
+@@ -1463,6 +1464,7 @@ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target,
+     const WCHAR *ptr;
+     WCHAR *unicode_data = NULL;
+     DROPFILES *drop_files = data;
++    BOOL copied_files = target == x11drv_atom(gnome_copied_files);
+ 
+     if (!drop_files->fWide)
+     {
+@@ -1483,6 +1485,11 @@ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target,
+     else ptr = (const WCHAR *)((char *)data + drop_files->pFiles);
+ 
+     if (!(textUriList = malloc( textUriListSize ))) goto failed;
++    if (copied_files)
++    {
++        memcpy( textUriList, "copy", 4 );
++        next = 4;
++    }
+ 
+     while (*ptr)
+     {
+@@ -1512,21 +1519,30 @@ static BOOL export_hdrop( Display *display, Window win, Atom prop, Atom target,
+                 goto failed;
+             }
          }
++        if (copied_files) textUriList[next++] = '\n';
          lstrcpyA(&textUriList[next], "file:///");
          next += 8;
 -        /* URL encode everything - unnecessary, but easier/lighter than linking in shlwapi, and can't hurt */
@@ -2004,9 +2205,21 @@ index e2e07a636a43..5e376ae2bc64 100644
 +                textUriList[next++] = hex_table[(unsigned char)unixFilename[u] >> 4];
 +                textUriList[next++] = hex_table[unixFilename[u] & 0xf];
 +            }
++        }
++        if (!copied_files)
++        {
++            textUriList[next++] = '\r';
++            textUriList[next++] = '\n';
          }
-         textUriList[next++] = '\r';
-         textUriList[next++] = '\n';
+-        textUriList[next++] = '\r';
+-        textUriList[next++] = '\n';
+         free( unixFilename );
+     }
+     put_property( display, win, prop, target, 8, textUriList, next );
++    free( unicode_data );
+     free( textUriList );
+     return TRUE;
+ 
 diff --git a/include/slpublic.h b/include/slpublic.h
 index 97fa8c798c9c..a832db53ae3c 100644
 --- a/include/slpublic.h

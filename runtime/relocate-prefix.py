@@ -52,7 +52,11 @@ def main():
     args = parser.parse_args()
     relocate(args.prefix, args.username, args.from_profile)
     if args.restore_to:
-        restore_missing(args.prefix, args.restore_to, ('system.reg', '.wecom-application', '.wecom-display-fonts.json'))
+        if not (args.restore_to / 'user.reg').exists():
+            # The template restores LogPixels, not the previous user's manual choice.
+            (args.restore_to / '.wecom-display-fonts.json').unlink(missing_ok=True)
+        restore_missing(args.prefix, args.restore_to,
+                        ('system.reg', '.wecom-application', '.wecom-application.sha256', '.wecom-display-fonts.json'))
         # The launcher treats system.reg as the completion marker.
         os.link(args.prefix / 'system.reg', args.restore_to / 'system.reg')
 

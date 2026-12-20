@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require frame-sync completion to follow the final shared-frame copy."""
+"""Require frame-sync completion to follow body painting and the native size acknowledgement."""
 import argparse
 import ctypes as C
 import hashlib

@@ -8,6 +8,7 @@ static unsigned int client_presses, caption_presses, shadow_presses, enters, exi
 static unsigned int backdrop_presses, nc_presses, size_commands, pressed_size_commands;
 static UINT cursor_hit, button_hit;
 static BOOL reject_resize;
+static UINT constraint, corrections;
 static const DWORD shadow_exstyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
 static void record(const char *event)
@@ -18,7 +19,7 @@ static void record(const char *event)
            "\"shadow\":%lu,\"shadow_exstyle\":%lu,\"expected_shadow_exstyle\":%lu,\"shadow_presses\":%u,"
            "\"client_presses\":%u,\"caption_presses\":%u,\"enters\":%u,\"exits\":%u,"
            "\"backdrop_presses\":%u,\"nc_presses\":%u,\"size_commands\":%u,\"pressed_size_commands\":%u,"
-           "\"cursor_hit\":%u,\"button_hit\":%u,\"button_down\":%d,\"border\":[%d,%d]}\n",
+           "\"corrections\":%u,\"cursor_hit\":%u,\"button_hit\":%u,\"button_down\":%d,\"border\":[%d,%d]}\n",
            event, rect.left, rect.top, rect.right, rect.bottom,
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_wm_window"),
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_whole_window"),
@@ -26,7 +27,7 @@ static void record(const char *event)
            (unsigned long)GetWindowLongW(shadow, GWL_EXSTYLE), (unsigned long)shadow_exstyle, shadow_presses,
            client_presses, caption_presses, enters, exits,
            backdrop_presses, nc_presses, size_commands, pressed_size_commands,
-           cursor_hit, button_hit, !!(GetKeyState(VK_LBUTTON) & 0x8000),
+           corrections, cursor_hit, button_hit, !!(GetKeyState(VK_LBUTTON) & 0x8000),
            GetSystemMetricsForDpi(SM_CXSIZEFRAME, GetDpiForWindow(owner)),
            GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(owner)));
     fflush(stdout);
@@ -57,6 +58,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* Content supplies no resize hits; the native decoration owns its outside border. */
         return HTCLIENT;
     }
+    if (hwnd == owner && msg == WM_WINDOWPOSCHANGING && constraint)
+    {
+        WINDOWPOS *pos = (WINDOWPOS *)lp;
+        if (!(pos->flags & SWP_NOSIZE))
+        {
+            if (constraint == 'w' && pos->cx < 440) { pos->cx = 440; corrections++; }
+            if (constraint == 'h' && pos->cy < 340) { pos->cy = 340; corrections++; }
+        }
+    }
     if (hwnd == owner && msg == WM_WINDOWPOSCHANGED) layout();
     if (hwnd == owner && msg == WM_ENTERSIZEMOVE) enters++;
     if (hwnd == owner && msg == WM_EXITSIZEMOVE) exits++;
@@ -82,7 +92,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (hwnd == owner && msg == WM_APP)
     {
-        if (wp == 'r') SetWindowPos(owner, NULL, 320, 200, 440, 340, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (wp == 'r')
+        {
+            constraint = 0;
+            SetWindowPos(owner, NULL, 320, 200, 440, 340, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (wp == 'w' || wp == 'h') constraint = wp;
         if (wp == 'q') PostQuitMessage(0);
         if (wp == 'v') reject_resize = TRUE;
         if (wp == 'a')

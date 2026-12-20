@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require frame-sync completion to follow the final shared-frame copy."""
+"""Require frame-sync completion to follow body painting and the native size acknowledgement."""
 import argparse
 import ctypes as C
 import hashlib
@@ -94,7 +94,9 @@ with desktop(qa) as env:
                 point = ready['edge'] if phase.startswith('layout') else ready['point']
                 pixel = Image.open(path).convert('RGB').getpixel(tuple(point))
                 expected = (48, 176, 96) if phase in ('ready', 'paint') else (64, 96, 192)
-                passed = (counter & 1) == (phase in ('paint', 'layout')) and pixel == expected
+                passed = (counter & 1) == (phase == 'paint') and pixel == expected
+                if phase.startswith('layout'):
+                    passed &= counter == report['phases'][2]['counter']
                 report['phases'].append(dict(name=phase, counter=counter, pixel=pixel,
                                              expected=expected, passed=passed))
             resize_log = (qa / 'wine.log').read_text().split('FRAME_SYNC_RESIZE_BEGIN\n')[1]

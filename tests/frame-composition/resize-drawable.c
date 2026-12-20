@@ -5,14 +5,16 @@
 static HWND window, shadow;
 static HANDLE draw, finish;
 static BOOL armed;
+static char constraint;
+static unsigned int rejected;
 static COLORREF color = RGB(0, 255, 0);
 
 static void state(const char *phase)
 {
     RECT client;
     GetClientRect(window, &client);
-    printf("{\"phase\":\"%s\",\"client\":[%ld,%ld],\"body\":%lu,\"frame\":%lu}\n",
-           phase, client.right, client.bottom,
+    printf("{\"phase\":\"%s\",\"client\":[%ld,%ld],\"rejected\":%u,\"body\":%lu,\"frame\":%lu}\n",
+           phase, client.right, client.bottom, rejected,
            (unsigned long)(UINT_PTR)GetPropA(window, "__wine_x11_whole_window"),
            (unsigned long)(UINT_PTR)GetPropA(window, "__wine_x11_wm_window"));
     fflush(stdout);
@@ -30,7 +32,25 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         limits->ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
         limits->ptMaxSize.x = info.rcWork.right - info.rcWork.left;
         limits->ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
+        if (constraint == 'l')
+        {
+            limits->ptMinTrackSize = (POINT){1000, 680};
+            limits->ptMaxTrackSize = (POINT){1040, 740};
+        }
         return 0;
+    }
+    if (message == WM_WINDOWPOSCHANGING && hwnd == window && constraint)
+    {
+        WINDOWPOS *pos = (WINDOWPOS *)lparam;
+        WINDOWPOS before = *pos;
+        LRESULT result;
+
+        if (constraint == 'v') pos->flags |= SWP_NOMOVE | SWP_NOSIZE;
+        result = DefWindowProcA(hwnd, message, wparam, lparam);
+        if (((before.flags ^ pos->flags) & (SWP_NOMOVE | SWP_NOSIZE)) ||
+            before.cx != pos->cx || before.cy != pos->cy)
+            rejected++;
+        return result;
     }
     if (message == WM_SIZE && hwnd == window && armed && wparam == SIZE_MAXIMIZED)
     {
@@ -59,6 +79,8 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
     }
     if (message == WM_APP)
     {
+        if (wparam == 'l' || wparam == 'v' || wparam == 'r') constraint = wparam == 'r' ? 0 : wparam;
+        if (wparam != 'm' && wparam != 'q') state("sample");
         if (wparam == 'm')
         {
             armed = TRUE;

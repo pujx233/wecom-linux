@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Check real Shell32 to Explorer to SNI icon updates in both Windows architectures."""
+"""Check SNI and standalone Wine tray icons in both Windows architectures."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -11,13 +12,17 @@ import sys
 import time
 
 from gi.repository import Gio, GLib
+from focus import await_focus
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'frame-composition'))
 from isolated import desktop, processes
+from native_input import pointer_target
+from screencast import recording
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--x11', action='store_true', help='Check native DBusMenu pointer coordinates on private Xvfb')
 args = parser.parse_args()
 qa = args.output.resolve()
 qa.mkdir(parents=True, exist_ok=False)
@@ -25,7 +30,8 @@ qa.mkdir(parents=True, exist_ok=False)
 (qa / 'wine').symlink_to(args.runtime.resolve())
 os.environ['WECOM_QA_ROOT'] = str(qa)
 report = {'host_desktop_used': False, 'account_data_used': False, 'checks': [], 'sha256': {}}
-for relative in ('lib/wine/x86_64-unix/winex11.so', 'lib/wine/i386-windows/explorer.exe',
+for relative in ('lib/wine/x86_64-unix/winex11.so', 'lib/wine/x86_64-unix/win32u.so',
+                 'lib/wine/i386-windows/explorer.exe',
                  'lib/wine/x86_64-windows/explorer.exe', 'lib/wine/i386-windows/shell32.dll',
                  'lib/wine/x86_64-windows/shell32.dll'):
     report['sha256'][relative] = hashlib.sha256((args.runtime / relative).read_bytes()).hexdigest()
@@ -41,16 +47,252 @@ def pump():
         context.iteration(False)
 
 
-with desktop(qa, bare=True) as env:
-    env.update(WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(qa / 'wine/bin/wineserver'),
+def item_property(item, name, connection=None):
+    return (connection or bus).call_sync(*item, 'org.freedesktop.DBus.Properties', 'Get',
+                         GLib.Variant('(ss)', ('org.kde.StatusNotifierItem', name)), None,
+                         Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+
+
+def check_menu_host(bits, item, host):
+    def path(connection):
+        values = connection.call_sync(*item, 'org.freedesktop.DBus.Properties', 'GetAll',
+            GLib.Variant('(s)', ('org.kde.StatusNotifierItem',)), None, Gio.DBusCallFlags.NONE, 2000, None)
+        return values.unpack()[0]['Menu'], item_property(item, 'Menu', connection)
+
+    direct = ('/NO_DBUSMENU',) * 2
+    normal = ('/Menu',) * 2
+    check(f'{bits}/Plasma uses ContextMenu', path(host) == direct and path(bus) == normal)
+    # A panel can restart while Explorer continues serving the same icon.
+    bus_name(host, 'org.kde.plasmashell', acquire=False)
+    check(f'{bits}/former host gets DBusMenu', path(host) == normal)
+    bus_name(bus, 'org.kde.plasmashell', acquire=True)
+    check(f'{bits}/new Plasma owner', path(bus) == direct and path(host) == normal)
+    bus_name(bus, 'org.kde.plasmashell', acquire=False)
+    check(f'{bits}/ordinary host retains DBusMenu', path(bus) == normal)
+
+
+def bus_name(connection, name, *, acquire):
+    method = 'RequestName' if acquire else 'ReleaseName'
+    args = GLib.Variant('(su)', (name, 4)) if acquire else GLib.Variant('(s)', (name,))
+    result, = connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                                   method, args, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()
+    assert result == 1, (name, method, result)
+
+
+def await_item(before):
+    # Desktop services can also register icons on the private bus.
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        pump()
+        for item in items[before:]:
+            before += 1
+            try:
+                if item_property(item, 'Title') == 'Tray regression':
+                    return item
+            except GLib.Error:
+                continue
+        time.sleep(0.01)
+    raise TimeoutError('Wine did not register the tray fixture')
+
+
+def menu_checks(bits, item, app, response):
+    def call(path, interface, method, signature, *values):
+        bus.call_sync(item[0], path, interface, method, GLib.Variant(signature, values), None,
+                      Gio.DBusCallFlags.NONE, 2000, None)
+
+    def callbacks(name, point, v4=False):
+        messages = [0x204, 0x205] + ([0x7b] if v4 else [])
+        actual = [response() for _ in messages]
+        wp = (point[1] << 16 | point[0]) if v4 else 71
+        lp = [(71 << 16 | message) if v4 else message for message in messages]
+        check(f'{bits}/{name}', all(v['stage'] == 'callback' and (v['x'], v['y']) == point
+                                    and v['wparam'] == wp for v in actual)
+              and [v['lparam'] for v in actual] == lp, actual)
+
+    app.stdin.write(b'poll\n')
+    assert response()['stage'] == 'poll'
+    call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 0, 0)
+    callbacks('legacy origin', (0, 0))
+    app.stdin.write(b'move\n')
+    polled = response()
+    expected = {'stage': 'polled', 'x': 400 + int(bits), 'y': 267}
+    check(f'{bits}/movement during callback', polled == expected, polled)
+    app.stdin.write(b'version4\n')
+    assert response()['ok']
+    call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 219, 17)
+    callbacks('v4 context menu', (219, 17), True)
+
+    def event(id_, name):
+        call('/Menu', 'com.canonical.dbusmenu', 'Event', '(isvu)', id_, name, GLib.Variant('i', 0), 0)
+
+    if args.x11:
+        def move(x, y):
+            subprocess.run(['xdotool', 'mousemove', str(x), str(y)], env=env, check=True)
+
+        interface = 'com.canonical.dbusmenu'
+        for method, origin in [('AboutToShowGroup', (176, 24)), ('AboutToShow', (912, 31)), ('opened', (56, 924))]:
+            move(*origin)
+            if method == 'opened':
+                event(0, 'opened')
+            else:
+                call('/Menu', interface, method, '(ai)' if method.endswith('Group') else '(i)',
+                     [0] if method.endswith('Group') else 0)
+            move(724, 522)
+            if method == 'opened':
+                event(0, 'closed')
+            call('/Menu', interface, 'EventGroup', '(a(isvu))', [(2, 'clicked', GLib.Variant('i', 0), 0)])
+            callbacks('native ' + method, origin, True)
+        move(512, 82)
+        event(0, 'opened')
+        event(0, 'closed')
+        move(811, 48)
+        event(0, 'opened')
+        move(915, 70)
+        event(2, 'clicked')
+        event(0, 'closed')
+        callbacks('native cancel and reopen', (811, 48), True)
+        return
+
+    def grouped_click():
+        # XFCE sends no opened/closed pair. The private XWayland display has
+        # no native panel position, so this must not reuse a cancelled menu.
+        interface = 'com.canonical.dbusmenu'
+        call('/Menu', interface, 'AboutToShowGroup', '(ai)', [0])
+        call('/Menu', interface, 'EventGroup', '(a(isvu))', [(2, 'clicked', GLib.Variant('i', 0), 0)])
+        return [response() for _ in range(3)]
+
+    # The Wayland host gives no coordinates here. A direct ContextMenu must
+    # neither leak into the next menu nor leave the pointer locked.
+    fallback = grouped_click()
+    check(f'{bits}/grouped fallback', all((v['x'], v['y']) != (219, 17) for v in fallback), fallback)
+    event(0, 'opened')
+    event(0, 'closed')
+    check(f'{bits}/cancel and reopen', grouped_click() == fallback)
+    for order in ('close first', 'click first'):
+        event(0, 'opened')
+        call('/Menu', 'com.canonical.dbusmenu', 'AboutToShow', '(i)', 0)
+        if order == 'close first':
+            event(0, 'closed')
+            event(2, 'clicked')
+        else:
+            event(2, 'clicked')
+            event(0, 'closed')
+        actual = [response() for _ in range(3)]
+        check(f'{bits}/{order}', actual == fallback, actual)
+
+    app.stdin.write(b'minimize\n')
+    initial = response()
+    assert initial['minimized'], initial
+    peer, focus = await_focus(env, app, response, b'state\n')
+    assert peer['peer_foreground'] and focus in (peer['xid'], peer['whole']), (peer, focus)
+    call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 317, 18)
+    callbacks('minimized menu', (317, 18), True)
+    app.stdin.write(b'state\n')
+    state = response()
+    check(f'{bits}/owner stays minimized', state['minimized'] and state['peer_foreground'], state)
+
+    # WeCom foregrounds its owner inside WM_RBUTTONDOWN, then shows a
+    # WS_EX_NOACTIVATE popup. X must deliver keys without restoring the owner.
+    app.stdin.write(b'arm\n')
+    assert response()['stage'] == 'arm'
+    call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 317, 18)
+    callbacks('menu with foreground owner', (317, 18), True)
+    menu, focus = await_focus(env, app, response, b'menu\n')
+    check(f'{bits}/menu receives native focus', menu['minimized'] and menu['foreground'] and menu['focused']
+          and menu['xid'] and menu['xid'] == focus, dict(menu, focus=focus))
+    subprocess.run(['xdotool', 'key', 'Escape'], env=env, check=True)
+    state = response()
+    # The menu holds X focus on behalf of the owner. Both windows and the
+    # foreground peer share a Win32 message queue, so check the actual target.
+    check(f'{bits}/Escape reaches the foreground owner',
+          state['stage'] == 'escaped' and state['owner'] and state['focused'], state)
+    check(f'{bits}/Escape closes the menu', state.get('closed') and state['minimized'], state)
+
+    # Entering a chat associates a Chinese input context even without preedit.
+    app.stdin.write(b'edit\n')
+    edit = response()
+    check(f'{bits}/Escape during Chinese preedit', edit['layout'] == 0x804 and edit['composing'], edit)
+    check(f'{bits}/Escape after cancelling preedit', edit['idle'], edit)
+    editor, _ = await_focus(env, app, response, b'editor\n')
+    assert editor['focused'], editor
+    app.stdin.write(b'arm\n')
+    assert response()['stage'] == 'arm'
+    call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 317, 18)
+    callbacks('menu with input context', (317, 18), True)
+    check_editor_escape(bits, response, 'idle IME preserves Escape for the menu')
+
+
+def check_editor_escape(bits, response, name):
+    subprocess.run(['xdotool', 'key', 'Escape'], env=env, check=True)
+    state = response()
+    check(f'{bits}/{name}',
+          state['stage'] == 'escaped' and state['owner'] and state['focused'] and state['closed']
+          and not state['minimized'], state)
+
+
+def standalone_menu(bits, app, response):
+    # Keep the same idle Chinese editor, but let Explorer host the icon after the panel exits.
+    bus_name(bus, 'org.kde.StatusNotifierWatcher', acquire=False)
+    app.stdin.write(b'add\n')
+    assert response()['ok']
+    editor, _ = await_focus(env, app, response, b'editor\n')
+    assert editor['focused'], editor
+    app.stdin.write(b'standalone\n')
+    icon = response()
+    assert icon['visible'], icon
+    with recording(qa, env, 'tray-' + bits, interactive=True) as capture:
+        end = time.monotonic() + 2
+        while pointer_target(env)['point'] != [icon['x'], icon['y']]:
+            assert time.monotonic() < end, (icon, pointer_target(env))
+            capture.pointer(icon['x'], icon['y'])
+            time.sleep(.03)
+        capture.button(True, 273)
+        time.sleep(.08)
+        capture.button(False, 273)
+    down, up = response(), response()
+    assert [down.get('lparam'), up.get('lparam')] == [0x204, 0x205], (down, up)
+    await_focus(env, app, response, b'editor\n')
+    check_editor_escape(bits, response, 'standalone tray preserves Escape with idle IME')
+    bus_name(bus, 'org.kde.StatusNotifierWatcher', acquire=True)
+
+
+@contextmanager
+def native_desktop():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('WINE', 'WAYLAND', 'XDG_'))}
+    for key, name in [('HOME', 'home'), ('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'),
+                      ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data')]:
+        (qa / name).mkdir(mode=0o700)
+        env[key] = str(qa / name)
+    env.update(XDG_SESSION_TYPE='x11', XMODIFIERS='@im=none', WINEPREFIX=str(qa / 'prefix'),
+               WINESERVER=str(qa / 'wine/bin/wineserver'), WINEDEBUG='-all',
+               WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=')
+    with ExitStack() as stack:
+        def start(command):
+            child = stack.enter_context(subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env))
+            stack.callback(child.terminate)
+            value = child.stdout.readline().strip()
+            assert value, command
+            return value
+
+        env['DBUS_SESSION_BUS_ADDRESS'] = start(['dbus-daemon', '--session', '--nofork', '--print-address=1'])
+        env['DISPLAY'] = ':' + start(['Xvfb', '-displayfd', '1', '-nolisten', 'tcp', '-noreset',
+                                      '-screen', '0', '1600x1000x24'])
+        subprocess.run([qa / 'wine/bin/wine', 'wineboot.exe', '-u'], env=env, check=True, timeout=60)
+        yield env
+
+
+# The Shell overview can leave newly created, non-activating popups unmapped.
+with (native_desktop() if args.x11 else desktop(qa)) as env:
+    env.update(LANG='zh_CN.UTF-8', LC_ALL='zh_CN.UTF-8', WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(qa / 'wine/bin/wineserver'),
                WINEDEBUG='-all', WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=',
-               WINE_X11_TRAY_BACKEND='sni')
+               WINE_X11_OWNED_FRAME='1', WINE_X11_FIXED_TRANSIENT_ARGB='1', WINE_X11_FIXED_TRANSIENT_UTILITY='1',
+               WINE_X11_CAPTURE_MENU_CLASSES='Qt5158QWindowPopupSaveBits')
+    env.pop('WINE_X11_TRAY_BACKEND', None)
     bus = Gio.DBusConnection.new_for_address_sync(env['DBUS_SESSION_BUS_ADDRESS'],
         Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-    owned = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-        'RequestName', GLib.Variant('(su)', ('org.kde.StatusNotifierWatcher', 4)), None,
-        Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
-    assert owned == 1, 'The private bus already has a tray watcher'
+    panel = Gio.DBusConnection.new_for_address_sync(env['DBUS_SESSION_BUS_ADDRESS'],
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    bus_name(bus, 'org.kde.StatusNotifierWatcher', acquire=True)
     interface = Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.kde.StatusNotifierWatcher">
       <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
     </interface></node>''').interfaces[0]
@@ -64,13 +306,14 @@ with desktop(qa, bare=True) as env:
     registration = bus.register_object('/StatusNotifierWatcher', interface, register, None, None)
     try:
         for bits, compiler in (('32', 'i686-w64-mingw32-gcc'), ('64', 'x86_64-w64-mingw32-gcc')):
+            bus_name(panel, 'org.kde.plasmashell', acquire=True)
             executable = qa / ('tray-' + bits + '.exe')
             subprocess.run([compiler, '-O2', '-Wall', '-Wextra', '-Werror',
-                str(Path(__file__).with_name('tray.c')), '-o', str(executable), '-luser32', '-lgdi32', '-lshell32'],
+                str(Path(__file__).with_name('tray.c')), '-o', str(executable), '-limm32', '-luser32', '-lgdi32', '-lshell32'],
                 check=True, capture_output=True, text=True)
             with (qa / ('wine-' + bits + '.log')).open('w') as log:
                 app = subprocess.Popen([str(qa / 'wine/bin/wine'), str(executable)], env=env,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
                 reader = selectors.DefaultSelector()
                 reader.register(app.stdout, selectors.EVENT_READ)
 
@@ -81,7 +324,9 @@ with desktop(qa, bare=True) as env:
                         if reader.select(0.02):
                             line = app.stdout.readline()
                             assert line, 'Tray fixture exited unexpectedly'
-                            return json.loads(line)
+                            event = json.loads(line)
+                            if event.get('lparam') != 0x200:  # WM_MOUSEMOVE
+                                return event
                     raise TimeoutError('Tray fixture did not respond')
 
                 assert response()['stage'] == 'ready'
@@ -91,8 +336,7 @@ with desktop(qa, bare=True) as env:
                     expected = None
                     for index, stage in enumerate(stages):
                         before = len(items)
-                        app.stdin.write(stage + '\n')
-                        app.stdin.flush()
+                        app.stdin.write((stage + '\n').encode())
                         value = response()
                         check(f'{bits}/{index}/{stage}: Shell_NotifyIcon succeeds', value['ok'])
                         if stage == 'add':
@@ -113,11 +357,10 @@ with desktop(qa, bare=True) as env:
                         if stage == 'delete':
                             continue
                         if stage in ('add', 'readd'):
-                            end = time.monotonic() + 3
-                            while len(items) == before and time.monotonic() < end:
-                                pump()
-                                time.sleep(0.01)
-                            assert len(items) > before, 'Wine did not register an SNI item'
+                            item = await_item(before)
+                        if stage == 'add':
+                            check_menu_host(bits, item, panel)
+                            menu_checks(bits, item, app, response)
                         if stage in ('add', 'normal'): expected = (64, 64, bytes.fromhex('ff336699') * 4096)
                         elif stage == 'small': expected = (32, 32, bytes.fromhex('ff336699') * 1024)
                         elif stage == 'black': expected = (1, 1, bytes.fromhex('ff000000'))
@@ -127,9 +370,7 @@ with desktop(qa, bare=True) as env:
                         while time.monotonic() < end:
                             pump()
                             try:
-                                pixmaps = bus.call_sync(*items[-1], 'org.freedesktop.DBus.Properties', 'Get',
-                                    GLib.Variant('(ss)', ('org.kde.StatusNotifierItem', 'IconPixmap')), None,
-                                    Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+                                pixmaps = item_property(item, 'IconPixmap')
                                 if len(pixmaps) == 1:
                                     width, height, pixels = pixmaps[0]
                                     actual = (width, height, bytes(pixels))
@@ -140,15 +381,17 @@ with desktop(qa, bare=True) as env:
                         summary = None if actual is None else [actual[0], actual[1],
                             actual[2].hex() if len(actual[2]) <= 4 else hashlib.sha256(actual[2]).hexdigest()]
                         check(f'{bits}/{index}/{stage}: exact SNI pixels', actual == expected, summary)
+                    if not args.x11:
+                        standalone_menu(bits, app, response)
                 finally:
-                    app.stdin.write('quit\n')
-                    app.stdin.flush()
+                    app.stdin.write(b'quit\n')
                     app.wait(timeout=10)
                     reader.close()
                     app.stdin.close()
                     app.stdout.close()
     finally:
         bus.unregister_object(registration)
+        panel.close_sync(None)
         bus.close_sync(None)
         subprocess.run([str(qa / 'wine/bin/wineserver'), '-k'], env=env, timeout=5, check=True)
         subprocess.run([str(qa / 'wine/bin/wineserver'), '-w'], env=env, timeout=10, check=True)

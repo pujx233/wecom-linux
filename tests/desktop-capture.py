@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -31,7 +32,8 @@ class CaptureTests(unittest.TestCase):
         output = (1, 1, 2, 2)
         self.assertEqual(cast.frame_bytes(frame, 3, 12, output, (0, 1, 2, 2)), b'\0'*4 + b'aaaa' + b'\0'*4 + b'cccc')
         self.assertEqual(cast.frame_bytes(frame, 3, 12, output, (2, 2, 2, 1)), b'dddd' + b'\0'*4)
-        self.assertEqual(cast.frame_bytes(frame, 3, 12, output, (4, 4, 1, 1)), b'\0'*4)
+        for request in ((4, 4, 1, 1), (3, 1, 1, 1), (1, 3, 1, 1), (0, 0, 1, 1)):
+            self.assertIsNone(cast.frame_bytes(frame, 3, 12, output, request))
         for offset, stride in ((3, 7), (-1, 8), (4, 12)):
             with self.assertRaises(ValueError):
                 cast.frame_bytes(frame, offset, stride, output, output)
@@ -58,16 +60,21 @@ class CaptureTests(unittest.TestCase):
             cast.Capture(bus, client).request('Start', '(osa{sv})', '/session', '')
         self.assertEqual(bus.call_sync.call_args.args[1:4], ('/request', cast.REQUEST, 'Close'))
 
-    def test_denial_suppresses_repeated_requests(self):
+    def test_denial_suppresses_requests_until_idle(self):
         client, reader = socket.socketpair()
-        with client, reader, patch.object(cast, 'Gio'), patch.object(cast, 'Capture') as capture:
-            capture.return_value.send.side_effect = PermissionError('denied')
-            reader.sendall(cast.GEOMETRY.pack(0, 0, 100, 100) * 2)
-            reader.shutdown(socket.SHUT_WR)
-            cast.serve(client)
-            self.assertEqual(reader.recv(2), b'\0\0')
-            capture.return_value.send.assert_called_once()
-            capture.return_value.close.assert_called_once()
+        denied = Mock()
+        denied.send.side_effect = PermissionError('denied')
+        with reader, patch.object(cast, 'Gio'), patch.object(cast, 'select') as poll:
+            # Two reads in one burst, then a new capture after the idle timeout.
+            ready = ([client], [], [])
+            poll.select.side_effect = [ready, ([], [], []), ready]
+            with client, patch.object(cast, 'Capture', side_effect=[denied, self.red_capture()]):
+                reader.sendall(cast.GEOMETRY.pack(0, 0, 1, 1) * 3)
+                reader.shutdown(socket.SHUT_WR)
+                cast.serve(client)
+            denied.send.assert_called_once()
+            denied.close.assert_called_once()
+            self.assertEqual(reader.recv(6, socket.MSG_WAITALL), b'\0\0\x01\x00\x00\xff')
 
     def test_missing_bus_suppresses_repeated_requests(self):
         client, reader = socket.socketpair()
@@ -79,19 +86,40 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(reader.recv(2), b'\0\0')
             gio.bus_get_sync.assert_called_once()
 
-    def test_frame_and_revocation(self):
+    def test_missing_gi_keeps_the_socket_open(self):
+        client, reader = socket.socketpair()
+        with client, reader, subprocess.Popen([sys.executable, '-I', '-S', '-B', cast.__file__],
+                                              stdin=client, stderr=subprocess.PIPE) as proc:
+            client.close()
+            reader.settimeout(5)
+            for _ in range(3):
+                reader.sendall(cast.GEOMETRY.pack(0, 0, 100, 100))
+                self.assertEqual(reader.recv(1), b'\0')
+            reader.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertEqual(proc.stderr.read().count(b'capture unavailable'), 1)
+
+    def red_capture(self):
         cast.Gst.init(None)
-        c = cast.Capture(None)
+        c = cast.Capture(Mock())
         c.session, c.output = 'mock', (0, 0, 16, 8)
         c.pipeline = cast.Gst.parse_launch('videotestsrc pattern=red ! video/x-raw,format=BGRx,width=16,height=8 ! '
                                           'appsink name=frames max-buffers=1 drop=true sync=false')
         c.sink = c.pipeline.get_by_name('frames')
         c.pipeline.set_state(cast.Gst.State.PLAYING)
+        return c
+
+    def test_frame_and_revocation(self):
+        c = self.red_capture()
         client, reader = socket.socketpair()
         with client, reader:
             try:
                 c.send(client, c.output)
                 self.assertEqual(reader.recv(513)[:4], b'\x01\x00\x00\xff')
+                c.send(client, (16, 0, 16, 8))
+                self.assertEqual(reader.recv(1), b'\0')
+                c.send(client, c.output)
+                self.assertEqual(reader.recv(513, socket.MSG_WAITALL)[:4], b'\x01\x00\x00\xff')
                 c.on_closed()
                 with self.assertRaises(RuntimeError):
                     c.send(client, c.output)

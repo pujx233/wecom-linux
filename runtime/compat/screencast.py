@@ -8,15 +8,19 @@ import struct
 import sys
 import select
 
-import gi
-
-for module in ('Gst', 'GstApp', 'GstVideo'):
-    gi.require_version(module, '1.0')
-from gi.repository import Gio, GLib, Gst, GstApp, GstVideo
 try:
-    from gi.repository.GLibUnix import fd_source_new
-except ImportError:  # GLib before 2.84
-    from gi.repository.GLib import unix_fd_source_new as fd_source_new
+    import gi
+    for module in ('Gst', 'GstApp', 'GstVideo'):
+        gi.require_version(module, '1.0')
+    from gi.repository import Gio, GLib, Gst, GstApp, GstVideo
+    try:
+        from gi.repository.GLibUnix import fd_source_new
+    except ImportError:  # GLib before 2.84
+        from gi.repository.GLib import unix_fd_source_new as fd_source_new
+except (ImportError, ValueError) as error:
+    # Keep the private socket alive so each GDI read does not spawn a failing helper.
+    print(f'XWayland desktop capture unavailable: {error}', file=sys.stderr)
+    Gst = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from display_geometry import x11_monitors
@@ -63,13 +67,14 @@ def frame_bytes(data, offset, stride, output, request):
         return data[offset:offset + height * stride]
     left, top = max(x, mx), max(y, my)
     right, bottom = min(x + width, mx + mw), min(y + height, my + mh)
+    if right <= left or bottom <= top:
+        return None
     result = bytearray(width * height * 4)
-    if right > left:
-        count = (right - left) * 4
-        for row in range(top, bottom):
-            src = offset + (row - my) * stride + (left - mx) * 4
-            dst = ((row - y) * width + left - x) * 4
-            result[dst:dst + count] = data[src:src + count]
+    count = (right - left) * 4
+    for row in range(top, bottom):
+        src = offset + (row - my) * stride + (left - mx) * 4
+        dst = ((row - y) * width + left - x) * 4
+        result[dst:dst + count] = data[src:src + count]
     return result
 
 
@@ -126,6 +131,8 @@ class Capture:
                 self.close_object(handle, REQUEST)
                 raise TimeoutError(f'{method} interrupted')
             code, fields = result[0]
+            if code == 2:
+                raise RuntimeError(f'{method} failed')
             if code or self.revoked:
                 raise PermissionError(f'{method} cancelled')
             return fields
@@ -193,6 +200,10 @@ class Capture:
             raise RuntimeError('Cannot read screen frame')
         try:
             pixels = frame_bytes(memoryview(mapping.data), plane.offset[0], plane.stride[0], self.output, request)
+            if pixels is None:
+                # A request entirely outside the selected screen has no authorized pixels.
+                client.sendall(b'\x00')
+                return
             client.sendall(b'\x01')
             client.sendall(pixels)
         except TimeoutError as exc:
@@ -214,14 +225,14 @@ class Capture:
 
 def serve(client):
     capture = None
-    denied = False
+    suspended = False
     try:
         while True:
-            # After denial or revocation, repeated reads from the same operation must not reopen the chooser.
-            if (capture or denied) and not select.select([client], [], [], IDLE_SECONDS)[0]:
+            # Do not reopen the chooser on every frame after cancellation, revocation or a stream failure.
+            if (capture or suspended) and not select.select([client], [], [], IDLE_SECONDS)[0]:
                 if capture:
                     capture.close()
-                capture, denied = None, False
+                capture, suspended = None, False
                 continue
             client.setblocking(True)
             data = client.recv(GEOMETRY.size, socket.MSG_WAITALL)
@@ -232,7 +243,7 @@ def serve(client):
             if min(width, height) <= 0 or width * height > 64 * 1024 * 1024:
                 break
             client.settimeout(5)
-            if not denied:
+            if Gst is not None and not suspended:
                 try:
                     if capture is None:
                         capture = Capture(Gio.bus_get_sync(Gio.BusType.SESSION, None), client)
@@ -242,7 +253,7 @@ def serve(client):
                     print(f'XWayland desktop capture: {error}', file=sys.stderr, flush=True)
                     if capture:
                         capture.close()
-                    capture, denied = None, True
+                    capture, suspended = None, True
             client.sendall(b'\x00')
     finally:
         if capture:
@@ -250,7 +261,8 @@ def serve(client):
 
 
 if __name__ == '__main__':
-    Gst.init(None)
+    if Gst is not None:
+        Gst.init(None)
     with socket.socket(fileno=0) as peer:
         try:
             serve(peer)

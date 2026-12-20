@@ -266,13 +266,18 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                                 expected = next(r for r in rects if r[0] <= mx < r[2] and r[1] <= my < r[3])
                             body = native_rect(value['body'], ready['virtual_origin'])
                             frame_rect = native_rect(value['frame'], ready['virtual_origin'])
-                            shadow_rect = None
-                            frame_matches = frame_rect == body
-                            if value['shadow_visible'] and value['shadow'] and case['shared_frame']:
-                                shadow_rect = native_rect(value['shadow'], ready['virtual_origin'])
-                                bounds = [min(body[i], shadow_rect[i]) for i in (0, 1)]
-                                bounds += [max(body[i], shadow_rect[i]) for i in (2, 3)]
-                                frame_matches = frame_rect == bounds and shadow_rect == value['shadow_rect']
+                            bx, by = value['resize_border']
+                            bx, by = bx + bx % 2, by + by % 2
+                            if not case['shared_frame'] or overlapped or fullscreen:
+                                bx = by = 0
+                            bounds = [body[0] - bx, body[1] - by, body[2] + bx, body[3] + by]
+                            frame_matches = frame_rect == bounds
+                            shadow_mapped = False
+                            if value['shadow'] and case['shared_frame']:
+                                info = subprocess.check_output(['xwininfo', '-id', str(value['shadow']), '-stats'],
+                                                               text=True, env=env)
+                                shadow_mapped = 'Map State: IsUnMapped' not in info
+                                frame_matches &= not shadow_mapped
                             host_state = native_property(value['frame'], wm_state)
                             native_states = set(native_property(value['frame'], net_wm_state, True))
                             event = (C.c_long * 24)()
@@ -324,7 +329,7 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                             if time.monotonic() >= deadline: break
                             time.sleep(.1)
                         result = dict(phase=phase, win32=value, native_body=body, native_frame=frame_rect,
-                                      native_shadow=shadow_rect, native_state=host_state,
+                                      shadow_mapped=shadow_mapped, native_state=host_state,
                                       native_fullscreen=fullscreen_state in native_states,
                                       native_maximized=maximized_states.issubset(native_states),
                                       expected_rect=expected,
@@ -344,7 +349,6 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                         frame_min_size = [initial['rect'][i + 2] - initial['rect'][i] for i in (0, 1)]
                         extra = [initial_frame[i + 2] - initial_frame[i] - initial['rect'][i + 2] +
                                  initial['rect'][i] for i in (0, 1)]
-                        extra = [max(value, 16 if shadow and frame == '1' else 0) for value in extra]
                         if defaults == 2:
                             extra = [extra[0] + 23, extra[1] + 17]
                         frame_limit = [max(initial_frame[i + 2] - initial_frame[i],
@@ -528,9 +532,10 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                             command('hold-resize')
                             command('state'); pending = lines.get(timeout=5)
                             frame_before_minimize = native_rect(pending['frame'], ready['virtual_origin'])
-                            case['pending_minimize_precondition'] = any(
-                                frame_before_minimize[i + 2] - frame_before_minimize[i] <
-                                pending['rect'][i + 2] - pending['rect'][i] for i in (0, 1))
+                            # The native frame may resize before WM_PAINT. Check the dirty client directly.
+                            left, top, right, bottom = initial['rect']
+                            case['pending_minimize_precondition'] = bool(
+                                pending['paint_pending'] and pending['rect'] == [left, top, right + 64, bottom + 48])
                             case['pending_layout'] = dict(win32=pending, native_frame=frame_before_minimize)
                             event = (C.c_long * 24)()
                             message = ClientMessage.from_buffer(event)
@@ -553,7 +558,7 @@ with desktop(qa, '3200x2000', second_monitor='3840x2160') as env:
                             command('hold-resize')
                             command('state'); pending = lines.get(timeout=5)
                             native = native_rect(pending['frame'], ready['virtual_origin'])
-                            case['pending_restore_precondition'] = pending['maximized'] and any(
+                            case['pending_restore_precondition'] = pending['maximized'] and pending['paint_pending'] and any(
                                 native[i + 2] - native[i] < pending['rect'][i + 2] - pending['rect'][i]
                                 for i in (0, 1))
                             case['pending_restore_layout'] = dict(win32=pending, native_frame=native)

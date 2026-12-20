@@ -17,7 +17,7 @@
 | [0007](series/0007-sta-proxy-release.patch) | 单线程单元中的 COM 代理释放 | [同步消息与代理释放](#同步消息与代理释放) |
 | [0008](series/0008-input-and-dispatch.patch) | 线程输入队列、消息分发和光标更新 | [同步消息与代理释放](#同步消息与代理释放) |
 | [0009](series/0009-dpi-and-position.patch) | 显示器、DPI 和 Win32 窗口位置 | [显示缩放](../../docs/design-notes.md#显示缩放) |
-| [0010](series/0010-surface-and-drawing.patch) | 绘图表面、外框合成和桌面取帧 | [窗口与绘制](../../docs/design-notes.md#窗口与绘制)、[Wayland 取帧](../../docs/design-notes.md#wayland-取帧路径) |
+| [0010](series/0010-surface-and-drawing.patch) | 绘图表面、标题栏混色和桌面取帧 | [窗口与绘制](../../docs/design-notes.md#窗口与绘制)、[Wayland 取帧](../../docs/design-notes.md#wayland-取帧路径) |
 | [0011](series/0011-x11-host-events.patch) | X11 事件和鼠标输入 | [边缘命中](../../docs/window-management-refactor.md#边缘命中) |
 | [0012](series/0012-x11-window-management.patch) | X11 窗口状态、共享外框和首帧显示 | [任务栏与窗口状态](#任务栏与窗口状态)、[位置请求与状态更新](../../docs/window-management-refactor.md#位置请求与状态更新) |
 | [0013](series/0013-process-exit.patch) | 终止目标进程时，调用线程也可能随作业退出。服务端此时跳过回复 | [进程退出用例](../../tests/process-exit.py) |
@@ -47,7 +47,7 @@ RichEdit 沿用上游的转发方式，`msftedit.CreateTextServices` 调用 `ric
 `FLASHW_TRAY` 同时设置 `XUrgencyHint` 和 `_NET_WM_STATE_DEMANDS_ATTENTION`。仅闪烁标题栏的请求由 Win32 非客户区处理。停止闪烁或重新激活窗口时，驱动清除紧急标志。
 
 **弹窗首次显示。** [启动器](../../runtime/launch.sh)启用了三项设置。`WINE_WECOM_FIRST_PRESENT_ARGB` 让符合条件的非激活工具弹窗在正文画好前保持透明。`WINE_X11_FIXED_TRANSIENT_ARGB` 对带有所有者（owner）的固定大小浮窗启用同样的处理。
-`WINE_X11_FIXED_TRANSIENT_UTILITY` 单独控制哪些浮窗向 WM 声明为工具窗口。像素上传和外框合成的先后关系见[首帧何时可以显示](../../docs/window-management-refactor.md#首帧何时可以显示)。
+`WINE_X11_FIXED_TRANSIENT_UTILITY` 单独控制哪些浮窗向 WM 声明为工具窗口。正文像素上传和帧同步的先后关系见[首帧何时可以显示](../../docs/window-management-refactor.md#首帧何时可以显示)。
 
 **再次显示。** 重复调用 `SW_SHOWNA` 时，Wine 仍按标准流程提交显示和堆叠顺序。独立浮窗使用自己的同步计数器。最大化窗口隐藏后原位重显时，驱动保留全屏标志和几何归属。
 

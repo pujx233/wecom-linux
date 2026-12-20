@@ -62,6 +62,15 @@ class XSettingsDpi(unittest.TestCase):
 
 
 class DesktopProbe(unittest.TestCase):
+    @patch.dict(os.environ, {'XDG_SESSION_TYPE': 'wayland', 'XDG_CURRENT_DESKTOP': 'GNOME'}, clear=True)
+    @patch.object(configure_prefix, 'x11_dpi', return_value=None)
+    def test_physical_layout_uses_primary_scale(self, x11):
+        logical = [(0, 0, 1.0, 0, False, [], {}), (1920, 0, 2.0, 0, True, [], {})]
+        with patch('display_geometry.gnome_state', return_value=(1, [], logical, {'layout-mode': 2})):
+            self.assertEqual(configure_prefix.desktop_dpi(), 192)
+            x11.return_value = 144
+            self.assertEqual(configure_prefix.desktop_dpi(), 144)
+
     @patch.dict(os.environ, {'NIRI_SOCKET': 'test', 'XDG_CURRENT_DESKTOP': 'KDE'}, clear=True)
     @patch.object(configure_prefix, 'x11_dpi', return_value=None)
     @patch.object(configure_prefix.shutil, 'which', return_value='kscreen-doctor')

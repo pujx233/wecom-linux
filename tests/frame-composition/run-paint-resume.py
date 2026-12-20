@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resume host geometry after an application's asynchronous shared-frame paint completes."""
+"""Check WM size acknowledgements during painting and completion after the final redraw."""
 import argparse
 import hashlib
 import json
@@ -137,9 +137,10 @@ try:
     report['events'].append({'application': ready})
     normal = host('target ' + str(ready['native']))
     snapshot('ready', ready, normal)
+    # QueryCounter validates the extended counter. Until the first resize its value can be zero.
     require('shared_frame_ready', ready['native'] == ready['decoration_native'] and
             ready['rect'] == normal['rect'] == [200, 180, 520, 420] and
-            ready['client'] == [0, 0, 320, 240] and normal['frame_counter'] > 0 and
+            ready['client'] == [0, 0, 320, 240] and
             not normal['frame_counter'] & 1 and not ready['maximized'] and not normal['maximized'])
 
     maximum = request('maximize')
@@ -148,8 +149,8 @@ try:
     snapshot('maximum_waiting_for_paint', unpainted, before_paint)
     require('maximum_waits_for_paint', maximum['rect'] == unpainted['rect'] == maximum_rect and
             unpainted['maximized'] and before_paint['rect'] == normal['rect'] and
-            not before_paint['maximized'] and before_paint['frame_counter'] & 1 and
-            all(before_paint[key] == 0 for key in request_keys) and unpainted['paints'] == ready['paints'])
+            before_paint['frame_counter'] & 1 and unpainted['paints'] == ready['paints'] and
+            [before_paint[key] for key in request_keys] in ([0, 0, 0], [1, 1, 0]))
 
     painted = request('paint')
     accepted, property_ack = wait_for(
@@ -173,27 +174,23 @@ try:
     require('application_layout_pending', pending['rect'] == pending['client'] == [0, 0, 1592, 952] and
             pending['maximized'] and pending['paints'] == accepted['paints'])
     host('max-geometry')
-    blocked, geometry_ack = wait_for(lambda application, native: native['geometry_ping_ack'],
-                                     request('dispatch'), host('stats'))
-    snapshot('geometry_waiting_for_paint', blocked, geometry_ack)
-    require('host_geometry_received_while_paint_pending', blocked['rect'] == pending['rect'] and
-            blocked['client'] == pending['client'] and blocked['maximized'] and
-            geometry_ack['rect'] == maximum_rect and geometry_ack['maximized'] and
+    latest, geometry_ack = wait_for(lambda application, native: native['geometry_ping_ack'] and
+                                    maximum_ready(application, native), request('dispatch'), host('stats'))
+    snapshot('geometry_before_paint', latest, geometry_ack)
+    # The WM and Win32 may agree on size before drawing finishes. Only frame
+    # presentation waits for paint. Accept the new bounds without an extra resize.
+    require('host_geometry_received_while_paint_pending', maximum_ready(latest, geometry_ack) and
             not geometry_ack['max_geometry_pending'] and geometry_ack['geometry_ping_ack'] and
-            geometry_ack['frame_counter'] & 1 and
-            blocked['paints'] == pending['paints'] and
-            all(blocked[key] == pending[key] for key in callback_keys))
+            geometry_ack['frame_counter'] & 1 and latest['paints'] == pending['paints'] and
+            latest['callbacks'] == pending['callbacks'] + 1 and
+            latest['max_commands'] == pending['max_commands'] and
+            latest['restore_commands'] == pending['restore_commands'])
 
-    request('paint')
-    resumed, after_resume = wait_for(maximum_ready, blocked, geometry_ack)
-    snapshot('completed_paint_resumes_geometry', resumed, after_resume)
-    check('completed_paint_resumes_geometry', maximum_ready(resumed, after_resume))
-    # The accepted MAX geometry itself requests a full redraw; finish that separate paint too.
     request('paint')
     settled, settled_native = wait_for(lambda application, native: not native['frame_counter'] & 1,
                                       request('dispatch'), host('stats'))
     snapshot('maximum_paint_complete', settled, settled_native)
-    check('frame_copy_completed', not settled_native['frame_counter'] & 1 and
+    check('frame_sync_completed', not settled_native['frame_counter'] & 1 and
           settled_native['frame_counter'] > geometry_ack['frame_counter'])
     check('maximum_geometry_consistent', maximum_ready(settled, settled_native))
     quiet = []
@@ -202,7 +199,7 @@ try:
         quiet.append((application, native))
     check('maximum_stable', all(maximum_ready(application, native) for application, native in quiet))
     check('no_extra_native_request', all(native[key] == geometry_ack[key]
-          for native in (after_resume, settled_native, *(native for application, native in quiet))
+          for native in (settled_native, *(native for application, native in quiet))
           for key in request_keys))
     check('maximum_callbacks_stable', all(application[key] == settled[key]
           for application, native in quiet for key in callback_keys))

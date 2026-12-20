@@ -3,12 +3,27 @@
 #include <stdio.h>
 #include <string.h>
 
-static HWND body, decoration;
+static HWND body, overlay, shadow, clicked;
+static POINT click;
+static BOOL move_in_callback;
 static COLORREF color = RGB(0, 255, 0);
 
 static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
 {
     if (message == WM_NCCALCSIZE || message == WM_ERASEBKGND) return 0;
+    if (message == WM_WINDOWPOSCHANGED && hwnd == body && move_in_callback)
+    {
+        RECT r;
+        move_in_callback = FALSE;
+        GetWindowRect(body, &r);
+        if (!SetWindowPos(overlay, NULL, r.left + 1, r.top + 1, 0, 0,
+                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(23);
+    }
+    if (message == WM_LBUTTONDOWN)
+    {
+        clicked = hwnd;
+        click = (POINT){(short)LOWORD(lp), (short)HIWORD(lp)};
+    }
     if (message == WM_PAINT)
     {
         PAINTSTRUCT ps;
@@ -32,24 +47,52 @@ static void pump(void)
     } while (GetTickCount() - start < 200);
 }
 
-static void state(const char *phase)
+/* Only the three buttons follow the uploaded width. The left edge stays at x=0. */
+static void draw_buttons(DWORD *pixels, int width)
 {
-    printf("{\"phase\":\"%s\",\"body\":%llu,\"frame\":%llu,\"decoration\":%llu}\n", phase,
-           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_whole_window"),
-           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_wm_window"),
-           (unsigned long long)(UINT_PTR)GetPropW(decoration, L"__wine_x11_whole_window"));
-    fflush(stdout);
+    int x, y;
+    for (y = 8; y < 16; y++)
+    {
+        DWORD *row = pixels + y * 322;
+        memset(row + 292, 0, 30 * sizeof(*row));
+        for (x = width - 28; x < width; x += 10)
+            row[x] = row[x + 1] = row[x + 2] = row[x + 3] = 0xffff0000;
+    }
 }
 
-int main(void)
+static void state(const char *phase, DWORD error)
 {
+    RECT rect, title;
+    POINT button;
+    GetWindowRect(body, &rect);
+    GetWindowRect(overlay, &title);
+    button = (POINT){rect.left + 10, rect.top + 12};
+    printf("{\"phase\":\"%s\",\"body\":%llu,\"frame\":%llu,\"overlay\":%llu,\"shadow\":%llu,"
+           "\"dpi\":%u,\"hit\":%d,\"clicked\":%d,\"click\":[%ld,%ld],"
+           "\"owner_frame\":%llu,\"offset\":[%ld,%ld],\"size\":[%ld,%ld],\"error\":%lu}\n", phase,
+           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_whole_window"),
+           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_wm_window"),
+           (unsigned long long)(UINT_PTR)GetPropW(overlay, L"__wine_x11_whole_window"),
+           shadow ? (unsigned long long)(UINT_PTR)GetPropW(shadow, L"__wine_x11_whole_window") : 0,
+           GetDpiForWindow(overlay), WindowFromPoint(button) == overlay, clicked == overlay, click.x, click.y,
+           (unsigned long long)(UINT_PTR)GetPropW(overlay, L"__wine_x11_wm_window"),
+           title.left - rect.left, title.top - rect.top, title.right - title.left, title.bottom - title.top, error);
+    fflush(stdout);
+    clicked = NULL;
+}
+
+int main(int argc, char **argv)
+{
+    BOOL caption = argc == 2 && !strcmp(argv[1], "caption");
     WNDCLASSW cls = {.lpfnWndProc = procedure, .lpszClassName = L"ShapeClipBody"};
-    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = 416, .biHeight = -336,
+    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = 322, .biHeight = -34,
                                    .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    SIZE size = {416, 336};
+    DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    SIZE size = {320, 32};
     POINT position, origin = {0};
     HDC dc;
+    HWND original;
     HBITMAP bitmap, previous;
     DWORD *pixels;
     int x, y;
@@ -58,45 +101,198 @@ int main(void)
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (!RegisterClassW(&cls)) return 2;
-    cls.lpszClassName = L"ShapeClipDecoration";
+    cls.lpszClassName = L"TitleBarWindow";
+    if (!RegisterClassW(&cls)) return 2;
+    cls.lpszClassName = L"PerryShadowWnd";
     if (!RegisterClassW(&cls)) return 2;
     body = CreateWindowExW(0, L"ShapeClipBody", L"Window shape composition", WS_POPUP | WS_THICKFRAME,
-                          400, 300, 320, 240, NULL, NULL, NULL, NULL);
+                           400, 300, 320, 240, NULL, NULL, NULL, NULL);
     if (!body) return 3;
+    original = body;
     ShowWindow(body, SW_SHOW);
     UpdateWindow(body);
     pump();
     GetWindowRect(body, &rect);
-    decoration = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                                 L"ShapeClipDecoration", L"", WS_POPUP, rect.left - 48, rect.top - 48,
-                                 416, 336, body, NULL, NULL, NULL);
-    if (!decoration) return 3;
+    position = (POINT){rect.left, rect.top};
+    if (caption)
+    {
+        shadow = CreateWindowExW(ex, L"PerryShadowWnd", L"", WS_POPUP, rect.left - 23, rect.top - 23,
+                                 366, 286, body, NULL, NULL, NULL);
+        if (!shadow || !SetLayeredWindowAttributes(shadow, 0, 255, LWA_ALPHA)) return 3;
+        ShowWindow(shadow, SW_SHOWNOACTIVATE);
+    }
+    overlay = CreateWindowExW(ex, L"TitleBarWindow", L"", WS_POPUP, position.x, position.y,
+                              size.cx, size.cy, body, NULL, NULL, NULL);
+    if (!overlay) return 3;
     dc = CreateCompatibleDC(NULL);
     bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
     if (!dc || !bitmap) return 4;
-    for (y = 0; y < size.cy; y++)
-        for (x = 0; x < size.cx; x++) pixels[y * size.cx + x] = x < 16 ? 0xffff0000 : 0;
+    for (y = 0; y < 34; y++)
+        for (x = 0; x < 322; x++)
+            pixels[y * 322 + x] = x < 16 ? 0xffff0000 : !caption || x >= 80 ? 0 :
+                                  x < 64 ? 0x01010101 : 0x80800000;
     previous = SelectObject(dc, bitmap);
-    position.x = rect.left - 48;
-    position.y = rect.top - 48;
-    if (!UpdateLayeredWindow(decoration, NULL, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA)) return 5;
+    if (caption)
+    {
+        draw_buttons(pixels, size.cx);
+        blend.SourceConstantAlpha = 128;
+    }
+    if (!UpdateLayeredWindow(overlay, NULL, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA)) return 5;
+    ShowWindow(overlay, SW_SHOWNOACTIVATE);
+    pump();
+    state("ready", 0);
+    while (fgets(command, sizeof(command), stdin))
+    {
+        DWORD error = 0;
+        UPDATELAYEREDWINDOWINFO update = {.cbSize = sizeof(update), .psize = &size, .hdcSrc = dc,
+                                          .pptSrc = &origin, .pblend = &blend, .dwFlags = ULW_ALPHA};
+        command[strcspn(command, "\r\n")] = 0;
+        if (!strcmp(command, "quit")) break;
+        if (!strcmp(command, "move"))
+        {
+            POINT dest = {position.x + 1, position.y + 1};
+            if (!UpdateLayeredWindow(overlay, NULL, &dest, NULL, NULL, NULL, 0, NULL, 0)) return 18;
+        }
+        else if (!strcmp(command, "clear-alpha") || !strcmp(command, "restore-alpha"))
+        {
+            HDC window_dc = GetDC(overlay);
+            blend.SourceConstantAlpha = !strcmp(command, "clear-alpha") ? 0 : 128;
+            if (!window_dc || !UpdateLayeredWindow(overlay, NULL, NULL, &size, window_dc, &origin, 0,
+                                                    &blend, ULW_ALPHA)) return 24;
+            ReleaseDC(overlay, window_dc);
+        }
+        else if (!strcmp(command, "tint") || !strcmp(command, "opaque"))
+        {
+            BOOL opaque = !strcmp(command, "opaque");
+            pixels[8 * 322 + 10] = opaque ? 0xffff0000 : 0xff0000ff;
+            blend.SourceConstantAlpha = opaque ? 255 : 128;
+            if (!UpdateLayeredWindowIndirect(overlay, &update)) return 19;
+        }
+        else if (!strcmp(command, "failed"))
+        {
+            POINT past_edge = {3, 0};
+            BLENDFUNCTION faint = {AC_SRC_OVER, 0, 64, AC_SRC_ALPHA};
+            if (UpdateLayeredWindow(overlay, NULL, NULL, &size, dc, &past_edge, 0, &faint, ULW_ALPHA)) return 20;
+        }
+        else if (!strcmp(command, "dirty-edge"))
+        {
+            SIZE wide = {322, 32};
+            RECT dirty = {321, 8, 322, 9};
+            DWORD *row = pixels + 8 * 322;
+            update.psize = &wide;
+            update.prcDirty = &dirty;
+            /* Only the last pixel is dirty. Poison its neighbours and a distant left pixel. */
+            row[4] = row[320] = row[321] = row[322 + 321] = 0xff0000ff;
+            if (!UpdateLayeredWindowIndirect(overlay, &update)) return 26;
+            row[4] = 0xffff0000;
+            row[320] = row[321] = row[322 + 321] = 0;
+        }
+        else if (!strcmp(command, "fade"))
+        {
+            RECT dirty = {0, 0, 1, 1};
+            update.prcDirty = &dirty;
+            blend.SourceConstantAlpha = 128;
+            /* A global alpha change must reuse the old source outside the dirty rectangle. */
+            pixels[8 * 322 + 4] = 0xff0000ff;
+            if (!UpdateLayeredWindowIndirect(overlay, &update)) return 9;
+            pixels[8 * 322 + 4] = 0xffff0000;
+        }
+        else if (!strcmp(command, "small") || !strcmp(command, "mixed-dpi"))
+        {
+            DPI_AWARENESS_CONTEXT context = NULL;
+            SIZE small = {319, 31};
+            HBITMAP dib;
+            DWORD *small_pixels;
+            update.psize = &small;
+            update.dwFlags |= ULW_EX_NORESIZE;
+            if (UpdateLayeredWindowIndirect(overlay, &update) || GetLastError() != ERROR_INCORRECT_SIZE) return 15;
+            info.bmiHeader.biWidth = small.cx;
+            info.bmiHeader.biHeight = -small.cy;
+            dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&small_pixels, NULL, 0);
+            if (!dib || !SelectObject(dc, dib)) return 10;
+            for (x = 0; x < small.cx * small.cy; x++) small_pixels[x] = 0xffff0000;
+            if (!strcmp(command, "mixed-dpi"))
+            {
+                context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+                if (!context || GetDpiForSystem() != 96) return 21;
+            }
+            blend.SourceConstantAlpha = 255;
+            if (!UpdateLayeredWindow(overlay, NULL, &position, &small, dc, &origin, 0, &blend, ULW_ALPHA))
+            {
+                error = GetLastError();
+                if (!error) error = ERROR_GEN_FAILURE;
+            }
+            if (context && !SetThreadDpiAwarenessContext(context)) return 22;
+            SelectObject(dc, bitmap);
+            DeleteObject(dib);
+        }
+        else if (!strcmp(command, "remove-border"))
+        {
+            SetWindowLongW(body, GWL_STYLE, GetWindowLongW(body, GWL_STYLE) & ~WS_THICKFRAME);
+            if (!SetWindowPos(body, NULL, 0, 0, 321, 240, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER)) return 11;
+        }
+        else if (!strcmp(command, "restore-border"))
+        {
+            SetWindowLongW(body, GWL_STYLE, GetWindowLongW(body, GWL_STYLE) | WS_THICKFRAME);
+            if (!SetWindowPos(body, NULL, 0, 0, 0, 0,
+                              SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)) return 14;
+        }
+        else if (!strcmp(command, "resize-callback"))
+        {
+            move_in_callback = TRUE;
+            if (!SetWindowPos(body, NULL, 0, 0, 321, 240, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) ||
+                move_in_callback) return 25;
+        }
+        else if (!strcmp(command, "new-owner"))
+        {
+            HWND other = CreateWindowExW(0, L"ShapeClipBody", L"Second body", WS_POPUP | WS_THICKFRAME,
+                                         840, 300, 320, 240, NULL, NULL, NULL, NULL);
+            if (!other) return 12;
+            ShowWindow(other, SW_SHOW);
+            pump();
+            if ((HWND)SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, (LONG_PTR)other) != body ||
+                !SetWindowPos(overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)) return 13;
+            body = other;
+        }
+        else if (!strcmp(command, "fullscreen"))
+        {
+            if (!SetWindowPos(body, NULL, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+                              SWP_NOZORDER | SWP_NOACTIVATE)) return 16;
+        }
+        else if (!strcmp(command, "restore"))
+        {
+            if (!SetWindowPos(body, NULL, rect.left, rect.top, 320, 240, SWP_NOZORDER | SWP_NOACTIVATE)) return 17;
+        }
+        else if (strcmp(command, "click"))
+        {
+            color = color == RGB(0, 255, 0) ? RGB(0, 0, 255) : RGB(0, 255, 0);
+            InvalidateRect(body, NULL, FALSE);
+            UpdateWindow(body);
+            if (caption && strcmp(command, "body-only"))
+            {
+                /* WeCom lays out its title once, then uploads a separately rounded bitmap.
+                 * Neither a repeated upload nor a reappearing shadow may move the frame. */
+                int offset = color == RGB(0, 255, 0) ? 1 : 2;
+                POINT dest = {rect.left - offset, rect.top - offset};
+                SIZE rounded = {size.cx + offset, size.cy + offset};
+                pump();
+                ShowWindow(shadow, SW_HIDE);
+                if (!SetWindowPos(shadow, NULL, rect.left - 22 - offset, rect.top - 22 - offset,
+                                  365 + offset, 285 + offset, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)) return 6;
+                if (!IsWindowVisible(shadow)) return 7;
+                blend.SourceConstantAlpha = 255;
+                draw_buttons(pixels, rounded.cx);
+                if (!UpdateLayeredWindow(overlay, NULL, &dest, &rounded, dc, &origin, 0, &blend, ULW_ALPHA)) return 8;
+                draw_buttons(pixels, size.cx);
+            }
+        }
+        pump();
+        state(command, error);
+    }
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
-    ShowWindow(decoration, SW_SHOWNOACTIVATE);
-    pump();
-    state("ready");
-    while (fgets(command, sizeof(command), stdin))
-    {
-        command[strcspn(command, "\r\n")] = 0;
-        if (!strcmp(command, "quit")) break;
-        color = color == RGB(0, 255, 0) ? RGB(0, 0, 255) : RGB(0, 255, 0);
-        InvalidateRect(body, NULL, FALSE);
-        UpdateWindow(body);
-        pump();
-        state(command);
-    }
-    DestroyWindow(decoration);
     DestroyWindow(body);
+    if (original != body) DestroyWindow(original);
     return 0;
 }

@@ -92,3 +92,33 @@ def xwayland_dpi(monitors, outputs):
             return dpi
     return None
 
+
+def gnome_state():
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        return None
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        return bus.call_sync('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+                             'org.gnome.Mutter.DisplayConfig', 'GetCurrentState', None, None,
+                             Gio.DBusCallFlags.NONE, 3000, None).unpack()
+    except GLib.Error:
+        return None
+
+
+def gnome_xwayland_dpi(state):
+    if not state or state[3].get('layout-mode') != 1:
+        return None
+    try:
+        return xwayland_dpi(x11_monitors(), gnome_outputs(state))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None
+
+
+if __name__ == '__main__':
+    state = gnome_state()
+    # Only tray coordinates are already in pixels in a physical layout.
+    dpi = 96 if state and state[3].get('layout-mode') == 2 else gnome_xwayland_dpi(state)
+    if dpi:
+        print(dpi)

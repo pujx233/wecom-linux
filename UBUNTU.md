@@ -1,6 +1,6 @@
 # 使用与构建
 
-企业微信 Linux 适配版 5.0.13.8035-10 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
+企业微信 Linux 适配版 5.0.13.8035-11 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
 
 - [运行配置与用户目录](#运行配置与用户目录) · [显示缩放](#显示缩放) · [Wayland 截图](#wayland-截图) · [常用开关](#常用开关)
 - [系统依赖](#系统依赖) · [准备构建材料](#准备构建材料) · [构建 Wine 与辅助程序](#构建-wine-与辅助程序) · [打包 DEB](#打包-deb)
@@ -128,15 +128,16 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v "$PWD:/adapter:ro" -v "$work:/work" \
   wecom-wine-sdk sh /adapter/patches/wine/build.sh \
   "/work/wine-$rev.tar.gz" /work/xlib-archives /work/new-output
-bash helpers/build.sh "$work/helpers"
 ```
 
 [构建脚本](patches/wine/build.sh)在新目录中按顺序应用补丁，从同一份源码构建 Wine 的 Unix 模块和 32、64 位 Windows 组件。
 [装配器](packaging/assemble-wine.py)核对源码树，执行 `make install DESTDIR=...`，再加入私有 Xlib。
 完整运行库位于 `$work/new-output/wine`，其中的 `wecom-build.json` 记录构建来源。
-辅助程序输出到 `$work/helpers`，构建时采用清单中的 PE 时间戳，打包时按 `helpers_sha256` 校验。
+独立的状态栏字体工具不参与日常启动。需要随包提供时可执行 `bash helpers/build.sh "$work/helpers"`，打包时加上 `--helpers "$work/helpers"`，脚本按 `helpers_sha256` 校验。
 
 ## 打包 DEB
+
+打包机需要安装 `python3-gi`、`gir1.2-gdkpixbuf-2.0` 和 `librsvg2-common`，用于将企微自带的 SVG 标志绘制成托盘图标。运行时无需解析 SVG。
 
 确认本次构建的源码、补丁和组件指纹与构建清单一致。自行修改源码后，需按实际构建结果更新对应指纹。
 `--stage` 指向尚不存在的目录。若 7-Zip 命令名或路径不同，可增加 `--archiver /absolute/7zip/7z`。
@@ -145,12 +146,11 @@ bash helpers/build.sh "$work/helpers"
 python3 packaging/package.py \
   --base-package "$base" \
   --runtime "$work/new-output/wine" \
-  --helpers "$work/helpers" \
   --wine-source "$work/wine-$rev.tar.gz" \
   --xlib-source "$xlib_source" \
   --installer "$installer" \
   --stage "$work/stage" \
-  --output "$work/com.qq.wecom.spark_5.0.13.8035-10_amd64.deb"
+  --output "$work/com.qq.wecom.spark_5.0.13.8035-11_amd64.deb"
 ```
 
 [打包脚本](packaging/package.py)装配模板、客户端、运行库和辅助程序，剥离 Wine PE 调试节并校验其余区段，最后对重复文件去重。

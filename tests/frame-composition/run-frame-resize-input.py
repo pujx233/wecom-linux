@@ -32,7 +32,8 @@ resize_cases = (
     ('right', 1, 0, 11), ('bottom-right', 1, 1, 17), ('bottom', 0, 1, 15),
     ('bottom-left', -1, 1, 16), ('left', -1, 0, 10),
     ('application-veto', 1, 0, 11), ('rounded-corner', 1, 1, 17),
-    ('caption-left', -1, -1, 13), ('caption-right', 1, -1, 14))
+    ('caption-left', -1, -1, 13), ('caption-right', 1, -1, 14),
+    ('min-width', 1, -1, 14), ('min-height', -1, 1, 16))
 expected_cases = {'client-click', 'caption-button', 'frame-attachment', 'frame-input-region',
                   'pointer-constraint', 'visual-shadow-pass-through'}
 expected_cases.update(name for name, *_ in resize_cases)
@@ -127,6 +128,11 @@ try:
                 report['styles_preserved'] &= event['shadow_exstyle'] == event['expected_shadow_exstyle']
                 report['decoration_unhit'] &= event['shadow_presses'] == 0
                 return event
+
+            def frame_margins(state):
+                x, y, w, h = state['native_body'] = geometry(state['body'])
+                fx, fy, fw, fh = state['native_frame'] = geometry(state['frame'])
+                return x - fx, y - fy, fx + fw - x - w, fy + fh - y - h
 
             def activate():
                 state = snapshot('a')
@@ -243,6 +249,9 @@ try:
                     activate()
                     if name == 'application-veto':
                         snapshot('v')
+                    constraint = {'min-width': 'w', 'min-height': 'h'}.get(name)
+                    if constraint:
+                        snapshot(constraint)
                     time.sleep(.2)
                     before = snapshot()
                     bx, by, bw, bh = geometry(before['body'])
@@ -257,17 +266,25 @@ try:
                     if name == 'rounded-corner':
                         px, py = bx + bw - 1, by + bh - 1
                     dx, dy = horizontal * 40, vertical * 30
+                    if constraint:
+                        dx, dy = -dx, -dy
+                        margins = frame_margins(before)
                     pointer(px, py)
                     time.sleep(.08)
                     hover = snapshot()
                     hover_point, hover_target = pointer_position()
                     capture.button(True)
+                    held = []
                     try:
                         for step in range(1, 11):
-                            # Mutter owns the grab; XQueryPointer may stay at its starting position.
                             pointer(px + dx * step / 10, py + dy * step / 10, wait=False)
                             time.sleep(.025)
                         time.sleep(.1)
+                        if constraint:
+                            # Holding still at the limit must not generate more corrections.
+                            held.append(snapshot())
+                            time.sleep(.2)
+                            held.append(snapshot())
                     finally:
                         capture.button(False)
                     time.sleep(.3)
@@ -276,18 +293,28 @@ try:
                     lifecycle = 0 if name == 'application-veto' else 1
                     if not lifecycle:
                         dx = dy = 0
+                    if constraint == 'w':
+                        dx = 0
+                    if constraint == 'h':
+                        dy = 0
                     if horizontal:
                         expected[0 if horizontal < 0 else 2] += dx * (before['rect'][2] - before['rect'][0]) / bw
                     if vertical:
                         expected[1 if vertical < 0 else 3] += dy * (before['rect'][3] - before['rect'][1]) / bh
-                    passed = (all(abs(a - e) <= 3 for a, e in zip(after['rect'], expected)) and
+                    settled = True
+                    if constraint:
+                        settled = (frame_margins(after) == margins and
+                                   before['corrections'] < held[0]['corrections'] ==
+                                   held[1]['corrections'] == after['corrections'] and
+                                   all(state['button_down'] and state['rect'] == after['rect'] for state in held))
+                    passed = (settled and all(abs(a - e) <= 3 for a, e in zip(after['rect'], expected)) and
                               after['enters'] == before['enters'] + lifecycle and
                               after['exits'] == before['exits'] + lifecycle and
                               after['nc_presses'] == before['nc_presses'] + 1 and
                               after['size_commands'] == before['size_commands'] + 1 and
                               after['pressed_size_commands'] == before['pressed_size_commands'] + 1 and
                               after['button_hit'] == hit and hover['cursor_hit'] == hit and not after['button_down'])
-                    report['cases'].append({'name': name, 'before': before, 'after': after, 'hover': hover,
+                    report['cases'].append({'name': name, 'before': before, 'after': after, 'hover': hover, 'held': held,
                                             'pointer': hover_point, 'pointer_target': hover_target,
                                             'expected': expected, 'passed': passed})
                 # Clicking through the shadow activates and raises the backdrop; test it after resizing.

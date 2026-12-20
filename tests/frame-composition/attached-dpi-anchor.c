@@ -169,6 +169,14 @@ int main(void)
             pump(NULL);
             state("committed");
         }
+        else if (!strcmp(command, "detach"))
+        {
+            if (!SetWindowLongPtrA(shadow, GWLP_HWNDPARENT, 0)) return 12;
+            if (!SetWindowPos(shadow, NULL, 0, 0, 0, 0,
+                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)) return 13;
+            pump(NULL);
+            state("detach");
+        }
         else if (!strcmp(command, "state"))
         {
             pump(NULL);

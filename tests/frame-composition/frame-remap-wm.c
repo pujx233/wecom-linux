@@ -112,6 +112,14 @@ static void place(struct window *window, int x, int y, int width, int height)
     else XMoveResizeWindow(display, window->id, x, y, width, height);
 }
 
+static void maximize(struct window *window)
+{
+    unsigned long ext[4];
+
+    read_gtk_extents(window->id, ext);
+    place(window, -(int)ext[0], -(int)ext[2], 1600 + ext[0] + ext[1], 960 + ext[2] + ext[3]);
+}
+
 static void map(struct window *window)
 {
     XSetWindowAttributes attrs = {.override_redirect = True};
@@ -138,7 +146,7 @@ static void map(struct window *window)
     XReparentWindow(display, window->id, window->container, 0, 0);
     window->managed = 1;
     publish_extents(window->id);
-    if (window->maximized) place(window, 0, 0, 1600, 960);
+    if (window->maximized) maximize(window);
     XMapWindow(display, window->id);
     XMapWindow(display, window->container);
     if (window->mapping_held)
@@ -246,7 +254,7 @@ static void handle(XEvent *event)
         window->maximized = enabled;
         XChangeProperty(display, window->id, net_state, XA_ATOM, 32, PropModeReplace,
                         (unsigned char *)states, enabled ? 2 : 0);
-        if (enabled) place(window, 0, 0, 1600, 960);
+        if (enabled) maximize(window);
         else place(window, window->normal_x, window->normal_y, window->normal_width, window->normal_height);
     }
     XFlush(display);
@@ -358,12 +366,12 @@ static int command(char *line)
 
 int main(void)
 {
-    Atom supported, check, workarea, atoms[8];
+    Atom supported, check, workarea, atoms[9];
     Window manager;
     unsigned long area[] = {0, 0, 1600, 960};
     const char *names[] = {"_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
         "_NET_FRAME_EXTENTS", "_NET_REQUEST_FRAME_EXTENTS", "_NET_WORKAREA", "_NET_SUPPORTED",
-        "_NET_WM_STATE_FULLSCREEN"};
+        "_NET_WM_STATE_FULLSCREEN", "_NET_WM_MOVERESIZE"};
     unsigned int i;
 
     display = XOpenDisplay(NULL);

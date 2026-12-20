@@ -241,8 +241,7 @@ try:
         row, n = initial['win32'], initial['native']
         if (row['monitor_dpi'] == row['window_dpi'] == row['shadow_dpi'] == 192 and row['system_aware'] and
             n['body']['position'] == [200, 200] and n['body']['size'] == [320, 240] and
-            n['shadow']['position'] == [164, 164] and n['shadow']['size'] == [392, 312] and
-            all(n[name]['mapped'] for name in ('frame', 'body', 'shadow'))):
+            not n['shadow']['mapped'] and n['body']['mapped'] and n['frame']['mapped']):
             break
         assert time.monotonic() < deadline, initial
         time.sleep(.02)
@@ -276,18 +275,24 @@ try:
         settled = record('settled', request(app, replies, 'state'))
         row, n = settled['win32'], settled['native']
         body = raw_geometry(row['owner_rect'])
-        if (n['shadow']['position'] == n['frame']['position'] == target['position'] and
-            n['shadow']['size'] == n['frame']['size'] == target['size'] and
-            n['body']['position'] == body['position'] and n['body']['size'] == body['size'] and
-            n['body']['relative'] == [18, 18] and n['shadow']['relative'] == [0, 0] and
-            n['gtk_extents'] == [18, 18, 18, 18]):
+        if (not n['shadow']['mapped'] and n['body']['mapped'] and n['frame']['mapped'] and
+            n['body']['position'] == body['position'] and n['body']['size'] == body['size']):
             break
         assert time.monotonic() < deadline, settled
         time.sleep(.02)
     assert row['owner_returned'] and not row['callback_depth'] and row['shadow_rect'] == p['target'], row
-    assert n['body']['size'] == [160, 120] and n['shadow']['size'] == [196, 156], n
+    assert n['body']['size'] == [160, 120] and target['size'] == [196, 156], n
     assert n['body']['parent'] == n['shadow']['parent'] == row['frame'], n
-    assert all(n[name]['mapped'] for name in ('frame', 'body', 'shadow')), n
+    request(app, replies, 'detach')
+    deadline = time.monotonic() + 5
+    while True:
+        detached = record('detached', request(app, replies, 'state'))
+        row, shadow = detached['win32'], detached['native']['shadow']
+        if (shadow['mapped'] and shadow['position'] == target['position'] and shadow['size'] == target['size']
+                and shadow['parent'] != row['frame'] and row['shadow_rect'] == p['target']):
+            break
+        assert time.monotonic() < deadline, detached
+        time.sleep(.02)
     send(app, 'quit')
     assert app.wait(timeout=5) == 0
     report['passed'] = True

@@ -25,7 +25,7 @@ def parse_args():
     source.add_argument('--base-package', type=Path)
     parser.add_argument('--baseline-manifest', type=Path)
     parser.add_argument('--runtime', required=True, type=Path)
-    parser.add_argument('--helpers', required=True, type=Path)
+    parser.add_argument('--helpers', type=Path, help='Include optional standalone font tool')
     parser.add_argument('--wine-source', required=True, type=Path)
     parser.add_argument('--xlib-source', required=True, type=Path, help='Exact private libX11 source bundle')
     parser.add_argument('--installer', required=True, type=Path)
@@ -61,6 +61,15 @@ def digest_runtime(root):
     return result.hexdigest()
 
 
+def source_tree(source, directory):
+    # Hash the archive bytes, including the CRLF data files under ws2_32.
+    index = directory / 'index.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '--object-format=sha1', index], check=True)
+    git = ['git', '-c', 'core.autocrlf=false', f'--git-dir={index}', f'--work-tree={source}']
+    subprocess.run([*git, 'add', '--force', '--all', '--', '.'], cwd=source, check=True)
+    return subprocess.check_output([*git, 'write-tree'], cwd=source, text=True).strip()
+
+
 def digest_launcher(files):
     names = (*LAUNCHER_FILES, 'application-version', 'wine-version', 'wine-runtime-id', 'wine-prefix-files.json')
     paths = [files / name for name in names]
@@ -70,18 +79,14 @@ def digest_launcher(files):
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
 
 
-def packaged_validation(validation, spec, packaged, runtime_sha256, launcher_sha256):
-    if (validation.get('package_version') != spec['package_version'] or
-            validation.get('source', {}).get('cumulative_patch_sha256') != spec['wine_patch_sha256'] or
-            validation.get('wine_runtime_sha256') != runtime_sha256 or
-            validation.get('launcher_sha256') != launcher_sha256 or validation.get('runtime_sha256') != packaged):
-        return {'package_version': spec['package_version'], 'release_ready': False, 'all_passed': False,
-                'source': {'upstream_commit': spec['source_bundle']['upstream_commit'],
-                           'tree': spec['source_bundle']['patched_tree'],
-                           'cumulative_patch_sha256': spec['wine_patch_sha256']},
-                'regression_status': 'not_run', 'runtime_sha256': packaged, 'wine_runtime_sha256': runtime_sha256,
-                'launcher_sha256': launcher_sha256}
-    return validation
+def packaged_validation(spec, packaged, runtime_sha256, launcher_sha256):
+    # A previous DEB cannot attest to the archive being assembled, even at the same version.
+    return {'package_version': spec['package_version'], 'release_ready': False, 'all_passed': False,
+            'source': {'upstream_commit': spec['source_bundle']['upstream_commit'],
+                       'tree': spec['source_bundle']['patched_tree'],
+                       'cumulative_patch_sha256': spec['wine_patch_sha256']},
+            'regression_status': 'not_run', 'runtime_sha256': packaged, 'wine_runtime_sha256': runtime_sha256,
+            'launcher_sha256': launcher_sha256}
 
 
 def overlay(source, target):
@@ -219,7 +224,7 @@ def prepare_template(args, repo, spec, files, template, application):
     for source, target in (('compat', 'scripts'), ('configs', 'configs')):
         shutil.copytree(repo / 'runtime' / source, compat / target, symlinks=True,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'gnome-*', '*.exe', '*.so'))
-    for name, sha256 in spec['helpers_sha256'].items():
+    for name, sha256 in spec['helpers_sha256'].items() if args.helpers else ():
         source = Path(name).with_suffix('.c')
         overlay(repo / 'helpers' / source, compat / 'scripts' / source)
         verify_hash(args.helpers / name, sha256)
@@ -309,8 +314,30 @@ def normalize_modes(root):
             path.chmod(mode)
 
 
+def render_tray_icons(application, target):
+    """Render WeCom's own small-size symbol at panel resolution during packaging."""
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf
+
+    symbol = application / ('FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/'
+                            'assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg')
+    target.mkdir()
+    for size in (16, 20, 24, 28, 32, 48, 64):
+        image = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(symbol), size, size, True)
+        rgba = image.get_pixels()
+        require(image.get_has_alpha() and len(rgba) == size * size * 4, f'Invalid tray icon: {symbol}')
+        argb = bytearray(len(rgba))
+        for channel in range(4):
+            argb[(channel + 1) % 4::4] = rgba[channel::4]
+        # FNV-1a of the 64x64 straight ARGB frame from WXWork 5.0.13.8035 when online.
+        (target / f'64x64-cfc71b83-{size}.argb').write_bytes(argb)
+
+
 def write_metadata(args, repo, spec, files, template, application, icon_source, wine_patch):
-    normalize_modes(files / 'wine')
+    # Wine, application and font digests include the installed file modes.
+    render_tray_icons(application / spec['wecom_version'], template / 'wecom-compat/tray')
+    normalize_modes(files)
     packaged = {name: digest(files / relative) for name, relative in spec['wine_components'].items()}
     runtime_sha256 = digest_runtime(files / 'wine')
     print('Wine PE runtime sections preserved; identical files deduplicated', flush=True)
@@ -321,6 +348,13 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
     (files / 'wine-version').write_text(spec['wine_version'] + '\n')
     (files / 'wine-runtime-id').write_text(runtime_sha256 + '\n')
     (template / '.wecom-application').write_text(spec['package_version'] + '\n')
+    # The launcher updates exactly these two directories together.
+    configs = template / 'wecom-compat/configs'
+    mail = template / 'drive_c/users/wecom/AppData/Roaming/Tencent/WeMail/WeMailBak/Base'
+    content = digest_runtime(application) + ' ' + digest_runtime(mail) + '\n'
+    (configs / 'application.sha256').write_text(content)
+    (template / '.wecom-application.sha256').write_text(spec['package_version'] + ' ' + content)
+    (configs / 'fonts.sha256').write_text(digest_runtime(template / 'drive_c/windows/Fonts') + '\n')
     doc = args.stage / 'usr/share/doc/com.qq.wecom.spark'
     doc.mkdir(parents=True)
     bundle = spec['source_bundle']
@@ -335,13 +369,13 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
         (doc / name).write_text((repo / 'docs' / name).read_text().replace('](../', '](adapter/'))
     (doc / bundle['patch_filename']).write_bytes(wine_patch)
     overlay(repo / 'packaging/release.json', doc / 'release.json')
-    validation = json.loads((repo / 'packaging/validation.json').read_text())
     launcher_sha256 = digest_launcher(files)
-    validation = packaged_validation(validation, spec, packaged, runtime_sha256, launcher_sha256)
+    validation = packaged_validation(spec, packaged, runtime_sha256, launcher_sha256)
     (doc / 'validation.json').write_text(json.dumps(validation, ensure_ascii=False, indent=2) + '\n')
     overlay(repo / 'tests/gdiplus-render-check.cpp', doc / 'tests/gdiplus-render-check.cpp')
     (doc / 'packaged-runtime.json').write_text(json.dumps({
         'artifacts_sha256': packaged, 'wine_pe_debug_removed': True,
+        'patched_tree': bundle['patched_tree'],
         'wine_runtime_sha256': runtime_sha256, 'launcher_sha256': launcher_sha256,
         'wemail_application_sha256': {relative: digest(application / spec['wecom_version'] / 'wemail' / relative)
                                       for relative in ('WeMail.exe', 'platforms/qwindows.dll')},
@@ -398,7 +432,7 @@ Depends: bash, coreutils, util-linux, python3, xdg-utils, file, libglib2.0-bin, 
  xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-lxqt,
  libc6 (>= {glibc_minimum}), libgcc-s1 (>= 3.0), libx11-6,
  libxext6, libfreetype6, libfontconfig1, libdbus-1-3, libxrandr2, libxrender1,
- libxcursor1, libxi6, libxfixes3, libxcomposite1, libxdamage1, libxinerama1,
+ libxcursor1, libxi6, libxfixes3, libxcomposite1, libxinerama1,
  libgnutls30t64 | libgnutls30, ca-certificates,
  libpulse0 (>= 0.99.1) | libasound2t64 (>= 1.0.16) | libasound2 (>= 1.0.16)
 Recommends: xwayland, python3-gi, fonts-noto-cjk, libgl1, libegl1, libvulkan1, libxkbregistry0,

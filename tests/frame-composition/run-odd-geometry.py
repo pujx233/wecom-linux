@@ -172,15 +172,25 @@ try:
                     assert ready['window_dpi'] == ready['monitor_default_dpi'][0], ready
                 case['dpi'] = {key: ready[key] for key in ('window_dpi', 'monitor_default_dpi', 'monitor_raw_dpi')}
                 case['checks']['native_role'] = (ready['frame'] != ready['body']) == (frame == '1')
+                bx, by = ready['border'] if frame == '1' else (0, 0)
+                bx, by = bx + bx % 2, by + by % 2
+
+                def outer(rect):
+                    return [rect[0] - bx, rect[1] - by, rect[2] + bx, rect[3] + by]
+
+                def matches(actual, body):
+                    return actual['body_rect'] == body and actual['frame_rect'] == outer(body)
+
                 expected_initial = physical_rect([200, 180, 520, 420], ready)
                 case['checks']['initial_geometry'] = (ready['rect'] == [200, 180, 520, 420] and
-                    initial['body_rect'] == initial['frame_rect'] == expected_initial)
+                    matches(initial, expected_initial))
                 for index, target in enumerate(([-21, -17, 782, 590], [37, 29, 846, 638])):
                     if index == 1 and frame == '1' and awareness == 'unaware':
                         switched = request('pump-pm')
                         case['checks']['target_context_preserved'] = (switched['window_awareness'] == 0 and
                             switched['pump_awareness'] == 2 and switched['window_dpi'] == 96)
-                    host(f'host-move {target[0]} {target[1]} {target[2] - target[0]} {target[3] - target[1]}')
+                    x, y, right, bottom = outer(target)
+                    host(f'host-move {x} {y} {right - x} {bottom - y}')
                     states = []
                     natives = []
                     for unused in range(3):
@@ -189,7 +199,7 @@ try:
                     logical = logical_rect(target, ready)
                     prefix = 'host-' + str(index)
                     case['checks'][prefix + '-geometry'] = all(
-                        state['rect'] == logical and physical['body_rect'] == physical['frame_rect'] == target
+                        state['rect'] == logical and matches(physical, target)
                         for state, physical in zip(states, natives))
                     case['checks'][prefix + '-quiet-callbacks'] = all(
                         callbacks(state) == callbacks(states[0]) for state in states[1:])
@@ -200,11 +210,11 @@ try:
                 logical = [410, 230, 721, 487]
                 physical = physical_rect(logical, ready)
                 case['checks']['explicit_application_geometry'] = (moved['rect'] == logical and
-                    after_move['body_rect'] == after_move['frame_rect'] == physical)
+                    matches(after_move, physical))
                 quiet = request('dispatch')
                 quiet_native = native()
                 case['checks']['application_geometry_stable'] = (quiet['rect'] == logical and
-                    callbacks(quiet) == callbacks(moved) and quiet_native['frame_rect'] == physical and
+                    callbacks(quiet) == callbacks(moved) and matches(quiet_native, physical) and
                     quiet_native['config_requests'] == after_move['config_requests'])
                 send(app, 'quit')
                 case['exit_code'] = app.wait(timeout=5)

@@ -59,7 +59,12 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
   export WECOM_STARTUP_PREPARED=1
   python3 "$root/configure-prefix.py" "$root" "$state/prefix" --idle-checked --stage-settings
   marker="$state/prefix/.wecom-application"
-  if [[ "$(cat "$marker" 2>/dev/null || true)" != "$revision" ]]; then
+  content="$(cat "$root/template/wecom-compat/configs/application.sha256")"
+  installed="$state/prefix/.wecom-application.sha256"
+  current="$(cat "$marker" 2>/dev/null || true)"
+  # An older launcher can replace the files and release marker without updating the digest.
+  if [[ -z "$current" ]] || { [[ "$current" != "$revision" || -f "$installed" ]] &&
+                               [[ "$(cat "$installed" 2>/dev/null || true)" != "$current $content" ]]; }; then
     # An existing prefix owns account data; update only the packaged application files.
     rm -f -- "$marker"
     app='drive_c/Program Files (x86)/WXWork'
@@ -79,7 +84,9 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
   fi
   python3 "$root/patch-wemail.py" --prefix "$state/prefix"
   mv -fT -- "$state/prefix/.wecom-display-fonts.new" "$state/prefix/.wecom-display-fonts.json"
-  if [[ ! -f "$marker" ]]; then
+  if [[ ! -f "$marker" || "$current" != "$revision" ]]; then
+    printf '%s %s\n' "$revision" "$content" > "$installed.new"
+    mv -fT -- "$installed.new" "$installed"
     printf '%s\n' "$revision" > "$marker.new"
     mv -fT -- "$marker.new" "$marker"
   fi

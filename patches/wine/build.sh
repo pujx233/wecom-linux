@@ -27,7 +27,7 @@ done < "$root/series.txt"
 cd "$output/build"
 CFLAGS="-O2 -g0" CROSSCFLAGS="-O2 -g0" ../source/configure --prefix=/opt/apps/com.qq.wecom.spark/files/wine \
   --enable-archs=i386,x86_64 --disable-tests --with-x --with-wayland --with-opencl
-for feature in SONAME_LIBDBUS_1 SONAME_LIBXCOMPOSITE SONAME_LIBXDAMAGE SONAME_LIBXRENDER HAVE_LIBXSHAPE \
+for feature in SONAME_LIBDBUS_1 SONAME_LIBXCOMPOSITE SONAME_LIBXRENDER HAVE_LIBXSHAPE \
                HAVE_X11_EXTENSIONS_SYNC_H \
                SONAME_LIBXRANDR SONAME_LIBXINERAMA HAVE_LINUX_VIDEODEV2_H SONAME_LIBV4L2; do
   grep -q "^#define $feature " include/config.h
