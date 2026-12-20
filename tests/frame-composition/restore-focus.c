@@ -1,10 +1,11 @@
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 static HWND main_window, helper_window;
 static unsigned stage;
-static BOOL foreground_first;
+static BOOL foreground_first, host_restore;
 
 static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
 {
@@ -14,6 +15,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
         {
             ShowWindow(main_window, SW_MINIMIZE);
             puts("{\"event\":\"minimized\"}");
+        }
+        else if (stage == 2 && host_restore)
+        {
+            printf("{\"event\":\"host-restore\",\"minimized\":%d}\n", IsIconic(hwnd));
         }
         else if (stage == 2)
         {
@@ -25,7 +30,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
         }
         else if (stage == 3)
         {
-            printf("{\"event\":\"result\",\"foreground\":%llu,\"expected\":%llu}\n",
+            printf("{\"event\":\"result\",\"minimized\":%d,\"foreground\":%llu,\"expected\":%llu}\n",
+                   IsIconic(hwnd),
                    (unsigned long long)(ULONG_PTR)GetForegroundWindow(),
                    (unsigned long long)(ULONG_PTR)main_window);
         }
@@ -43,8 +49,8 @@ int main(int argc, char **argv)
                      .lpszClassName = L"RestoreFocusRegression"};
     MSG message;
 
-    (void)argv;
-    foreground_first = argc > 1;
+    foreground_first = argc > 1 && !strcmp(argv[1], "foreground-first");
+    host_restore = argc > 1 && !strcmp(argv[1], "host-restore");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
     if (!RegisterClassW(&cls)) return 2;
     helper_window = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"restore focus helper",

@@ -34,7 +34,7 @@ python3 tests/run-suite.py --catalog
 
 使用完整的 Wine WoW64 运行库和应用了相同补丁的 Wine 源码。桌面与编译依赖按所选组准备。
 
-- 显示与图像处理需要 GNOME/Mutter、XWayland、PipeWire、GStreamer、Python GI 和 Pillow。部分用例还用到 Xvfb、Openbox 和 xcompmgr。
+- 显示与图像处理需要 GNOME/Mutter、XWayland、PipeWire、GStreamer、Python GI 和 Pillow。部分用例还用到 Xvfb、Openbox 和 xcompmgr。任务栏恢复和工作区用例需要 `wmctrl`。
 - 编译与隔离需要 32 位及 64 位 MinGW、`bwrap`、`libdbus`、XRender 和 Shape 开发文件。
 - 输入法用例需要 IBus 及 `zh_CN.UTF-8`、`en_US.UTF-8` 语言环境。测试候选框实际位置时还需 `ibus-rime`、`wmctrl` 和 IBus X11 前端。
 
@@ -117,7 +117,9 @@ python3 tests/run-suite.py \
 | `host-reentry-32/64` | 有无外框下保留新的 P2、应用请求 P3，以及回调对 `WINDOWPOS` 的主动修改 |
 | `state-refresh-32/64` | 状态/几何两种回执顺序、有无外框、layered 两种刷新与任务栏 Add/Delete。刷新不重发最大化、暂缓还原不忙循环，显式几何和状态请求仍生效 |
 | `paint-resume-32/64` | 最大化状态先回、几何后回且正文等待全窗重绘。异步绘制完成后同步宿主几何，保留外框身份，正常还原且静止后无额外请求与回调 |
+| `restore-focus-32/64`、`restore-foreground-32/64` | 应用主动恢复窗口，分别在恢复后和恢复前请求前台。窗口管理器先发 `WM_TAKE_FOCUS` 再确认恢复，原生焦点与 Win32 前台一致 |
 | `restore-icccm-32/64` | 窗口管理器不声明 `_NET_WM_STATE_HIDDEN` 时，最小化后按 `WM_STATE` 恢复并核对原生焦点 |
+| `restore-taskbar-32/64` | 最小化并取消映射后，从任务栏请求激活。窗口管理器先清除 `_NET_WM_STATE_HIDDEN`，再映射窗口并报告 `NormalState`。驱动不重复请求最小化，Win32 前台与 X11 键盘焦点均回到原窗 |
 | `frame-remap-32/64` | WM 撤管时按 GTK 边距重挂、重显位置保持。隐藏显式移动、首次 Map 位置、无阴影/无外框与最大化还原对照 |
 | `odd-geometry-32/64` | 三种 DPI 感知模式、有无外框下的奇数物理位置与尺寸、静止时消息计数、后续宿主移动与应用请求，以及不同泵线程 DPI |
 | `frame-sync`、`frame-reuse`、`frame-compositor`、`frame-compositor-dpi`、`frame-resize-input` | 同步计数与缓冲复用、标题栏混色、跨 DPI 位图上传、更换所属窗口后的点击、正文单独重绘、隐藏阴影对布局的影响。32/64 位和 100%/133%/200% 下的八方向及圆角缩放、命中与按键消息、应用拒绝缩放、主体点击、连续输入形状和阴影穿透 |

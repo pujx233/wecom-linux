@@ -207,7 +207,7 @@ def main():
             ['--runtime', wine, '--output', output / ('workspace-state-' + bits), '--bits', bits])
         add('popup-focus-' + bits, 'frame-composition/run-popup-focus.py', ['--bits', bits], prepare=True)
         for name, extra in [('restore-focus-', []), ('restore-foreground-', ['--foreground-first']),
-                            ('restore-icccm-', ['--no-hidden'])]:
+                            ('restore-icccm-', ['--no-hidden']), ('restore-taskbar-', ['--host-restore'])]:
             case = name + bits
             add(case, 'frame-composition/run-restore-focus.py',
                 ['--runtime', wine, '--output', output / case, '--bits', bits, *extra])

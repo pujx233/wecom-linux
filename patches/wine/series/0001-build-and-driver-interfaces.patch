@@ -227,7 +227,7 @@ index b10be2c519b6..115cddb6f4b6 100644
  	window.c \
  	wintab.c \
 diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
-index b1d058f6c9c3..0af6c5033896 100644
+index b1d058f6c9c3..06cf52110e4e 100644
 --- a/dlls/winex11.drv/x11drv.h
 +++ b/dlls/winex11.drv/x11drv.h
 @@ -170,6 +170,7 @@ extern BOOL X11DRV_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT botto
@@ -346,7 +346,7 @@ index b1d058f6c9c3..0af6c5033896 100644
  };
  
  /* _NET_WM_STATE properties that we keep track of */
-@@ -669,32 +691,79 @@ struct window_state
+@@ -669,32 +691,80 @@ struct window_state
      struct monitor_indices monitors;
      RECT rect;
      BOOL above;
@@ -409,6 +409,7 @@ index b1d058f6c9c3..0af6c5033896 100644
 +    UINT        wm_geometry : 1; /* a maximize request delegates placement to the WM */
 +    UINT        wm_size_move : 1; /* the WM owns the frame during an interactive move or resize */
 +    UINT        wm_hidden : 1; /* read-only EWMH minimization, independent of workspace visibility */
++    UINT        minimize_pending : 1; /* new WS_MINIMIZE transition awaiting submission to the WM */
      UINT        is_offscreen : 1; /* has been moved offscreen by the window manager */
      UINT        parent_invalid : 1; /* is the parent host window possibly invalid */
      UINT        reparenting : 1; /* window is being reparented, likely from a decoration change */
@@ -427,7 +428,7 @@ index b1d058f6c9c3..0af6c5033896 100644
      Window      embedder;       /* window id of embedder */
      Pixmap         icon_pixmap;
      Pixmap         icon_mask;
-@@ -717,8 +786,23 @@ struct x11drv_win_data
+@@ -717,8 +787,23 @@ struct x11drv_win_data
  
  extern struct x11drv_win_data *get_win_data( HWND hwnd );
  extern void release_win_data( struct x11drv_win_data *data );
@@ -451,7 +452,7 @@ index b1d058f6c9c3..0af6c5033896 100644
  extern Window get_dummy_parent(void);
  
  extern BOOL window_is_reparenting( HWND hwnd );
-@@ -738,10 +822,17 @@ extern void net_active_window_init( struct x11drv_thread_data *data );
+@@ -738,10 +823,17 @@ extern void net_active_window_init( struct x11drv_thread_data *data );
  extern void net_supported_init( struct x11drv_thread_data *data );
  extern BOOL is_net_supported( Atom atom );
  
@@ -471,7 +472,7 @@ index b1d058f6c9c3..0af6c5033896 100644
  extern void make_window_embedded( struct x11drv_win_data *data );
  extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap );
  extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
-@@ -784,7 +875,7 @@ extern POINT virtual_screen_to_root( INT x, INT y );
+@@ -784,7 +876,7 @@ extern POINT virtual_screen_to_root( INT x, INT y );
  extern POINT root_to_virtual_screen( INT x, INT y );
  extern RECT get_host_primary_monitor_rect(void);
  extern RECT get_work_area( const RECT *monitor_rect );
@@ -480,7 +481,7 @@ index b1d058f6c9c3..0af6c5033896 100644
  extern void xinerama_init( unsigned int width, unsigned int height );
  extern void init_recursive_mutex( pthread_mutex_t *mutex );
  extern void init_icm_profile(void);
-@@ -925,16 +1016,23 @@ struct x11drv_display_device_handler
+@@ -925,16 +1017,23 @@ struct x11drv_display_device_handler
  extern void X11DRV_DisplayDevices_SetHandler(const struct x11drv_display_device_handler *handler);
  extern void X11DRV_DisplayDevices_RegisterEventHandlers(void);
  extern BOOL X11DRV_DisplayDevices_SupportEventHandlers(void);
@@ -504,7 +505,7 @@ index b1d058f6c9c3..0af6c5033896 100644
  
  #define XEMBED_MAPPED  (1 << 0)
  
-@@ -947,6 +1045,8 @@ static inline BOOL is_window_rect_mapped( const RECT *rect )
+@@ -947,6 +1046,8 @@ static inline BOOL is_window_rect_mapped( const RECT *rect )
              max( rect->bottom, rect->top + 1 ) > virtual_rect.top);
  }
  

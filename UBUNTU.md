@@ -1,6 +1,6 @@
 # 使用与构建
 
-企业微信 Linux 适配版 5.0.13.8035-11 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
+企业微信 Linux 适配版 5.0.13.8035-12 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
 
 - [运行配置与用户目录](#运行配置与用户目录) · [显示缩放](#显示缩放) · [Wayland 截图](#wayland-截图) · [常用开关](#常用开关)
 - [系统依赖](#系统依赖) · [准备构建材料](#准备构建材料) · [构建 Wine 与辅助程序](#构建-wine-与辅助程序) · [打包 DEB](#打包-deb)
@@ -150,7 +150,7 @@ python3 packaging/package.py \
   --xlib-source "$xlib_source" \
   --installer "$installer" \
   --stage "$work/stage" \
-  --output "$work/com.qq.wecom.spark_5.0.13.8035-11_amd64.deb"
+  --output "$work/com.qq.wecom.spark_5.0.13.8035-12_amd64.deb"
 ```
 
 [打包脚本](packaging/package.py)装配模板、客户端、运行库和辅助程序，剥离 Wine PE 调试节并校验其余区段，最后对重复文件去重。

@@ -1,7 +1,7 @@
 {
   "name": "企业微信",
   "package": "com.qq.wecom.spark",
-  "package_version": "5.0.13.8035-11",
+  "package_version": "5.0.13.8035-12",
   "status": "prerelease",
   "updated": "2026-12-20",
   "wecom_version": "5.0.13.8035",
@@ -12,15 +12,15 @@
   "upstream_adapter": "tbsangel/archlinux-wine-wecom-setup@f0ad4711049476bb2d87b40acaff53ca5ee58124",
   "wine_source_sha256": "68bddd845a17d1f182eaf4a8d707723249f114e6ec95ef65c3aaa018e31b1d62",
   "prelogin_archive_sha256": "94eb246b3562e8e2e1d672a2f9c1edc91a15034a37106b6a6d7faae8dddcae62",
-  "wine_patch_sha256": "1e772158484d7dc943a852e8b2810685f8d5223853cd0171079bb701fb583105",
+  "wine_patch_sha256": "41f69255a0c7eedf866fd2d2fb0681d8d05cb317cdf39483ad89af07acfefa48",
   "source_bundle": {
     "filename": "wine-a2dbe4e6354dfa797077a08d9674ddd274530a98.tar.gz",
     "sha256": "68bddd845a17d1f182eaf4a8d707723249f114e6ec95ef65c3aaa018e31b1d62",
     "patch_filename": "wine-12.0-rc2-x11-popups.patch",
-    "patch_sha256": "1e772158484d7dc943a852e8b2810685f8d5223853cd0171079bb701fb583105",
+    "patch_sha256": "41f69255a0c7eedf866fd2d2fb0681d8d05cb317cdf39483ad89af07acfefa48",
     "verified_files": 12505,
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "patched_tree": "b999531d7744afaab306e72b316bc60831b11512"
+    "patched_tree": "d2c0265dc2fbcb36fe84401d22bdf643eb839c13"
   },
   "xlib_source_bundle": {
     "filename": "libX11-wecom-source.tar.zst",
@@ -102,7 +102,7 @@
     "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
     "ntdll-i386.dll": "8e6707705348d7387609042a7def2f405566bb341f996d586d5be66ad169f196",
     "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "502fce26ec41f7b73f5564618b68b9ffd9107b60770b9eee94f846e22e6d2181",
+    "winex11.so": "daace23c784e4687124df239d73f143f0f1f5b5143980a69e3cfdfb8cbd008fe",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
     "imm32-i386.dll": "f13e70d201181d3aecdd54ec1ed3c8bda78d713875df7041b741b0103e1d0265",
     "imm32-x86_64.dll": "9428d998bfb9efc7d913b1b1803299e900e0fb199a11a06318fbe316ce654966",
@@ -150,7 +150,7 @@
   "helpers_sha256": {
     "set-status-font.exe": "172a4b8cbeb86c544820677818a2b082e247be45f94681309a43e657b9120156"
   },
-  "wine_runtime_sha256": "fd83f075f1bdf8c298d11b4f59907e20c054c48b06f63be5f4d6002e7ea41a9d",
+  "wine_runtime_sha256": "68b2c377387882db9a85c682c5d931f5df406e942d5dbc3ed6a8edd7e348b9eb",
   "wine_build": {
     "source": "source_bundle",
     "architectures": [

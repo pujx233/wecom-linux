@@ -1,19 +1,19 @@
 {
-  "package_version": "5.0.13.8035-11",
+  "package_version": "5.0.13.8035-12",
   "release_ready": false,
   "all_passed": false,
   "source": {
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "tree": "b999531d7744afaab306e72b316bc60831b11512",
-    "cumulative_patch_sha256": "1e772158484d7dc943a852e8b2810685f8d5223853cd0171079bb701fb583105"
+    "tree": "d2c0265dc2fbcb36fe84401d22bdf643eb839c13",
+    "cumulative_patch_sha256": "41f69255a0c7eedf866fd2d2fb0681d8d05cb317cdf39483ad89af07acfefa48"
   },
-  "regression_status": "completed_with_failures",
+  "regression_status": "targeted_passed_after_retests",
   "runtime_sha256": {
     "wineserver": "f17dc67adb2b0378a929a190d5984d21bce64e203c07bde973d51606cfdb3471",
     "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
     "ntdll-i386.dll": "66b5cc01bd112a0e354c478a1a2c2634fd8c899476801ccad99c310f450f29c2",
     "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "502fce26ec41f7b73f5564618b68b9ffd9107b60770b9eee94f846e22e6d2181",
+    "winex11.so": "daace23c784e4687124df239d73f143f0f1f5b5143980a69e3cfdfb8cbd008fe",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
     "imm32-i386.dll": "23287b557e1cf86d3a444c4d02dd6dd5667f070b5ab2111da1996da8eba7f637",
     "imm32-x86_64.dll": "c85a236e2c12fa81989c1bd3528e1ed36fc121b31b8290c81f928a3c11100dde",
@@ -55,383 +55,119 @@
     "dwmapi-i386.dll": "40ffd6461979a7904038892eac6aa9195667554c84250ae40ebc7f8567dbf6e9",
     "dwmapi-x86_64.dll": "9afa4412605d5fa9ec5b8ade8cf9a8ed1239e4d350479cdb9aaaeaa028a8300c"
   },
-  "wine_runtime_sha256": "df2fbffb5eb6f65560f7b3d7b11357959fa6e118cd45fbecd66a8ebeba07e86f",
-  "launcher_sha256": "8355041ba4bfdfee86eb0880c2bd135e3249e981b645aa4fbabd45c605fdd934",
-  "deb_sha256": "5bdd45bcb3e4a889fdd32798959fd91e06e01d3775c8c37fe7f7d073145214b0",
+  "wine_runtime_sha256": "cd87612946e94e340de8f2ca745597f7d6e301c5543179b47c888984bac286f5",
+  "launcher_sha256": "e8cc3ccd647d0ccc5c74be14dcfc63dfc5c1a4141c03613528a078be629ffa74",
   "scope": "candidate",
+  "deb_sha256": "e6d61d0a109253a03ac2a3d1ba96c8fd5446e20d0bb50523e85b0213e2724b69",
   "isolated": {
     "release": {
       "groups": [
+        "preview-shadow",
         "launcher",
         "display-dpi",
-        "window-stack",
-        "window-placement",
-        "scale-return",
-        "capture-exit",
-        "ime-rime",
-        "ime-caret",
-        "desktop-capture",
-        "process-exit",
-        "initial-thread-dpi",
-        "dpi-message",
-        "fixed-display-dpi",
-        "flash-attention-32",
-        "flash-attention-64",
-        "selection-contracts",
         "launcher-clean",
-        "ibus-supervision",
-        "cef-image-cache",
-        "pe-image-cache",
-        "frame-compositor",
-        "frame-compositor-dpi",
-        "frame-resize-input-32-100",
-        "frame-resize-input-32-133",
-        "frame-resize-input-32-200",
-        "frame-resize-input-64-100",
-        "frame-resize-input-64-133",
-        "frame-resize-input-64-200",
-        "surface-transition",
-        "bluetooth-names",
-        "winebth-registry",
-        "software-licensing",
         "systray",
         "systray-x11",
-        "systray-gnome",
-        "systray-gnome-192",
-        "notifications",
-        "preview-shadow",
-        "udisks",
-        "pnp-32",
-        "pnp-64",
-        "popup",
-        "foreign-dc",
-        "popup-owned-frame",
-        "cursor-32",
-        "cursor-64",
-        "message-waits",
-        "mouse-queue",
-        "clipboard-ole",
-        "gdiplus",
-        "camera",
-        "workspace-state-32",
-        "popup-focus-32",
+        "restore-taskbar-32",
+        "restore-taskbar-64",
         "restore-focus-32",
-        "restore-foreground-32",
-        "restore-icccm-32",
-        "workspace-state-64",
-        "popup-focus-64",
         "restore-focus-64",
+        "restore-foreground-32",
         "restore-foreground-64",
+        "restore-icccm-32",
         "restore-icccm-64",
-        "first",
-        "cancel",
-        "owned-placement",
-        "owned-placement-transparent",
-        "first-odd-1",
-        "first-odd-2",
-        "cancel-odd-2",
-        "anchor-32",
-        "state-refresh-32",
-        "frame-remap-32",
-        "odd-geometry-32",
-        "maximized-remap-32",
-        "anchor-64",
-        "state-refresh-64",
-        "frame-remap-64",
-        "odd-geometry-64",
-        "maximized-remap-64",
-        "roles-32",
-        "roles-input-32",
-        "owner-order-32",
-        "roles-input-64",
-        "owner-order-64",
-        "shape",
-        "own-dc",
-        "resize",
-        "extents-move",
-        "extents-still",
-        "extents-direct",
-        "extents-native-gdi",
-        "foreign",
-        "foreign-gl",
-        "roles",
-        "input",
-        "create",
-        "cards",
-        "display-removal",
-        "display-removal-minimized",
-        "maximize-1",
-        "workarea-1",
-        "workarea-layout-1",
-        "fullscreen-1",
-        "host-state-1",
-        "maximize-2",
-        "workarea-2",
-        "workarea-layout-2",
-        "fullscreen-2",
-        "host-state-2",
-        "ime-96",
-        "ime-192",
-        "ime-unaware",
-        "ime-32",
-        "ime-plain",
-        "ime-position",
-        "ime-mixed",
-        "ime-candidate",
-        "ime-candidate-32",
-        "ime-candidate-96",
-        "ime-candidate-unaware",
-        "ime-process-32-32",
-        "ime-process-64-64",
-        "xim-reconnect-32",
-        "ime-gnome-restarts-32",
-        "ime-continuous-32",
-        "xim-reconnect-64",
-        "ime-gnome-restarts-64",
-        "ime-continuous-64",
-        "initial-fullscreen",
-        "maximize-startup",
-        "display-change-fullscreen",
-        "clipboard",
-        "clipboard-bitmap",
-        "prefix-settings",
+        "workspace-state-32",
+        "workspace-state-64",
         "upgrade",
-        "native-dialogs"
+        "prefix-settings"
       ],
-      "selected": 135,
-      "passed": 134,
-      "failed": 1,
+      "selected": 18,
+      "passed": 16,
+      "failed": 2,
       "failed_groups": [
-        "systray-gnome"
+        "preview-shadow",
+        "prefix-settings"
       ],
-      "coverage_complete": true,
+      "coverage_complete": false,
       "release_passed": null,
       "runtime_verified": true,
       "runtime_features": {
         "WECOM_SHARED_CEF_IMAGE": "1",
         "WECOM_SHARED_PE_IMAGE": "1"
       },
-      "options": [
-        "--gnome-tray",
-        "--rime",
-        "--camera"
-      ],
-      "batches": [
-        1,
-        32,
-        34,
-        34,
-        34
-      ],
+      "first_failures": {
+        "preview-shadow": "Fixture activation not acknowledged",
+        "prefix-settings": "private capture ports did not become ready"
+      },
       "retests": {
-        "systray-gnome": {
-          "attempts": 3,
-          "passed": 3,
-          "first_failure": "editor X focus remained PointerRoot"
-        }
-      }
-    },
-    "checks": {
-      "launcher": 51,
-      "display-dpi": 12,
-      "systray-gnome": 10,
-      "systray-gnome-192": 10,
-      "systray": 132,
-      "systray-x11": 110,
-      "notifications": 80
-    },
-    "development_passed": [
-      "host-reentry-32",
-      "host-reentry-64",
-      "pending-native-minimize",
-      "pending-native-restore",
-      "reentrant-fullscreen",
-      "fullscreen-host-reply"
-    ],
-    "experimental_passed": [
-      "state-refresh-dpi-32",
-      "state-refresh-dpi-64"
-    ],
-    "camera": {
-      "frames_recorded": false,
-      "architectures": [
-        {
-          "bits": 32,
-          "exit_code": 0,
-          "passed": true,
-          "opened": 6,
-          "formats": 36,
-          "failures": 0
+        "prefix-settings": {
+          "attempts": 1,
+          "passed": 1
         },
-        {
-          "bits": 64,
-          "exit_code": 0,
-          "passed": true,
-          "opened": 6,
-          "formats": 36,
-          "failures": 0
+        "preview-shadow": {
+          "attempts": 3,
+          "passed": 3
         }
-      ]
+      },
+      "passed_after_retests": 18
+    },
+    "workspace_checks_passed": {
+      "32": 44,
+      "64": 44
     },
     "upgrade": {
-      "previous_version": "5.0.13.8035-10",
+      "previous_version": "5.0.13.8035-11",
       "phases": [
         "fresh",
         "upgrade",
         "same-version",
         "recovered"
       ],
-      "release_batch": true
+      "passed": true,
+      "private_data_preserved": true,
+      "startup_guard_preserved": true,
+      "old_adapter_and_zero_meeting_dpi_removed": true
     },
-    "resize": {
-      "host_request_corrections": [
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        0
-      ],
-      "drag_groups": [
-        "frame-resize-input-64-100",
-        "frame-resize-input-32-200",
-        "frame-resize-input-64-200",
-        "frame-resize-input-64-133",
-        "frame-resize-input-32-133",
-        "frame-resize-input-32-100"
-      ],
-      "corrections_stable_while_held": true
-    }
+    "account_used": false,
+    "host_desktop_used": false
   },
   "real_client": {
-    "full_regression": true,
-    "selected": 85,
-    "executed": 73,
-    "passed": 67,
-    "failed": 6,
-    "missing_conditions": 12,
-    "untested": 0,
-    "default_failures": [
-      "页面-2"
-    ],
-    "environment_failures": [
-      "截图-1",
-      "共享-4",
-      "共享-5",
-      "截图-2",
-      "窗口-15"
-    ],
-    "missing_cases": [
-      "会议-6",
-      "共享-3",
-      "通话-1",
-      "通知-1",
-      "通知-2",
-      "通知-3",
-      "通知-4",
-      "通知-5",
-      "通知-6",
-      "通知-7",
-      "通知-8",
-      "桌面-6"
-    ],
-    "deferred_cases": [
-      "桌面-1",
-      "桌面-2",
-      "桌面-9",
-      "桌面-10",
-      "桌面-11"
-    ],
-    "deferred_environments": {
-      "KDE Wayland": [
-        "截图-1",
-        "共享-1",
-        "共享-2",
-        "共享-3",
-        "共享-4",
-        "共享-5",
-        "通话-1",
-        "截图-2"
-      ]
-    },
-    "batches": {
-      "本机": {
-        "passed": 47,
-        "failed": 2,
-        "missing": 8
-      },
-      "dual": {
-        "passed": 10,
-        "failed": 3,
-        "missing": 1
-      },
-      "xfce": {
-        "passed": 9,
-        "failed": 0,
-        "missing": 1
-      },
-      "kde": {
-        "passed": 0,
-        "failed": 1,
-        "missing": 2
-      },
-      "gnome46": {
-        "passed": 1,
-        "failed": 0,
-        "missing": 0
-      }
-    },
-    "minimum_size": {
-      "desktop": "GNOME Wayland, 3200x2000, 200%",
-      "startup_dpi": 192,
-      "preview_drag": {
-        "trials": 3,
-        "hangs": 0,
-        "final_size": [
-          1280,
-          1094
-        ],
-        "first_cpu_median_percent": 10.64
-      },
-      "document_drag": {
-        "trials": 3,
-        "hangs": 0,
-        "final_size": [
-          1880,
-          1300
-        ],
-        "first_cpu_median_percent": 11.65
-      }
-    },
-    "document_maximize": {
-      "local_black_frames": [
-        2,
-        0,
-        2
+    "full_regression": false,
+    "status": "not_run",
+    "executed": 0
+  },
+  "development_builds": {
+    "same_wine_runtime": {
+      "wine_runtime_sha256": "cd87612946e94e340de8f2ca745597f7d6e301c5543179b47c888984bac286f5",
+      "selected": 136,
+      "first_passed": 135,
+      "first_failed": [
+        "preview-shadow"
       ],
-      "sampled_frames": [
-        523,
-        486,
-        480
-      ]
+      "preview_shadow_retest_passed": 4,
+      "preview_shadow_previous_package_control_passed": 4
     },
-    "gnome46_x11_120dpi": {
-      "initial_slow_drag_button_shift_px": 0,
-      "initial_drags": 4,
-      "additional_drags": 27,
-      "additional_shifts": 0,
-      "button_widths_checked": [
-        1350,
-        1351
-      ]
+    "same_winex11_driver": {
+      "sha256": "daace23c784e4687124df239d73f143f0f1f5b5143980a69e3cfdfb8cbd008fe",
+      "kde_plasma_wayland": {
+        "deb_sha256": "2f1c2c863e82a47e7c96a301907c92921d1064494e54c45566def67ad39d25fd",
+        "restored": 22,
+        "normal": 11,
+        "maximized": 11,
+        "search_readbacks": 12,
+        "extra_minimize_transitions": 0
+      },
+      "xfce_x11": {
+        "deb_sha256": "d63f567cb9aa59fc796689045a31b566c6cbf810ec688c976136d3acb455bca8",
+        "restored": 12,
+        "normal": 6,
+        "maximized": 6
+      }
     },
-    "remaining_observations": [
-      "会议-3 副屏主窗随缩放放大并跨屏",
-      "会议-8 主窗恢复尺寸后位置改变",
-      "窗口-7 微盘最大化过渡局部黑色"
-    ]
+    "superseded_package": {
+      "deb_sha256": "99c50a737b9ac5c4d5b596ed0315dc2dec19764c162e8ae84830ea45bcfcfbc1",
+      "failed_group": "upgrade",
+      "reason": "Old adapter scripts remained when the application digest matched across revisions."
+    }
   }
 }

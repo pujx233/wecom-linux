@@ -80,11 +80,12 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
         "$root/wine/bin/wine" reg add 'HKCU\Software\Tencent\WXWork' \
         /v "${setting%%=*}" /t REG_SZ /d "${setting#*=}" /f /reg:32 9>&-
     done
-    rm -rf -- "$state/prefix/wecom-compat/scripts" "$state/prefix/wecom-compat/configs"
   fi
   python3 "$root/patch-wemail.py" --prefix "$state/prefix"
   mv -fT -- "$state/prefix/.wecom-display-fonts.new" "$state/prefix/.wecom-display-fonts.json"
   if [[ ! -f "$marker" || "$current" != "$revision" ]]; then
+    # A runtime-only upgrade reuses the application files but must still retire old adapters.
+    rm -rf -- "$state/prefix/wecom-compat/scripts" "$state/prefix/wecom-compat/configs"
     printf '%s %s\n' "$revision" "$content" > "$installed.new"
     mv -fT -- "$installed.new" "$installed"
     printf '%s\n' "$revision" > "$marker.new"

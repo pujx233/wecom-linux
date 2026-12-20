@@ -20,6 +20,7 @@
 | [#26 XFCE 前台窗口被遮挡](https://github.com/pujx233/wecom-linux/issues/26) | 隔离 XFCE 连续面板切换、调整大小后立即切换均通过，企微和对照程序可分别输入 | 复核报告环境的多窗口遮挡 |
 | [#27 资料卡闪烁](https://github.com/pujx233/wecom-linux/issues/27) | 本机及隔离 XFCE 均可移入成员卡，群图片各开关 3 次，未见持续闪烁 | 保留首次映射与持续重绘的区别，复核报告者环境 |
 | [#30 XFCE 托盘菜单位置](https://github.com/pujx233/wecom-linux/issues/30) | 修订版在 XFCE 4.20 X11 展开面板菜单后能记住图标位置。GNOME 50.1 Wayland 使用 XEmbed，换边和增减相邻图标后 5 次菜单均与图标对齐。Plasma Wayland 首次进聊天后两次右击未见菜单，稍后[原位复测正常](wine-validation.md#六项失败) | 追踪 Plasma 发出 `ContextMenu` 后首次未显示的原因，补测混合缩放。GNOME 仅提供 SNI 时，点击“更多操作…”仍没有位置 |
+| [#36 KDE 单击任务栏无法恢复](https://github.com/pujx233/wecom-linux/issues/36) | KWin 清除隐藏标记后，驱动用旧的最小化样式再次发出请求，导致恢复回执被忽略。开发包在隔离 Plasma Wayland 下交替使用标题栏和任务栏最小化，普通和最大化主窗共 [22 轮单击恢复](wine-validation.md#50138035-12-kde-任务栏恢复)成功 | 在报告者的 Manjaro KDE 环境复核 |
 
 窗口状态、层级与绘制的技术依据见[共享外框设计](window-management-refactor.md)。GNOME Wayland 下的结果只覆盖相应的 XWayland 路径，GNOME 原生 X11、KDE 和 XFCE 的报告需分别核对。
 
