@@ -4,7 +4,7 @@
 
 ## 补丁分工
 
-下表按[应用顺序](series.txt)列出生成[累计补丁](wine-12.0-rc2-x11-popups.patch)的 13 组补丁。
+下表按[应用顺序](series.txt)列出生成[累计补丁](wine-12.0-rc2-x11-popups.patch)的 16 组补丁。
 
 | 补丁 | 主要改动 | 相关说明 |
 | --- | --- | --- |
@@ -21,6 +21,9 @@
 | [0011](series/0011-x11-host-events.patch) | X11 事件和鼠标输入 | [边缘命中](../../docs/window-management-refactor.md#边缘命中) |
 | [0012](series/0012-x11-window-management.patch) | X11 窗口状态、共享外框和首帧显示 | [任务栏与窗口状态](#任务栏与窗口状态)、[位置请求与状态更新](../../docs/window-management-refactor.md#位置请求与状态更新) |
 | [0013](series/0013-process-exit.patch) | 终止目标进程时，调用线程也可能随作业退出。服务端此时跳过回复 | [进程退出用例](../../tests/process-exit.py) |
+| [0014](series/0014-focal-runtime.patch) | 兼容 glibc 2.31 的文件对话框、桌面采集和 GStreamer 1.16 视频格式 | [构建与维护](#构建与维护) |
+| [0015](series/0015-wayland-private-registry.patch) | Wayland 驱动从包内加载键盘布局库 | [构建与维护](#构建与维护) |
+| [0016](series/0016-gstreamer-video-caps.patch) | 在视频格式协商完成后读取尺寸，修改 H.264 属性前取得可写的格式描述 | [构建与维护](#构建与维护) |
 
 ## 基线与接口
 
@@ -54,6 +57,11 @@ RichEdit 沿用上游的转发方式，`msftedit.CreateTextServices` 调用 `ric
 ## 构建与维护
 
 [构建脚本](build.sh)编译 WoW64 和[私有 Xlib](../xlib/README.md)。[装配器](../../packaging/assemble-wine.py)核对源码树，在独立目录安装整套运行库。
+[私有依赖构建脚本](build-private.sh)使用[锁定的源文件](private.sha256)。Wine 的 `winedmo.so` 静态链接 FFmpeg 解复用所需的库，`wpcap.so` 静态链接 libpcap。链接时隐藏静态库符号。GStreamer 插件继续使用发行版提供的库，避免两套 FFmpeg 相互影响。
+X11 和 Wayland 驱动都从 Wine 的 `lib` 目录加载 `libxkbregistry.so.0`，该库由私有依赖脚本构建一次，静态链接 libxml2。SDK 只提供系统 libxkbcommon 和构建工具。
+[DTD 补丁](xkbregistry-dtd.patch)让 libxml2 按实际文本长度读取规则。默认布局位于 `/usr/share/X11/xkb`，额外布局位于 `/etc/xkb`。
+Wine 配置阶段检查 unixODBC 的运行库名 `libodbc.so.2`，应用通过动态加载使用系统的 ODBC 驱动管理器。
+
 准备材料、编译和打包的命令见[使用与构建](../../UBUNTU.md#准备构建材料)。
 
 修改系列后，在项目根目录导出累计补丁。`--source` 指向包含基线提交并已应用私有补丁的 Wine Git 工作区。

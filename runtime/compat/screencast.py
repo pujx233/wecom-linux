@@ -57,6 +57,21 @@ def monitor_rect(monitors, properties):
     return matches[0]
 
 
+def video_info_from_caps(caps):
+    if hasattr(GstVideo.VideoInfo, 'new_from_caps'):
+        try:
+            info = GstVideo.VideoInfo.new_from_caps(caps)
+        except TypeError as exc:  # PyGObject reports a NULL constructor result as TypeError.
+            raise ValueError('Invalid screen frame caps') from exc
+        if info is not None:
+            return info
+    else:  # GStreamer 1.16 fills the instance and returns a boolean.
+        info = GstVideo.VideoInfo()
+        if info.from_caps(caps):
+            return info
+    raise ValueError('Invalid screen frame caps')
+
+
 def frame_bytes(data, offset, stride, output, request):
     """Copy only the authorized intersection, leaving the rest of a multi-monitor bitmap black."""
     mx, my, mw, mh = output
@@ -194,7 +209,7 @@ class Capture:
         if failure or self.revoked or not self.sample or self.sink.is_eos():
             raise RuntimeError('No active screen stream')
         buf = self.sample.get_buffer()
-        plane = GstVideo.buffer_get_video_meta(buf) or GstVideo.VideoInfo.new_from_caps(self.sample.get_caps())
+        plane = GstVideo.buffer_get_video_meta(buf) or video_info_from_caps(self.sample.get_caps())
         ok, mapping = buf.map(Gst.MapFlags.READ)
         if not ok:
             raise RuntimeError('Cannot read screen frame')

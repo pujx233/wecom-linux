@@ -23,7 +23,7 @@ class CaptureTests(unittest.TestCase):
         monitors = [left, right]
         stream = {'position': (800, 0), 'size': (1280, 800)}
         self.assertEqual(cast.monitor_rect(monitors, stream), (1600, 0, 2560, 1600))
-        for props in ({}, {'position': (0, 0), 'size': (0, 0)}, stream | {'position': (1200, 200)}):
+        for props in ({}, {'position': (0, 0), 'size': (0, 0)}, dict(stream, position=(1200, 200))):
             with self.assertRaises(ValueError):
                 cast.monitor_rect(monitors, props)
 
@@ -109,13 +109,31 @@ class CaptureTests(unittest.TestCase):
         c.pipeline.set_state(cast.Gst.State.PLAYING)
         return c
 
+    def test_legacy_video_info(self):
+        caps = object()
+        with patch.object(cast.GstVideo, 'VideoInfo', Mock(spec=[])) as video_info:
+            info = video_info.return_value
+            info.from_caps.return_value = True
+            self.assertIs(cast.video_info_from_caps(caps), info)
+            info.from_caps.assert_called_once_with(caps)
+            info.from_caps.return_value = False
+            with self.assertRaises(ValueError):
+                cast.video_info_from_caps(caps)
+
+    def test_non_video_caps(self):
+        cast.Gst.init(None)
+        caps = cast.Gst.Caps.from_string('audio/x-raw,format=S16LE,rate=44100,channels=2')
+        with self.assertRaises(ValueError):
+            cast.video_info_from_caps(caps)
+
     def test_frame_and_revocation(self):
         c = self.red_capture()
         client, reader = socket.socketpair()
         with client, reader:
             try:
-                c.send(client, c.output)
-                self.assertEqual(reader.recv(513)[:4], b'\x01\x00\x00\xff')
+                with patch.object(cast.GstVideo, 'buffer_get_video_meta', return_value=None):
+                    c.send(client, c.output)
+                self.assertEqual(reader.recv(513, socket.MSG_WAITALL)[:4], b'\x01\x00\x00\xff')
                 c.send(client, (16, 0, 16, 8))
                 self.assertEqual(reader.recv(1), b'\0')
                 c.send(client, c.output)

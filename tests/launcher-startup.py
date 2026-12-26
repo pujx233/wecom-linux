@@ -91,22 +91,16 @@ with tempfile.TemporaryDirectory(prefix='run-', dir=qa) as temporary:
         application = (template / app).parent
         mail = template / 'drive_c/users/wecom' / backup
         fonts = template / 'drive_c/windows/Fonts'
-        wemail = application / spec['wecom_version'] / 'wemail'
-        (wemail / 'platforms').mkdir(parents=True)
-        (wemail / 'WeMail.exe').touch()
-        (wemail / 'platforms/qwindows.dll').touch()
-        symbol = wemail.parent / ('FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/'
-                                  'assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg')
+        symbol = application / spec['wecom_version'] / (
+            'FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/'
+            'assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg')
         symbol.parent.mkdir(parents=True)
         symbol.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
                           '<rect width="8" height="16" fill="#336699"/></svg>')
         # A build with umask 002 must describe the same installed files as one with umask 022.
         for path in (template / app, mail / 'base.ini', fonts / 'test.ttf'):
             path.chmod(0o664)
-        build = argparse.Namespace(stage=stage, wine_source=manifest, xlib_source=manifest)
-        with patch('builtins.print'):
-            package['write_metadata'](build, repo, dict(spec, wine_components={}), staged,
-                                      template, application, manifest, b'')
+        package['write_template_metadata'](spec, staged, template, application)
         package['normalize_modes'](stage)
         for size in (16, 32):
             rendered = template / f'wecom-compat/tray/64x64-cfc71b83-{size}.argb'

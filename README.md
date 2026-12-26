@@ -2,19 +2,19 @@
 
 在 Linux 上使用企业微信 **5.0.13.8035**。本项目是非官方适配版，内置 Wine 12.0-rc2，支持 X11 和 Wayland（通过 XWayland），无需另装 Wine。
 
-**5.0.13.8035-13 预发布候选版**　修复了“保存至微盘”弹窗发白、主窗口上方圆角出现黑块和双击 DOCX 附件无法打开的问题。[查看完整变更](CHANGELOG.md)
+**5.0.13.8035-13~glibc231.3+review2 兼容性测试版**　面向 Ubuntu 20.04、22.04、24.04 和 26.04。修复了“保存至微盘”弹窗发白、主窗口上方圆角出现黑块和双击 DOCX 附件无法打开的问题。[查看完整变更](CHANGELOG.md)
 
 ## 下载安装
 
-适用于使用 DEB 包的 amd64（x86-64）系统，要求 glibc 2.38 或更高版本。Wayland 会话还需安装 XWayland。
+适用于 amd64（x86-64）系统。各版本的安装和启动结果见[验证说明](docs/wine-validation.md)。Wayland 会话还需安装 XWayland。
 
-发布后从[发布页](https://github.com/pujx233/wecom-linux/releases)下载 `com.qq.wecom.spark_5.0.13.8035-13_amd64.deb` 和 `SHA256SUMS`，放在同一目录。升级时请先完全退出企业微信。
+本次测试包尚未发布。正式发布请查看[发布页](https://github.com/pujx233/wecom-linux/releases)。把 `com.qq.wecom.spark_5.0.13.8035-13~glibc231.3+review2_amd64.deb` 和 `SHA256SUMS` 放在同一目录。升级时请先完全退出企业微信。
 
 在下载目录打开终端，校验通过后安装。
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS &&
-  sudo apt install ./com.qq.wecom.spark_5.0.13.8035-13_amd64.deb
+  sudo apt install ./com.qq.wecom.spark_5.0.13.8035-13~glibc231.3+review2_amd64.deb
 ```
 
 安装后从应用菜单打开“企业微信”。升级会保留账号和聊天数据。默认用户目录为 `~/.local/share/wecom/prefix`，日志位置和配置方法见[使用说明](UBUNTU.md#运行配置与用户目录)。

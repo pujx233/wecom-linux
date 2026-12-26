@@ -1,6 +1,9 @@
 # 变更日志
 
-## 5.0.13.8035-13（预发布候选版）
+## 5.0.13.8035-13~glibc231.3+review2（兼容性测试版）
+
+- 降低运行库的 glibc 要求，解决 Ubuntu 20.04 和 22.04 因缺少 `GLIBC_2.38` 无法安装或启动的问题。见 [#38](https://github.com/pujx233/wecom-linux/issues/38)。
+- 修复旧版 GStreamer 在画面缺少布局信息时无法取帧的问题。键盘布局支持读取系统默认规则和 `/etc/xkb` 下的自定义规则。
 
 - 在聊天中右击图片并选择“保存至微盘”，存放位置、目录图标和按钮能完整显示。见 [#39](https://github.com/pujx233/wecom-linux/issues/39)。
 - 在 XFCE 下从面板恢复主窗口时，左右上角不再出现黑块。见 [#40](https://github.com/pujx233/wecom-linux/issues/40)。

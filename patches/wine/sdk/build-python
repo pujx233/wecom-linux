@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd /sdk
+sha256sum -c python.sha256
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+tar xf python3.12_3.12.3.orig.tar.xz --strip-components=1 -C "$dir"
+cd "$dir"
+CFLAGS="-O1 -g0" ./configure --prefix=/opt/wecom-sdk/python --disable-test-modules --without-ensurepip
+make -j2
+make -j2 install
+/opt/wecom-sdk/python/bin/python3 -c 'import hashlib, tarfile, sys; print(sys.version); print(tarfile.data_filter)'

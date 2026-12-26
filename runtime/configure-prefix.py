@@ -159,8 +159,8 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
 
     wine = root / 'wine/bin/wine'
     server = root / 'wine/bin/wineserver'
-    env = os.environ | {'WINEPREFIX': str(prefix), 'WINESERVER': str(server), 'WINEDEBUG': '-all',
-                        'WINEDLLOVERRIDES': 'mscoree,mshtml,winemenubuilder='}
+    env = dict(os.environ, WINEPREFIX=str(prefix), WINESERVER=str(server), WINEDEBUG='-all',
+               WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=')
     if not idle_checked:
         idle = subprocess.run(['timeout', '3', str(server), '-w'], env=env)
         if idle.returncode == 124:

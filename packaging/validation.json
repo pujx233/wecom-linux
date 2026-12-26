@@ -1,60 +1,254 @@
 {
-  "package_version": "5.0.13.8035-13",
+  "package_version": "5.0.13.8035-13~glibc231.3+review2",
   "release_ready": false,
   "all_passed": false,
   "source": {
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "tree": "9023fcac9b475f5a609a9dfbd097e82cd0594248",
-    "cumulative_patch_sha256": "939cc55c3016b55f22f48f30f100134fb0e3cfda655bbdfb1e1bcfc083559e16"
+    "tree": "f05b2094f9ec5678a60fa1ccf6576b33479a29ac",
+    "cumulative_patch_sha256": "e46ee8f7db84fdd6ff0ea06d9297eafa14cfa44e0a989b7fd8b91e188a962244"
   },
-  "regression_status": "not_run",
+  "regression_status": "targeted_passed_after_retests",
   "runtime_sha256": {
-    "wineserver": "f17dc67adb2b0378a929a190d5984d21bce64e203c07bde973d51606cfdb3471",
-    "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
-    "ntdll-i386.dll": "66b5cc01bd112a0e354c478a1a2c2634fd8c899476801ccad99c310f450f29c2",
-    "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "c9027ed309dca5f9eb3a98b54ba09e6030230c33566e7a7608e9b6d3ec83a219",
-    "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
-    "imm32-i386.dll": "23287b557e1cf86d3a444c4d02dd6dd5667f070b5ab2111da1996da8eba7f637",
-    "imm32-x86_64.dll": "c85a236e2c12fa81989c1bd3528e1ed36fc121b31b8290c81f928a3c11100dde",
-    "explorer.exe": "0d4ed95ff0dc2d5c96e037a33b96a7b8adfc1f40bd434a71ad0fa81a234d86f2",
-    "wine": "42031d2f0a28e4b67b402690c0ce6c521a2888ea2d57968b36491c583ca1b322",
-    "gdiplus-i386.dll": "a44538ef239fbb5236f548be7c072322eb9e1fd6b6ee64096d1373bca870208d",
-    "gdiplus-x86_64.dll": "180dee272a057c743c18549b6c9c8d36d061e1bacc5d6c21b06311909c39f3a0",
-    "ntoskrnl.exe-i386-windows": "be2b5dc6fb866bf31b6a33b3375dfb873e1733c3434ef9f223d90c9371cb586d",
-    "cfgmgr32.dll-i386-windows": "60fdac2c76e6d6de0ea538603b33514260e1155fe05a51d577c0e80aff9b1513",
-    "setupapi.dll-i386-windows": "17557498e8b5af3f64d438e22ba5a5a1b56739f2ea70018347856ba49365cf1c",
-    "ntoskrnl.exe-x86_64-windows": "3a61a1adae6a6daa486865dd3af7fd9d47803ee8e0d76df15566c02f509b0b18",
-    "cfgmgr32.dll-x86_64-windows": "05420c49da28278323c4b33bbba28da59034294ab10146e2b226d80e61dbe68d",
-    "setupapi.dll-x86_64-windows": "8c4373d9968dab5245e5ca0d96766c9b1acdb44e706da4cd46b09c5356265fc4",
-    "wineboot.exe-x86_64-windows": "cf93316c0d75aa6b1570287df79501e47fa13b05e660ee7ae23c4fbab5dc98bc",
-    "mountmgr.so": "437705816508feab5fbd1442bf10113c16bbcd077b470d48e97e1e22a3a2b95f",
-    "winewayland.so": "b6ce372f295d1b1f82598a917e767a61a1ed519bceebd4e84ca31aa11db2dfd7",
-    "comdlg32-i386.dll": "293a218e3596d3eef56f0f6392eb55a5ed7d3dbe5a06a00c49f56e23273f099c",
-    "shell32-i386.dll": "a4eb0cfb142680cf43ab9429c59ae47c4063ec344922b910a58aeb5d0a472af4",
-    "comdlg32-x86_64.dll": "3c2f465cad293d5c3ee4946c8222476e46742382e1b29f8434be19740324cd82",
-    "shell32-x86_64.dll": "3b5e1426db3420b16477a6a44f54c945263a246b6387a42433685fe6c506d744",
-    "comdlg32.so": "303f027f933642c75870170c6b10e5b8ca928d675a95663534e153309ec57aac",
-    "explorer-i386.exe": "6b57c72ac85ac83e9dc9224637ddd13290fdb14bdc2795ad8d4c75b7fd753448",
-    "winebth.so": "66b8675675f3c5acc190063018c52e399d9bd6e1098535caeee4022f177adcfd",
-    "slwga-i386.dll": "b51abaa059dd2c82ed31f7596d053742438950f96315addf3aa572571e90b4d8",
-    "slwga-x86_64.dll": "9e7a40f428eae69e72c2a0a1049f6845490d2cccd7bc0b4a2dd1340ba0b33563",
-    "qcap.so": "4d09ebdc84c66b43e4b230bad57f395d1ed743356c4d30c3ec473f3a176494d1",
-    "user32-i386.dll": "93d7fa3bf785a359b195d7953a81183b74c862235966490995e94494be61ec23",
-    "user32-x86_64.dll": "809a477188a82f7ac5a7c9dea40367e5a6bf50f7d7dd1a874593a7fc237b4a0d",
-    "ole32-i386.dll": "9870ed7ca2017ddd59cfd104d892d09a99d58fba0ad3679355f4e3746b33540b",
-    "ole32-x86_64.dll": "d15c7449efabfaf0351bdfe484925fb3fd985c25baf45d3f4b1e432a190cb316",
-    "msftedit-i386.dll": "342d0b744f85ba1a4617715de49b725acb6a7d6fd6e1a015f8ffa249e0f7b662",
-    "msftedit-x86_64.dll": "540a7e92b9236a4ab6295f2e999f57aefd19bdbab4eda1ee4ef2023663edcfb1",
-    "libX11.so.6": "14f64045dd2005e5025766157b08de6e4481861bed9a108b0bae2a441b6f7bce",
-    "ntdll-x86_64.dll": "b828341e59e2aef732c13ee0892627aaad8ec87e0c63432ccdc1f4f09230ef4d",
-    "msctf-i386.dll": "9813186fa77acdbf6049fb4d7808760329d3362c19ca104e30c05053ee1ea968",
-    "msctf-x86_64.dll": "d792321eb51b7c5df84c1a9861eebb935cb4d75ad76292c72d4d57bf1cff9c34",
-    "combase-i386.dll": "a536481f7c30b034f6e729f308f3ad1ed952274e368817ceaad7e997ae01cf90",
-    "combase-x86_64.dll": "b5b861d0d9e818382707578ace38f788c539327dd7db6a8bef81f280d2b397b4",
-    "dwmapi-i386.dll": "40ffd6461979a7904038892eac6aa9195667554c84250ae40ebc7f8567dbf6e9",
-    "dwmapi-x86_64.dll": "9afa4412605d5fa9ec5b8ade8cf9a8ed1239e4d350479cdb9aaaeaa028a8300c"
+    "wineserver": "bba6f073bed999d7da36c92201a6eeefe45398d1309197c7e5e92fbb5a33c375",
+    "ntdll.so": "f2865249dee42a8a06ebc2774700e466215a3a87fcd1269e914cad778fe032bb",
+    "ntdll-i386.dll": "a4d7452b52624246d18d03c012cae73771460fa59fc17effd1bb4ef6c1dd8827",
+    "win32u.so": "a37aa09903bf835a2a6fdb1b688c329595bfb8e6d2014458c672354973449a94",
+    "winex11.so": "68ab36a200acfc88dd213db11b5112191fe69a4f2166845ba5bec822ba340a85",
+    "wineps.so": "f0354b98450b449f2589c54d7aa4c26e0209f2dadc464671ee413707448897bd",
+    "imm32-i386.dll": "e758011418ea67ed587e66a0ab3aef6389c2ac78f30d251cc123ac80abd26b4a",
+    "imm32-x86_64.dll": "76ae63c192e9ae51b7050aeebdc1edccf9db0ea201253adba9707a1feea27f61",
+    "explorer.exe": "9b00e156f3c35629d3ade329b5da47487609960cc6f50a53f4cafa9f90f0f9d8",
+    "wine": "c66d117472ebf4c4145fe7601d8d4da9e43a660b064bc3d43b391a13011cea2f",
+    "gdiplus-i386.dll": "556b31b958c2c86b30b3f394c8b3e8a994a19f4334eb496487a602bbf37ad008",
+    "gdiplus-x86_64.dll": "ab35644ad16263f20b8f1c6b8d76eff9fabc6ed6298306db6113b13acf110df5",
+    "ntoskrnl.exe-i386-windows": "f469b2549e386cce885204dbf7e9b38e6006e62b208effec1314ae61f21239ad",
+    "cfgmgr32.dll-i386-windows": "ae98b5d06d98a79e32b1ec20de8cbed11450c827f7aed90ff32df5bd5bc7510c",
+    "setupapi.dll-i386-windows": "bc270a61a91ed536f814fcdc069ab825152204886d5562eeb3b3d0857096526c",
+    "ntoskrnl.exe-x86_64-windows": "0dbf8044862bd391cdae7e83efa6666752c781ed1bd2911bd64e71976266a7f6",
+    "cfgmgr32.dll-x86_64-windows": "9349a623cf3b54bc8df6223a8fd59b2310ff20473250d835decb9147de374b62",
+    "setupapi.dll-x86_64-windows": "fb0e5c61d4d81633ab411ffa868910d8069b4b13bddd9a0c640972c8f385c163",
+    "wineboot.exe-x86_64-windows": "f56e4e04e218f8e9128d7f37c87afa00941c1a90af6ab9e0ebb70f60c7a24662",
+    "mountmgr.so": "6760995edc48ae82c656bae6dea933cfcc1a4b7bd9ab2f6da244e9c414b5824e",
+    "winewayland.so": "0fa1bec139944a36d6fc1d000c2d853e8bb58070191b20b9537471b3cfdfa9ee",
+    "comdlg32-i386.dll": "4f264e62d32c4305005760a6ed04f0aa8c818de9028e7c96dd1e1088d68d0be4",
+    "shell32-i386.dll": "0034b7043c895e4613329e62e20d2fb77c4d492b8d98ca7959368c9eed264988",
+    "comdlg32-x86_64.dll": "562eb3af28da014f0fbd5a2376c9c577671339a578d7ada3e26be61f5e2cc060",
+    "shell32-x86_64.dll": "2c832d84d00a84053bcb5da47644e568f5fa5778e9968b453f0a7a885fe551fe",
+    "comdlg32.so": "d78e69a7b8b6f8c77b3156eca5106b416be144956f62aa01332a9b06af9e991a",
+    "explorer-i386.exe": "0aea8edac352d25c614c719d8c2656d04f1466fa91f1ff387ea7186c30a51296",
+    "winebth.so": "bd9387a04a8c28613e0c4e5ab36477e14033f06ab97fdf6f6ed9659f08e8deb1",
+    "slwga-i386.dll": "db25f3847eaf31583ed1274a1d99a95091bda626d3862887899e6384aa8695e2",
+    "slwga-x86_64.dll": "3e4d866973583b8e6be8dbbc5d454ffc12caf93aed1a5f39b4cbe8c98a2dbce4",
+    "qcap.so": "7ca8efb1593dac565e96c5fe9c9dc66434c79e36929edb5043a7082e3031b47d",
+    "user32-i386.dll": "3a6eb054cdfe71bef41cf8fc372450b7cb9a7c87f66b555641a986e919f6f43d",
+    "user32-x86_64.dll": "03ac258b16ab6ff61772c181c13c821a1dc31bbf9f8352736c2115c94ab8ec99",
+    "ole32-i386.dll": "4abb39312213469c14981f2d26ce55439dc6378694bd62cf847c1ae9088e7af6",
+    "ole32-x86_64.dll": "816f973dd4901ffc2dc4af4411d0d5932ed02185b1b5bbbeefc6d053e7391f47",
+    "msftedit-i386.dll": "48c5644494f09a22fce67986a9e9874130f06bb12666077d289e59cd9d907b99",
+    "msftedit-x86_64.dll": "f776953c714d9f448e39eee62232edeca7ba645c521c5abcf575b087a82ce49e",
+    "libX11.so.6": "a17766802d18b53bc1f4342bac504b7653265ea7e052191413af92612a7e4735",
+    "ntdll-x86_64.dll": "8543555aa9ba8b8df8a0eea0cf4bd7c77437a519e3444b0d6a1065c75eaf35e2",
+    "msctf-i386.dll": "3333235dae7ba0ae34d04640a03e1eb18663cccb712d742f109acbd5083ff72e",
+    "msctf-x86_64.dll": "b1f74054c757a5311b741128e20515730eb6467c2dcb597ae5e253957d6a3e05",
+    "combase-i386.dll": "4550db00a0badde9854e8729c80856b32180df6585b18a466888a3753228e45b",
+    "combase-x86_64.dll": "7b2cf8fe97b1c14efa86217cad07a0d8cbaaae4445ed4bd90abaf4133169bd0e",
+    "dwmapi-i386.dll": "84c19f83746e4efe551cb5ec3107ae41e2baa13a0ab7ad1dd12eb734bf5f52ea",
+    "dwmapi-x86_64.dll": "63e888b8da25b82b19a23a863b1a4d5e75e7f49291fc4bdaac116b4da36c38cc",
+    "libxkbregistry.so.0": "771b55d45b23a897a25167f9b1e5b9a7cab1f783d008b7cbaa30ebe1f08226fa",
+    "winedmo.so": "fb79f40e7d6d921b06818a81266ef4fa5973c02b4040f51ef0b4414f56de39c8",
+    "wpcap.so": "edb98b5d8f97ba2fa935f6f3f9eadd2a0a9d142501631d621745e34b7e61ad2e",
+    "odbc32.so": "a7442a0543f130ddab3e580fa2434c07f67b755f06b2efc2719c5d423f3454e8"
   },
-  "wine_runtime_sha256": "f7528cf824164611b6bf6a537d89378bc11659697739dd20c8ecb10c762ffbe0",
-  "launcher_sha256": "610b4d47dd3a6479a0a54726112e8fa08ecdce04695bc284b426f6b522211c54"
+  "wine_runtime_sha256": "cce7228da917a9cb00abbbc5242a19acf1c7635e34e4937f8f97363183cd84be",
+  "launcher_sha256": "02f10e7c7905e42af8f37059f4d1cfe69be7a11beb1d8ecf24496e925a5b1582",
+  "scope": "candidate",
+  "deb_sha256": "2edbf72cee19f431cedeb3d4f55bc145d2b30075b445ced5ded19501eb3c97b3",
+  "real_client": {
+    "full_regression": false,
+    "status": "not_run",
+    "executed": 0
+  },
+  "isolated": {
+    "first_run": {
+      "release": {
+        "groups": [
+          "desktop-capture",
+          "launcher",
+          "launcher-clean",
+          "capture-exit",
+          "upgrade",
+          "prefix-settings"
+        ],
+        "selected": 6,
+        "passed": 5,
+        "failed": 1
+      },
+      "development": {
+        "groups": [
+          "xim-callbacks"
+        ],
+        "selected": 1,
+        "passed": 1,
+        "failed": 0
+      }
+    },
+    "passed_after_retests": [
+      "desktop-capture",
+      "launcher",
+      "launcher-clean",
+      "xim-callbacks",
+      "capture-exit",
+      "upgrade",
+      "prefix-settings"
+    ],
+    "retests": {
+      "passed": [
+        "upgrade"
+      ],
+      "same_deb": true,
+      "initial_failure": "First launch exceeded the 60-second deadline during the upgrade check."
+    }
+  },
+  "ubuntu_amd64": [
+    {
+      "ubuntu": "20.04",
+      "kernel": "5.4.0-216-generic",
+      "glibc": "2.31",
+      "python": "3.8.10",
+      "gstreamer": "1.16.3",
+      "apt_default_simulation": true,
+      "desktop_capture_cases": 10,
+      "keyboard_layouts": 99,
+      "keyboard_extra": "path=/etc/xkb/rules/evdev.xml layout=wecomqa",
+      "mock_dialog_cases": 8,
+      "odbc_sqlconnect": true,
+      "install_no_recommends": true,
+      "apt_check": true,
+      "media_routes": [
+        "default",
+        "dmo"
+      ],
+      "resolved": [
+        "winex11.so",
+        "winegstreamer.so",
+        "comdlg32.so",
+        "ntdll.so",
+        "win32u.so",
+        "winepulse.so",
+        "winedmo.so",
+        "winewayland.so",
+        "wpcap.so",
+        "odbc32.so"
+      ],
+      "windows": [
+        "x11",
+        "nested_xwayland"
+      ]
+    },
+    {
+      "ubuntu": "22.04",
+      "kernel": "5.15.0-217-generic",
+      "glibc": "2.35",
+      "python": "3.10.12",
+      "gstreamer": "1.20.3",
+      "apt_default_simulation": true,
+      "desktop_capture_cases": 10,
+      "keyboard_layouts": 100,
+      "keyboard_extra": "path=/etc/xkb/rules/evdev.xml layout=wecomqa",
+      "mock_dialog_cases": 8,
+      "odbc_sqlconnect": true,
+      "install_no_recommends": true,
+      "apt_check": true,
+      "media_routes": [
+        "default",
+        "dmo"
+      ],
+      "resolved": [
+        "winex11.so",
+        "winegstreamer.so",
+        "comdlg32.so",
+        "ntdll.so",
+        "win32u.so",
+        "winepulse.so",
+        "winedmo.so",
+        "winewayland.so",
+        "wpcap.so",
+        "odbc32.so"
+      ],
+      "windows": [
+        "x11",
+        "nested_xwayland"
+      ]
+    },
+    {
+      "ubuntu": "24.04",
+      "kernel": "6.8.0-163-generic",
+      "glibc": "2.39",
+      "python": "3.12.3",
+      "gstreamer": "1.24.2",
+      "apt_default_simulation": true,
+      "desktop_capture_cases": 10,
+      "keyboard_layouts": 99,
+      "keyboard_extra": "path=/etc/xkb/rules/evdev.xml layout=wecomqa",
+      "mock_dialog_cases": 8,
+      "odbc_sqlconnect": true,
+      "install_no_recommends": true,
+      "apt_check": true,
+      "media_routes": [
+        "default",
+        "dmo"
+      ],
+      "resolved": [
+        "winex11.so",
+        "winegstreamer.so",
+        "comdlg32.so",
+        "ntdll.so",
+        "win32u.so",
+        "winepulse.so",
+        "winedmo.so",
+        "winewayland.so",
+        "wpcap.so",
+        "odbc32.so"
+      ],
+      "windows": [
+        "x11",
+        "nested_xwayland"
+      ]
+    },
+    {
+      "ubuntu": "26.04",
+      "kernel": "7.0.0-56-generic",
+      "glibc": "2.43",
+      "python": "3.14.4",
+      "gstreamer": "1.28.2",
+      "apt_default_simulation": true,
+      "desktop_capture_cases": 10,
+      "keyboard_layouts": 99,
+      "keyboard_extra": "path=/etc/xkb/rules/evdev.xml layout=wecomqa",
+      "mock_dialog_cases": 8,
+      "odbc_sqlconnect": true,
+      "install_no_recommends": true,
+      "apt_check": true,
+      "media_routes": [
+        "default",
+        "dmo"
+      ],
+      "resolved": [
+        "winex11.so",
+        "winegstreamer.so",
+        "comdlg32.so",
+        "ntdll.so",
+        "win32u.so",
+        "winepulse.so",
+        "winedmo.so",
+        "winewayland.so",
+        "wpcap.so",
+        "odbc32.so"
+      ],
+      "windows": [
+        "x11",
+        "nested_xwayland"
+      ]
+    }
+  ]
 }

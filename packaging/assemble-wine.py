@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage one complete WoW64 build with its app-private Xlib."""
+"""Stage one complete WoW64 build with app-private libraries."""
 import argparse
 import json
 import os
@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', required=True, type=Path)
     parser.add_argument('--xlib', required=True, type=Path)
+    parser.add_argument('--registry', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     spec = json.loads(Path(__file__).with_name('release.json').read_text())
@@ -33,13 +34,14 @@ def main():
         subprocess.run(['make', '-j', jobs, 'install', f'DESTDIR={directory}'], cwd=args.build, check=True)
         wine = directory / 'opt/apps' / spec['package'] / 'files/wine'
         shutil.copy2(args.xlib, wine / 'lib/libX11.so.6')
+        shutil.copy2(args.registry, wine / 'lib/libxkbregistry.so.0')
         for path in spec['wine_components'].values():
             if not (wine / Path(path).relative_to('wine')).is_file():
                 raise FileNotFoundError(path)
         provenance = {
             'wine_version': spec['wine_version'], 'upstream_commit': bundle['upstream_commit'],
             'patched_tree': tree, 'patch_sha256': bundle['patch_sha256'], 'build': spec['wine_build'],
-            'xlib_sha256': digest(args.xlib),
+            'xlib_sha256': digest(args.xlib), 'xkbregistry_sha256': digest(args.registry),
         }
         (wine / 'wecom-build.json').write_text(json.dumps(provenance, indent=2) + '\n')
         wine.rename(output)

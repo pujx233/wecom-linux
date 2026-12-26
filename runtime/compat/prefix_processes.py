@@ -24,7 +24,9 @@ def process_state(process, prefix):
     if process.stat().st_uid != os.getuid():
         return State.IDLE
     try:
-        loader = Path(os.readlink(process / 'exe').removesuffix(' (deleted)')).name
+        loader = Path(os.readlink(process / 'exe')).name
+        if loader.endswith(' (deleted)'):
+            loader = loader[:-len(' (deleted)')]
     except PermissionError:
         # Unrelated non-dumpable processes (e.g. ssh-agent) can deny readlink too.
         name = (process / 'comm').read_text(errors='replace').strip().lower()
@@ -70,7 +72,7 @@ def wait_idle(prefix, server, proc=Path('/proc')):
     # Only an existing client can take the fast path. Never infer idleness here.
     if prefix_state(prefix, proc) == State.WECOM:
         return 124
-    env = os.environ | {'WINEPREFIX': str(prefix)}
+    env = dict(os.environ, WINEPREFIX=str(prefix))
     wait = ['timeout', '3', str(server), '-w']
     result = subprocess.run(wait, env=env)
     if result.returncode not in (0, 124):

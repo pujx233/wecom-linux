@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Prepare an isolated Docker build context. Only this step needs network access.
+set -euo pipefail
+src=$(realpath "${1:?directory with private archives}")
+out=$(realpath -m "${2:?empty context directory}")
+root=$(dirname "$(realpath "$0")")
+test "$out" != "$root"
+(cd "$src" && sha256sum --quiet -c "$root/../private.sha256")
+mkdir -p "$out/archives" "$out/sdk"
+cp "$root/../Dockerfile" "$out/"
+cp "$root"/{build-python,finish,install-deps,python.sha256,focal.sha256} "$out/sdk/"
+cp "$src/python3.12_3.12.3.orig.tar.xz" "$out/sdk/"
+tar -C "$out/sdk" -xf "$src/linux-uapi-7.0.0-56.56.tar.xz"
+(cd "$out/sdk" && sha256sum --quiet -c "$root/uapi.sha256")
+"$root/fetch" "$out/archives"

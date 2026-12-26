@@ -1,6 +1,6 @@
 # 使用与构建
 
-企业微信 Linux 适配版 5.0.13.8035-13 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
+企业微信 Linux 适配版 5.0.13.8035-13~glibc231.3+review2 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
 
 - [运行配置与用户目录](#运行配置与用户目录) · [显示缩放](#显示缩放) · [Wayland 截图](#wayland-截图) · [常用开关](#常用开关)
 - [系统依赖](#系统依赖) · [准备构建材料](#准备构建材料) · [构建 Wine 与辅助程序](#构建-wine-与辅助程序) · [打包 DEB](#打包-deb)
@@ -76,26 +76,27 @@ WECOM_DPI=auto /opt/apps/com.qq.wecom.spark/files/start.sh
 ## 系统依赖
 
 当前构建面向 amd64。32 位 Windows 程序通过 WoW64 运行，无需安装 i386 系统库或系统 Wine。
+私有 Wine 的媒体模块自带所需的 FFmpeg 库，默认播放路径仍使用系统 GStreamer 插件。
 打包时按 ELF 符号计算 glibc 的最低版本。具体依赖见[打包脚本](packaging/package.py)生成的 DEB 控制信息。
 
 | 类型 | 主要组件 |
 | --- | --- |
-| 必需 | Bash、Python 3、X11、字体库、D-Bus、GnuTLS、CA 证书、XDG Portal、PulseAudio 或 ALSA |
-| 推荐 | XWayland、Python GI、中日韩字体、OpenGL 或 Vulkan、GStreamer、FFmpeg、打印及设备库 |
+| 必需 | Bash、Python 3.8 或更高版本、X11、字体库、D-Bus、GnuTLS、CA 证书、XDG Portal、PulseAudio 或 ALSA |
+| 推荐 | XWayland、Python GI、中日韩字体、OpenGL 或 Vulkan、GStreamer 及其 libav 和 PipeWire 插件、打印及设备库 |
 | 可选 | 扫描仪、相机导入、智能卡、OpenCL、SMB、ODBC 等扩展 |
 
 ## 准备构建材料
 
-以下步骤在仓库根目录的同一个 Bash 会话中执行。主机需有 Git、gzip、curl、Docker、Python 3、`i686-w64-mingw32-gcc`、Binutils、`dpkg-deb`、`desktop-file-validate` 和新版 7-Zip（`7zz`）。
+以下步骤在仓库根目录的同一个 Bash 会话中执行。主机需有 Git、gzip、curl、Docker、Python 3.9 或更高版本、`i686-w64-mingw32-gcc`、Binutils、支持 `-Zzstd` 和 `--threads-max` 的 `dpkg-deb`、`desktop-file-validate` 和新版 7-Zip（`7zz`）。
 
 准备包含[指定提交](patches/wine/base-revision)的本地 Wine Git 仓库。打包还需要一个[基包](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-12)来提取未登录模板和图标。可用基包的 SHA-256 列在[构建清单](packaging/release.json)的 `base_package_sha256` 中。
 
-将 `wine_repo` 和 `base` 改为本机路径，为本次构建选择新的工作目录。
+将 `wine_repo`、`base` 和 `work` 改为本机绝对路径，为本次构建选择新的工作目录。
 
 ```sh
 wine_repo=/absolute/wine-source
 base=/absolute/com.qq.wecom.spark_5.0.13.8035-12_amd64.deb
-work="$HOME/wecom-build"
+work=/absolute/wecom-build
 rev=$(cat patches/wine/base-revision)
 mkdir -p "$work/xlib-archives"
 ```
@@ -124,8 +125,13 @@ done
 
 ## 构建 Wine 与辅助程序
 
+使用本次兼容性测试包内的 `private` 源码目录。未安装时，先用 `dpkg-deb -x` 解包，再从解包目录的 `usr/share/doc/com.qq.wecom.spark/` 复制该目录。
+准备 SDK 时下载并核验 Ubuntu 20.04 依赖，随后在断网容器内编译。SDK 使用 glibc 2.31 和 unixODBC 开发文件。如需使用 ODBC，另行安装 `libodbc2` 或 `libodbc1`。
+
 ```sh
-docker build -t wecom-wine-sdk patches/wine
+cp -r /usr/share/doc/com.qq.wecom.spark/private "$work/private"
+bash patches/wine/sdk/prepare-context "$work/private" "$work/sdk-context"
+docker build --network none -t wecom-wine-sdk "$work/sdk-context"
 docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v "$PWD:/adapter:ro" -v "$work:/work" \
   wecom-wine-sdk sh /adapter/patches/wine/build.sh \
@@ -133,9 +139,10 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 ```
 
 [构建脚本](patches/wine/build.sh)在新目录中按顺序应用补丁，从同一份源码构建 Wine 的 Unix 模块和 32、64 位 Windows 组件。
-[装配器](packaging/assemble-wine.py)核对源码树，执行 `make install DESTDIR=...`，再加入私有 Xlib。
+私有库由该脚本构建一次。编译器使用已校验的 Wine 归档时间写入 PE 头，安装目录与临时构建路径分开。
+[装配器](packaging/assemble-wine.py)核对源码树，执行 `make install DESTDIR=...`，再加入私有 Xlib 和键盘布局库。
 完整运行库位于 `$work/new-output/wine`，其中的 `wecom-build.json` 记录构建来源。
-独立的状态栏字体工具不参与日常启动。需要随包提供时可执行 `bash helpers/build.sh "$work/helpers"`，打包时加上 `--helpers "$work/helpers"`，脚本按 `helpers_sha256` 校验。
+独立的状态栏字体工具不参与日常启动。以下打包步骤会编译该工具，并按 `helpers_sha256` 校验。
 
 ## 打包 DEB
 
@@ -145,14 +152,15 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 `--stage` 指向尚不存在的目录。若 7-Zip 命令名或路径不同，可增加 `--archiver /absolute/7zip/7z`。
 
 ```sh
+bash helpers/build.sh "$work/helpers"
 python3 packaging/package.py \
   --base-package "$base" \
-  --runtime "$work/new-output/wine" \
+  --runtime "$work/new-output/wine" --helpers "$work/helpers" \
   --wine-source "$work/wine-$rev.tar.gz" \
-  --xlib-source "$xlib_source" \
+  --private-source "$work/private" --xlib-source "$xlib_source" \
   --installer "$installer" \
   --stage "$work/stage" \
-  --output "$work/com.qq.wecom.spark_5.0.13.8035-13_amd64.deb"
+  --output "$work/com.qq.wecom.spark_5.0.13.8035-13~glibc231.3+review2_amd64.deb"
 ```
 
 [打包脚本](packaging/package.py)装配模板、客户端、运行库和辅助程序，剥离 Wine PE 调试节并校验其余区段，最后对重复文件去重。

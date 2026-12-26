@@ -1,0 +1,131 @@
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index a527a8740dfa..6b35d1a49037 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -2,6 +2,7 @@ EXTRADEFS = -D_COMDLG32_
+ MODULE    = comdlg32.dll
+ UNIXLIB   = comdlg32.so
+ UNIX_CFLAGS = $(DBUS_CFLAGS)
++UNIX_LIBS = $(PTHREAD_LIBS)
+ IMPORTLIB = comdlg32
+ IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
+ DELAYIMPORTS = ole32 winspool
+diff --git a/dlls/winegstreamer/wg_transform.c b/dlls/winegstreamer/wg_transform.c
+index c19c2c89293b..244d29b15d91 100644
+--- a/dlls/winegstreamer/wg_transform.c
++++ b/dlls/winegstreamer/wg_transform.c
+@@ -103,6 +103,16 @@ static struct wg_transform *get_transform(wg_transform_t trans)
+     return (struct wg_transform *)(ULONG_PTR)trans;
+ }
+ 
++/* The MF stride describes plane zero, whose first component need not be component zero. */
++static gint first_plane_pixel_stride(const GstVideoFormatInfo *format)
++{
++    guint i;
++
++    for (i = 0; i < format->n_components; ++i)
++        if (!format->plane[i]) return format->pixel_stride[i];
++    return 0;
++}
++
+ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, gint stride,
+         GstVideoInfo *info, GstVideoAlignment *align)
+ {
+@@ -127,12 +137,13 @@ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align,
+     {
+         /* The MF sample has a 2D buffer. Set padding_right to match its stride. */
+         guint width = align->padding_left + info->width + align->padding_right;
+-        const GstVideoFormatInfo *finfo = info->finfo;
+-        gint comp[GST_VIDEO_MAX_COMPONENTS];
+-        gint pixel_stride;
++        gint pixel_stride = first_plane_pixel_stride(info->finfo);
+ 
+-        gst_video_format_info_component(finfo, 0, comp);
+-        pixel_stride = finfo->pixel_stride[comp[0]];
++        if (pixel_stride <= 0)
++        {
++            GST_ERROR("Invalid pixel stride for %s", info->finfo->name);
++            return;
++        }
+ 
+         bottom_up = stride < 0;
+         if (bottom_up)
+diff --git a/dlls/winex11.drv/desktop_capture.c b/dlls/winex11.drv/desktop_capture.c
+index 0d2cc3e378f6..aef7d089eb3f 100644
+--- a/dlls/winex11.drv/desktop_capture.c
++++ b/dlls/winex11.drv/desktop_capture.c
+@@ -8,11 +8,13 @@
+ #endif
+ 
+ #include "config.h"
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <signal.h>
+ #include <spawn.h>
+ #include <stdint.h>
+ #include <sys/socket.h>
++#include <sys/syscall.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #include "x11drv.h"
+@@ -27,6 +29,41 @@ static void *wait_for_capture( void *arg )
+     return NULL;
+ }
+ 
++/* Older glibc cannot close a range of descriptors in posix_spawn. Close them in the
++ * child, not from a parent-side snapshot that races with other Wine threads. */
++static int spawn_capture( pid_t *pid, char **argv, int fd )
++{
++    int (*addclosefrom)( posix_spawn_file_actions_t *, int );
++    posix_spawn_file_actions_t actions;
++    long limit;
++    int ret, i;
++
++    addclosefrom = dlsym( RTLD_DEFAULT, "posix_spawn_file_actions_addclosefrom_np" );
++    if (addclosefrom)
++    {
++        if ((ret = posix_spawn_file_actions_init( &actions ))) return ret;
++        ret = posix_spawn_file_actions_adddup2( &actions, fd, STDIN_FILENO );
++        if (!ret) ret = addclosefrom( &actions, 3 );
++        if (!ret) ret = posix_spawn( pid, argv[0], &actions, NULL, argv, environ );
++        posix_spawn_file_actions_destroy( &actions );
++        return ret;
++    }
++
++    limit = sysconf( _SC_OPEN_MAX );
++    if (limit < 0) return EINVAL;
++    if ((*pid = fork()) == -1) return errno;
++    if (*pid) return 0;
++
++    /* Only async-signal-safe operations are allowed between fork and exec. */
++    if (dup2( fd, STDIN_FILENO ) == -1) _exit( 127 );
++#ifdef __NR_close_range
++    if (syscall( __NR_close_range, 3, ~0u, 0 ) == -1)
++#endif
++        for (i = 3; i < limit; ++i) close( i );
++    execve( argv[0], argv, environ );
++    _exit( 127 );
++}
++
+ /* Keep GLib and GStreamer outside Wine's process and signal handlers. The socket belongs only
+  * to the GDI reader and the helper. A closed socket ends the helper and its portal session. */
+ static int start_capture( const char *script )
+@@ -35,17 +72,12 @@ static int start_capture( const char *script )
+     pid_t pid;
+     char python[] = "/usr/bin/python3", isolated[] = "-I", no_cache[] = "-B";
+     char *argv[] = {python, isolated, no_cache, (char *)script, NULL};
+-    posix_spawn_file_actions_t actions;
+     int pair[2], ret;
+     struct timeval timeout = { 45, 0 };
+ 
+     if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair )) return -1;
+     if (setsockopt( pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout) )) goto failed;
+-    if (posix_spawn_file_actions_init( &actions )) goto failed;
+-    ret = posix_spawn_file_actions_adddup2( &actions, pair[1], STDIN_FILENO );
+-    if (!ret) ret = posix_spawn_file_actions_addclosefrom_np( &actions, 3 );
+-    if (!ret) ret = posix_spawn( &pid, argv[0], &actions, NULL, argv, environ );
+-    posix_spawn_file_actions_destroy( &actions );
++    ret = spawn_capture( &pid, argv, pair[1] );
+     if (ret)
+     {
+         WARN( "Failed to start portal helper: %d\n", ret );

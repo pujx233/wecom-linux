@@ -47,8 +47,10 @@ def main():
                     '-i', root / 'pending-callbacks.patch'], check=True)
     build = output / 'build'
     build.mkdir()
-    subprocess.run([source / 'configure', '--prefix=/usr', '--disable-static', '--disable-specs',
-                    '--disable-docs', '--disable-devel-docs', '--enable-ipv6'], cwd=build, check=True)
+    # Absolute filenames and debug directories would also change the linker build ID after stripping.
+    configure = os.path.relpath(source / 'configure', build)
+    subprocess.run([configure, '--prefix=/usr', '--disable-static', '--disable-specs',
+                    '--disable-docs', '--disable-devel-docs', '--enable-ipv6', 'CFLAGS=-O2 -g0'], cwd=build, check=True)
     subprocess.run(['make', '-j', os.environ.get('WECOM_BUILD_JOBS', '4')], cwd=build, check=True)
     library = output / 'libX11.so.6'
     shutil.copy2(build / 'src/.libs/libX11.so.6.4.0', library)
