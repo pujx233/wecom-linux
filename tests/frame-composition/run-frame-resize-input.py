@@ -13,6 +13,7 @@ import time
 
 from gi.repository import Gio, GLib
 from PIL import Image
+from fixture_maps import window_runtime
 from isolated import desktop
 from screencast import recording
 
@@ -87,6 +88,7 @@ try:
                    WINE_X11_OWNED_FRAME='1',
                    WINE_X11_FRAME_ATTACHED_CLASSES='ResizeInputCaption;ResizeInputShadow',
                    WINE_X11_FRAME_DECORATION_CLASSES='ResizeInputShadow',
+                   WINE_X11_FRAME_CAPTION_CLASSES='ResizeInputCaption',
                    WINEDLLOVERRIDES='winewayland.drv=d;mscoree,mshtml,winemenubuilder=')
         saved = os.environ.get('XAUTHORITY')
         os.environ['XAUTHORITY'] = env['XAUTHORITY']
@@ -107,6 +109,13 @@ try:
             assert x.XTranslateCoordinates(display, window, root, 0, 0,
                                            C.byref(px), C.byref(py), C.byref(child))
             return [px.value, py.value, width.value, height.value]
+
+        def parent_window(window):
+            tree_root, parent, children, child_count = C.c_ulong(), C.c_ulong(), C.c_void_p(), C.c_uint()
+            assert x.XQueryTree(display, window, C.byref(tree_root), C.byref(parent),
+                                C.byref(children), C.byref(child_count))
+            x.XFree(children)
+            return parent.value
 
         with (qa / 'fixture.log').open('w') as log, recording(
                 qa, env, 'resize-input', interactive=True, monitor=spec[0]) as capture:
@@ -130,7 +139,7 @@ try:
                 return event
 
             def frame_margins(state):
-                x, y, w, h = state['native_body'] = geometry(state['body'])
+                x, y, w, h = state['native_body']
                 fx, fy, fw, fh = state['native_frame'] = geometry(state['frame'])
                 return x - fx, y - fy, fx + fw - x - w, fy + fh - y - h
 
@@ -147,10 +156,9 @@ try:
             try:
                 ready = lines.get(timeout=15)
                 assert ready['event'] == 'ready', ready
-                modules = sorted({line.split()[-1] for line in Path(f'/proc/{app.pid}/maps').read_text().splitlines()
-                                  if line.split()[-1].endswith(('/win32u.so', '/winex11.so'))})
+                modules = window_runtime(ready['frame'], env, qa / 'wine', exe.name)
                 report['loaded_modules'] = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
-                                            for path in modules}
+                                            for path in modules if path.endswith(('/win32u.so', '/winex11.so'))}
                 activate()
                 time.sleep(.4)
                 capture(qa / 'ready.png')
@@ -211,14 +219,15 @@ try:
                                                        C.byref(count), C.byref(ordering))
                 shadow_region = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
                 x.XFree(rectangles)
-                tree_root, parent, children, child_count = C.c_ulong(), C.c_ulong(), C.c_void_p(), C.c_uint()
-                assert x.XQueryTree(display, before['shadow'], C.byref(tree_root), C.byref(parent),
-                                    C.byref(children), C.byref(child_count))
-                x.XFree(children)
-                report['cases'].append({'name': 'frame-attachment', 'shadow_parent': parent.value,
+                shadow_parent = parent_window(before['shadow'])
+                caption_parent = parent_window(before['caption'])
+                caption = geometry(before['caption'])
+                report['cases'].append({'name': 'frame-attachment', 'shadow_parent': shadow_parent,
+                                        'caption_parent': caption_parent, 'caption_geometry': caption,
                                         'frame': before['frame'], 'geometry': outer, 'shadow_input': shadow_region,
                                         'shadow_exstyle': before['shadow_exstyle'],
-                                        'passed': parent.value == before['frame'] and
+                                        'passed': shadow_parent == caption_parent == before['frame'] and
+                                                  caption[:3] == [bx, by, bw] and
                                                   outer[2] > bw and outer[3] > bh and not shadow_region and
                                                   before['shadow_exstyle'] == before['expected_shadow_exstyle']})
                 sx = bw / (before['rect'][2] - before['rect'][0])
@@ -254,7 +263,7 @@ try:
                         snapshot(constraint)
                     time.sleep(.2)
                     before = snapshot()
-                    bx, by, bw, bh = geometry(before['body'])
+                    bx, by, bw, bh = before['native_body'] = geometry(before['body'])
                     px = bx + bw / 2
                     py = by + bh / 2
                     if horizontal:
@@ -273,9 +282,19 @@ try:
                     time.sleep(.08)
                     hover = snapshot()
                     hover_point, hover_target = pointer_position()
+                    lifecycle = 0 if name == 'application-veto' else 1
                     capture.button(True)
                     held = []
                     try:
+                        # Wait for SC_SIZE and, unless vetoed, WM_ENTERSIZEMOVE before the first motion.
+                        deadline = time.monotonic() + 2
+                        while True:
+                            pressed = snapshot()
+                            if (pressed['size_commands'] > before['size_commands'] and
+                                    pressed['enters'] == before['enters'] + lifecycle):
+                                break
+                            assert time.monotonic() < deadline, (name, 'resize press not acknowledged', pressed)
+                            time.sleep(.01)
                         for step in range(1, 11):
                             pointer(px + dx * step / 10, py + dy * step / 10, wait=False)
                             time.sleep(.025)
@@ -289,8 +308,9 @@ try:
                         capture.button(False)
                     time.sleep(.3)
                     after = snapshot()
+                    after['native_body'] = geometry(after['body'])
+                    after['native_caption'] = geometry(after['caption'])
                     expected = list(before['rect'])
-                    lifecycle = 0 if name == 'application-veto' else 1
                     if not lifecycle:
                         dx = dy = 0
                     if constraint == 'w':
@@ -307,7 +327,8 @@ try:
                                    before['corrections'] < held[0]['corrections'] ==
                                    held[1]['corrections'] == after['corrections'] and
                                    all(state['button_down'] and state['rect'] == after['rect'] for state in held))
-                    passed = (settled and all(abs(a - e) <= 3 for a, e in zip(after['rect'], expected)) and
+                    passed = (settled and after['native_caption'][:3] == after['native_body'][:3] and
+                              all(abs(a - e) <= 3 for a, e in zip(after['rect'], expected)) and
                               after['enters'] == before['enters'] + lifecycle and
                               after['exits'] == before['exits'] + lifecycle and
                               after['nc_presses'] == before['nc_presses'] + 1 and
@@ -315,7 +336,7 @@ try:
                               after['pressed_size_commands'] == before['pressed_size_commands'] + 1 and
                               after['button_hit'] == hit and hover['cursor_hit'] == hit and not after['button_down'])
                     report['cases'].append({'name': name, 'before': before, 'after': after, 'hover': hover, 'held': held,
-                                            'pointer': hover_point, 'pointer_target': hover_target,
+                                            'pressed': pressed, 'pointer': hover_point, 'pointer_target': hover_target,
                                             'expected': expected, 'passed': passed})
                 # Clicking through the shadow activates and raises the backdrop; test it after resizing.
                 activate()
@@ -337,7 +358,7 @@ try:
 except Exception as error:
     report['error'] = repr(error)
 finally:
-    report['passed'] = ({case['name'] for case in report['cases']} == expected_cases
+    report['passed'] = ('error' not in report and {case['name'] for case in report['cases']} == expected_cases
                         and report['styles_preserved'] and report['decoration_unhit']
                         and all(case['passed'] for case in report['cases']))
     (qa / 'result.json').write_text(json.dumps(report, indent=2) + '\n')

@@ -24,7 +24,7 @@ def invalid_lock(path):
         return False
 
 
-def prepare(prefix, proc_root=Path('/proc'), prune_bluetooth=False, require_idle=False):
+def prepare(prefix, proc_root=Path('/proc'), prune_devices=False, require_idle=False):
     prefix = prefix.resolve(strict=True)
     shared = prefix / 'drive_c/ProgramData/boost_interprocess'
     candidates = []
@@ -32,7 +32,7 @@ def prepare(prefix, proc_root=Path('/proc'), prune_bluetooth=False, require_idle
         candidates = [directory / LOCK_NAME for directory in shared.iterdir()
                       if directory.is_dir() and not directory.is_symlink()
                       and invalid_lock(directory / LOCK_NAME)]
-    if not candidates and not prune_bluetooth:
+    if not candidates and not prune_devices:
         return []
 
     compat = prefix / 'wecom-compat'
@@ -58,26 +58,26 @@ def prepare(prefix, proc_root=Path('/proc'), prune_bluetooth=False, require_idle
             moved.append(destination)
             print('Startup cache: backed up unfinished Boost lock to '
                   + str(destination.relative_to(prefix)))
-        if prune_bluetooth:
-            from winebth_registry import prune_winebth
+        if prune_devices:
+            from device_registry import prune_device_registry
             try:
-                count = prune_winebth(prefix, lambda: prefix_state(prefix, proc_root) == State.IDLE)
+                count = prune_device_registry(prefix, lambda: prefix_state(prefix, proc_root) == State.IDLE)
             except OSError as error:
-                print(f'WineBth registry: skipped cleanup ({error}).')
+                print(f'Device registry: skipped cleanup ({error}).')
             else:
                 if count:
-                    print(f'WineBth registry: removed {count} stale remote-device records.')
+                    print(f'Device registry: removed {count} obsolete records.')
         return moved
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', required=True, type=Path)
-    parser.add_argument('--prune-winebth', action='store_true')
+    parser.add_argument('--prune-devices', action='store_true')
     parser.add_argument('--require-idle', action='store_true')
     args = parser.parse_args()
     try:
-        prepare(args.prefix, prune_bluetooth=args.prune_winebth, require_idle=args.require_idle)
+        prepare(args.prefix, prune_devices=args.prune_devices, require_idle=args.require_idle)
     except OSError as error:
         if args.require_idle:
             raise

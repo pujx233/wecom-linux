@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the packaged portal helper without opening a user's desktop."""
 import argparse
+from contextlib import closing
 from pathlib import Path
 import socket
 import subprocess
@@ -56,9 +57,20 @@ class CaptureTests(unittest.TestCase):
         bus.call_sync.return_value = cast.GLib.Variant('(o)', ('/request',))
         client, reader = socket.socketpair()
         reader.close()
-        with client, self.assertRaises(TimeoutError):
+        with client, self.assertRaises(ConnectionError):
             cast.Capture(bus, client).request('Start', '(osa{sv})', '/session', '')
         self.assertEqual(bus.call_sync.call_args.args[1:4], ('/request', cast.REQUEST, 'Close'))
+        bus.signal_unsubscribe.assert_called_once()
+
+    def test_revocation_cancels_outstanding_request(self):
+        bus = Mock()
+        bus.call_sync.return_value = cast.GLib.Variant('(o)', ('/request',))
+        capture = cast.Capture(bus)
+        cast.GLib.idle_add(capture.on_closed)
+        with self.assertRaisesRegex(RuntimeError, 'revoked'):
+            capture.request('SelectSources', '(oa{sv})', '/session')
+        self.assertEqual(bus.call_sync.call_args.args[1:4], ('/request', cast.REQUEST, 'Close'))
+        bus.signal_unsubscribe.assert_called_once()
 
     def test_denial_suppresses_requests_until_idle(self):
         client, reader = socket.socketpair()
@@ -68,7 +80,7 @@ class CaptureTests(unittest.TestCase):
             # Two reads in one burst, then a new capture after the idle timeout.
             ready = ([client], [], [])
             poll.select.side_effect = [ready, ([], [], []), ready]
-            with client, patch.object(cast, 'Capture', side_effect=[denied, self.red_capture()]):
+            with client, patch.object(cast, 'Capture', side_effect=[denied, self.video_capture()]):
                 reader.sendall(cast.GEOMETRY.pack(0, 0, 1, 1) * 3)
                 reader.shutdown(socket.SHUT_WR)
                 cast.serve(client)
@@ -99,18 +111,53 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertEqual(proc.stderr.read().count(b'capture unavailable'), 1)
 
-    def red_capture(self):
+    def video_capture(self, source='videotestsrc pattern=red'):
         cast.Gst.init(None)
         c = cast.Capture(Mock())
         c.session, c.output = 'mock', (0, 0, 16, 8)
-        c.pipeline = cast.Gst.parse_launch('videotestsrc pattern=red ! video/x-raw,format=BGRx,width=16,height=8 ! '
+        c.pipeline = cast.Gst.parse_launch(f'{source} ! video/x-raw,format=BGRx,width=16,height=8 ! '
                                           'appsink name=frames max-buffers=1 drop=true sync=false')
         c.sink = c.pipeline.get_by_name('frames')
         c.pipeline.set_state(cast.Gst.State.PLAYING)
         return c
 
+    def test_disconnect_before_first_frame(self):
+        for fading in (False, True):
+            client, reader = socket.socketpair()
+            with self.subTest(fading=fading), client, reader, closing(self.video_capture('appsrc')) as c:
+                c.client = client
+                if fading:
+                    c.present_after = cast.GLib.get_monotonic_time() + cast.CHOOSER_FADE_MS * 1000
+                cast.GLib.idle_add(reader.close)
+                with self.assertRaises(ConnectionError):
+                    c.send(client, c.output)
+                self.assertIsNone(c.sample)
+                self.assertFalse(c.sink.get_property('emit-signals'))
+
+    def test_stream_ends_before_first_frame(self):
+        for revoked in (False, True):
+            with self.subTest(revoked=revoked), closing(self.video_capture('appsrc name=source')) as c:
+                if revoked:
+                    cast.GLib.idle_add(c.on_closed)
+                else:
+                    c.pipeline.get_by_name('source').end_of_stream()
+                with self.assertRaises(RuntimeError):
+                    c.first_frame()
+                self.assertIsNone(c.sample)
+                self.assertFalse(c.sink.get_property('emit-signals'))
+
+    def test_delayed_first_frame(self):
+        with closing(self.video_capture('appsrc name=source')) as c:
+            def push():
+                data = cast.Gst.Buffer.new_wrapped(b'ABCD' * (16 * 8))
+                c.pipeline.get_by_name('source').push_buffer(data)
+            cast.GLib.idle_add(push)
+            c.first_frame()
+            self.assertIsNotNone(c.sample)
+            self.assertFalse(c.sink.get_property('emit-signals'))
+
     def test_frame_and_revocation(self):
-        c = self.red_capture()
+        c = self.video_capture()
         client, reader = socket.socketpair()
         with client, reader:
             try:

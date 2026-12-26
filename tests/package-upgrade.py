@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import select
 import shutil
 import subprocess
 import sys
@@ -54,6 +56,46 @@ def applications(prefix):
     return apps
 
 
+def wait_for_client(phase, process, env, payload):
+    prefix = Path(env['WINEPREFIX'])
+    driver = (payload / 'wine/lib/wine/x86_64-unix/winex11.so').resolve(strict=True)
+    deadline = time.monotonic() + 60
+    # xprop reports the initial list, then changes. Wine sets _NET_WM_PID before mapping,
+    # whereas a window's title may arrive after the WM has already announced it.
+    watch = ['xprop', '-spy', '-root', '_NET_CLIENT_LIST', '_NET_ACTIVE_WINDOW']
+    with subprocess.Popen(watch, env=env, stdout=subprocess.PIPE, bufsize=0) as watcher:
+        try:
+            while time.monotonic() < deadline:
+                assert process.poll() in (None, 0), (phase, process.returncode)
+                if not select.select([watcher.stdout], [], [], 0.5)[0]:
+                    continue
+                change = watcher.stdout.readline()
+                assert change, (phase, 'X11 client monitor stopped')
+                clients = {entry.name: entry for entry in applications(prefix)}
+                if not clients:
+                    continue
+                for xid in re.findall(rb'0x[0-9a-f]+', change):
+                    # A transient setup window may have disappeared since the notification.
+                    props = subprocess.run(['xprop', '-id', xid, '_NET_WM_PID'], env=env,
+                                           capture_output=True, text=True, timeout=3)
+                    owner = clients.get(props.stdout.partition('=')[2].strip())
+                    if owner is None:
+                        continue
+                    info = subprocess.run(['xwininfo', '-id', xid], env=env, capture_output=True, text=True, timeout=3)
+                    if 'Map State: IsViewable' not in info.stdout:
+                        continue
+                    try:
+                        mappings = (owner / 'maps').read_text()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if str(prefix / app) in mappings and str(driver) in mappings and '/user32.dll\n' in mappings:
+                        print(phase, 'mapped WXWork.exe window', xid.decode(), 'pid', owner.name, flush=True)
+                        return owner, mappings
+            raise TimeoutError(f'{phase}: no managed WeCom window with the expected Wine modules')
+        finally:
+            watcher.terminate()
+
+
 version, revision = (files / 'application-version').read_text().split()
 app = Path('drive_c/Program Files (x86)/WXWork/WXWork.exe')
 expected = digest(files / 'template' / app)
@@ -77,17 +119,20 @@ for directory in os.get_exec_path():
             target.symlink_to(program.resolve())
 assert all(shutil.which(name, path=str(commands)) is None for name in ('7z', '7zz', '7za'))
 
-with desktop(qa, '3200x2000') as desktop_env:
+# Each phase uses a package-managed prefix. There is no separate Wine fixture to initialize.
+with desktop(qa, '3200x2000', boot_wine=False) as desktop_env:
     def environment(data, payload=files):
         return desktop_env | {'XDG_DATA_HOME': str(data), 'WINEPREFIX': str(data / 'wecom/prefix'),
                               'WECOM_PREFIX': str(data / 'wecom/prefix'),
                               'PATH': str(commands),
                               'WINESERVER': str(payload / 'wine/bin/wineserver'), 'WINEDEBUG': '-all'}
 
-    def stop(data):
-        for option in ('-k', '-w'):
-            subprocess.run([str(files / 'wine/bin/wineserver'), option], env=environment(data),
-                           check=True, timeout=15)
+    def stop(data, payload=files):
+        server = str(payload / 'wine/bin/wineserver')
+        env = environment(data, payload)
+        # Startup can fail before a server holds the lock. Verify its release with -w.
+        subprocess.run([server, '-k'], env=env, timeout=15)
+        subprocess.run([server, '-w'], env=env, check=True, timeout=15)
 
     def launch(phase, data, expected_meeting_dpi=None):
         env = environment(data)
@@ -95,25 +140,7 @@ with desktop(qa, '3200x2000') as desktop_env:
         with (qa / (phase + '.log')).open('w') as log:
             process = subprocess.Popen([str(files / 'start.sh')], env=env, stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 60
-            driver = (files / 'wine/lib/wine/x86_64-unix/winex11.so').resolve(strict=True)
-            while True:
-                tree = subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, text=True)
-                mappings = None
-                if any(title in tree for title in ('企业微信', 'WeCom')):
-                    for app_proc in applications(prefix):
-                        try:
-                            loaded = (app_proc / 'maps').read_text()
-                        except (FileNotFoundError, ProcessLookupError):
-                            continue
-                        if str(prefix / app) in loaded and str(driver) in loaded and '/user32.dll\n' in loaded:
-                            mappings = loaded
-                            break
-                if mappings:
-                    break
-                assert process.poll() in (None, 0), (phase, process.returncode)
-                assert time.monotonic() < deadline, (phase, tree)
-                time.sleep(0.2)
+            _, mappings = wait_for_client(phase, process, env, files)
             assert digest(prefix / app) == expected
             assert (prefix / '.wecom-application').read_text().strip() == revision
             for name in ('scripts', 'configs'):
@@ -139,13 +166,17 @@ with desktop(qa, '3200x2000') as desktop_env:
                                             env=env, text=True, timeout=15)
             assert version in query
             # wineboot installs missing handlers, including on upgrade, without replacing a chosen application.
-            for ext in ('docx', 'xlsx'):
-                expected_class = 'WeComTest.Sheet' if ext == 'xlsx' and phase in ('upgrade', 'same-version') \
-                    else 'Wine.OfficeDocument'
-                association = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
-                                                       'HKCR\\.' + ext, '/ve', '/reg:32'],
-                                                      env=env, text=True, timeout=15)
-                assert expected_class in association, (phase, ext, association)
+            expected_classes = dict.fromkeys(('docx', 'xlsx', 'pptx'), 'Wine.OfficeDocument')
+            expected_classes['pdf'] = 'pdffile'
+            if phase in ('upgrade', 'same-version'):
+                expected_classes['xlsx'] = 'WeComTest.Sheet'
+            associations = {}
+            for ext in expected_classes:
+                query = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
+                                                 'HKCR\\.' + ext, '/ve', '/reg:32'],
+                                                env=env, text=True, timeout=15)
+                associations[ext] = query.partition('REG_SZ')[2].strip()
+            assert associations == expected_classes, (phase, associations)
             query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
                                     r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit',
                                     '/v', 'DuiLibIMEContext'], env=env, capture_output=True, timeout=15)
@@ -177,7 +208,7 @@ with desktop(qa, '3200x2000') as desktop_env:
                 capture(qa / (phase + '.png'))
             report['phases'].append({'phase': phase, 'new_executable_loaded': True,
                                      'prefix_adapter_copy_removed': True,
-                                     'registry_version': version, 'licensing': licensing,
+                                     'registry_version': version, 'licensing': licensing, 'associations': associations,
                                      'prefix_pe_sha256': runtime_modules,
                                      'loaded_pe': loaded_pe,
                                      'screenshot': str(qa / (phase + '.png'))})
@@ -223,17 +254,9 @@ with desktop(qa, '3200x2000') as desktop_env:
     with (qa / 'busy-client.log').open('w') as log:
         old_client = subprocess.Popen(['bash', str(old_entry)], env=old_env, stdout=log, stderr=log)
     try:
-        deadline = time.monotonic() + 60
-        while True:
-            tree = subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, text=True)
-            if any(title in tree for title in ('企业微信', 'WeCom')):
-                break
-            assert old_client.poll() is None and time.monotonic() < deadline, ('previous launch', tree)
-            time.sleep(0.2)
+        old_app, old_mappings = wait_for_client('previous launch', old_client, old_env, old_files)
         assert old_client.poll() is None
         driver = str((old_files / 'wine/lib/wine/x86_64-unix/winex11.so').resolve(strict=True))
-        old_app = next(entry for entry in applications(prefix) if driver in (entry / 'maps').read_text())
-        old_mappings = (old_app / 'maps').read_text()
         busy = subprocess.run([str(files / 'start.sh')], env=env, capture_output=True, timeout=12)
         assert busy.returncode == 1, (busy.returncode, busy.stderr)
         assert '关闭正在运行的企业微信后重新打开' in busy.stderr.decode(), busy.stderr
@@ -258,7 +281,7 @@ with desktop(qa, '3200x2000') as desktop_env:
         report['normal_exit_left_background'] = True
     finally:
         if not report.get('normal_exit_left_background'):
-            stop(upgraded)
+            stop(upgraded, old_files)
             old_client.wait(timeout=15)
 
     # Populate the removed adapter setting and the old meeting value in the idle upgrade fixture.

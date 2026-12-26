@@ -560,8 +560,25 @@ index 10ccb6e1413c..c0dae787087c 100644
  
  /* driver.c */
  extern const struct gdi_dc_funcs null_driver;
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 052bb8a9d54a..f776747f4cac 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -2680,7 +2680,11 @@ static BOOL win32u_wglSetPixelFormat( HDC hdc, int new_format, const PIXELFORMAT
+     }
+ 
+     TRACE( "%p/%p format %d\n", hdc, hwnd, new_format );
+-    return NtGdiSetPixelFormat( hdc, new_format );
++    if (!NtGdiSetPixelFormat( hdc, new_format )) return FALSE;
++    /* The foreign DC stores the format locally. Its window owner also needs to
++     * exclude this client from the GDI surface, just as for an in-process GL DC. */
++    if (hwnd) set_window_pixel_format( hwnd, new_format, TRUE );
++    return TRUE;
+ }
+ 
+ BOOL set_dc_pixel_format_internal( HDC hdc, int format, struct list *drawables )
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 1f910400893d..987f33e78070 100644
+index 1f910400893d..6cf309cd887e 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
 @@ -24,6 +24,7 @@
@@ -610,14 +627,41 @@ index 1f910400893d..987f33e78070 100644
  };
  
  static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
-@@ -1798,9 +1809,15 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -1797,10 +1808,42 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     XImage *ximage = surface->image->ximage;
      const unsigned char *src = color_bits;
      unsigned char *dst = (unsigned char *)ximage->data;
++    BOOL can_present = window_surface_can_present( window_surface->hwnd, surface->window, window_surface );
++
++    /* An explicit window region does not depend on the replacement bitmap's first paint.
++     * Only masks derived from color or alpha have to wait for their pixels. */
++    surface->shape_dirty |= shape_changed;
++    if (surface->shape_dirty && (can_present || (!alpha_mask && window_surface->color_key == CLR_INVALID)))
++    {
++#ifdef HAVE_LIBXSHAPE
++        BOOL use_alpha = alpha_mask && ximage->depth == 32 && !window_surface->shape_region &&
++                         window_surface->color_key == CLR_INVALID;
++        Pixmap shape = None;
++
++        /* Top-level ARGB pixels already describe the visual shape. Keep the alpha-derived
++         * mask for input without clipping the backing pixmap's transparent pixels. */
++        if (shape_bits)
++        {
++            struct gdi_image_bits bits = {.ptr = (void *)shape_bits};
++            XVisualInfo vis = default_visual;
++
++            vis.depth = 1;
++            shape = create_pixmap_from_image( 0, &vis, shape_info, &bits, DIB_RGB_COLORS );
++        }
++        /* A normal upload composites the new pixels below. Only a region-only
++         * commit needs to repaint the newly exposed area from cached pixels. */
++        set_window_surface_shape( window_surface->hwnd, surface->window, shape, use_alpha, !can_present );
++#endif /* HAVE_LIBXSHAPE */
++        surface->shape_dirty = FALSE;
++    }
  
 -    if (alpha_bits == -1)
-+    surface->shape_dirty |= shape_changed;
-+    if (!window_surface_can_present( window_surface->hwnd, surface->window, window_surface )) return FALSE;
-+    shape_changed = surface->shape_dirty;
++    if (!can_present) return FALSE;
 +
 +    /* Keep per-pixel alpha intact. A caption's global alpha is applied at composition. */
 +    if (alpha_mask) alpha_bits = 0;
@@ -628,56 +672,28 @@ index 1f910400893d..987f33e78070 100644
          else if (color_info->bmiHeader.biCompression == BI_RGB) alpha_bits = 0xff000000;
          else
          {
-@@ -1832,28 +1849,60 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
-     if (shape_changed)
+@@ -1829,31 +1872,28 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+                 ptr[x] |= alpha_bits;
+     }
+ 
+-    if (shape_changed)
++    if (!(alpha_mask && ximage->depth == 32 &&
++          upload_owned_caption( window_surface, surface->window, ximage, surface->gc, dirty )))
      {
- #ifdef HAVE_LIBXSHAPE
+-#ifdef HAVE_LIBXSHAPE
 -        if (!shape_bits)
 -            XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0, None, ShapeSet );
 -        else
-+        BOOL use_alpha = alpha_mask && ximage->depth == 32 && !window_surface->shape_region &&
-+                         window_surface->color_key == CLR_INVALID;
-+        struct x11drv_win_data *data;
-+        BOOL grouped = FALSE, keep_shape = use_alpha;
-+        Pixmap shape = None;
-+
-+        /* Top-level ARGB pixels already describe the visual shape. Keep the alpha-derived
-+         * mask for input without clipping the backing pixmap's transparent pixels. */
-+        if (shape_bits)
-         {
-             struct gdi_image_bits bits = {.ptr = (void *)shape_bits};
-             XVisualInfo vis = default_visual;
+-        {
+-            struct gdi_image_bits bits = {.ptr = (void *)shape_bits};
+-            XVisualInfo vis = default_visual;
 -            Pixmap shape;
++        struct x11drv_win_data *data;
  
-             vis.depth = 1;
-             shape = create_pixmap_from_image( 0, &vis, shape_info, &bits, DIB_RGB_COLORS );
+-            vis.depth = 1;
+-            shape = create_pixmap_from_image( 0, &vis, shape_info, &bits, DIB_RGB_COLORS );
 -            XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0, shape, ShapeSet );
 -            XFreePixmap( gdi_display, shape );
-         }
-+        if ((data = get_win_data( window_surface->hwnd )))
-+        {
-+            grouped = data->frame_owner || data->frame_window;
-+            /* Retain the caption's own mask, including an explicit region, for body shape changes. */
-+            if (data->frame_caption) keep_shape = TRUE;
-+            release_win_data( data );
-+        }
-+        /* Transparent child pixels must not clip the other windows in their native group. */
-+        XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0,
-+                           use_alpha && !grouped ? None : shape, ShapeSet );
-+        set_window_surface_input_shape( window_surface->hwnd, surface->window, keep_shape ? shape : None );
-+        if (!keep_shape && shape) XFreePixmap( gdi_display, shape );
- #endif /* HAVE_LIBXSHAPE */
-     }
- 
--    if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
--        XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
--                   dirty->top, rect->left + dirty->left, rect->top + dirty->top,
--                   dirty->right - dirty->left, dirty->bottom - dirty->top );
-+    if (!(alpha_mask && ximage->depth == 32 &&
-+          upload_owned_caption( window_surface, surface->window, ximage, surface->gc, dirty )))
-+    {
-+        struct x11drv_win_data *data;
- 
 +        if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
 +            XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
 +                       dirty->top, rect->left + dirty->left, rect->top + dirty->top,
@@ -691,15 +707,21 @@ index 1f910400893d..987f33e78070 100644
 +                refresh_owned_caption( data, &area );
 +            }
 +            release_win_data( data );
-+        }
-+    }
+         }
+-#endif /* HAVE_LIBXSHAPE */
+     }
+-
+-    if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
+-        XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
+-                   dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+-                   dirty->right - dirty->left, dirty->bottom - dirty->top );
+-
      XFlush( gdi_display );
 +    window_surface_presented( window_surface->hwnd, surface->window, window_surface );
-+    surface->shape_dirty = FALSE;
  
      return TRUE;
  }
-@@ -1954,21 +2003,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+@@ -1954,21 +1994,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
  
  static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
  {
@@ -750,7 +772,7 @@ index 1f910400893d..987f33e78070 100644
  
      TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
  
-@@ -1992,9 +2069,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -1992,9 +2060,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
          *surface = NULL;  /* indicate that we want to draw directly to the window */
          goto done; /* draw directly to the window */
      }
@@ -792,10 +814,10 @@ index 1f910400893d..987f33e78070 100644
      release_win_data( data );
 diff --git a/dlls/winex11.drv/desktop_capture.c b/dlls/winex11.drv/desktop_capture.c
 new file mode 100644
-index 000000000000..0d2cc3e378f6
+index 000000000000..7ffde4080cc7
 --- /dev/null
 +++ b/dlls/winex11.drv/desktop_capture.c
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,173 @@
 +/*
 + * XWayland desktop reads through a private portal client.
 + * Distributed under the GNU Lesser General Public License version 2.1 or later.
@@ -807,16 +829,21 @@ index 000000000000..0d2cc3e378f6
 +
 +#include "config.h"
 +#include <errno.h>
++#include <poll.h>
 +#include <signal.h>
 +#include <spawn.h>
 +#include <stdint.h>
 +#include <sys/socket.h>
 +#include <sys/wait.h>
++#include <time.h>
 +#include <unistd.h>
 +#include "x11drv.h"
 +#include "wine/debug.h"
 +
 +WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
++
++#define CAPTURE_TIMEOUT_MS 45000
++#define CAPTURE_IDLE_MS 2000  /* same idle gap as the helper's session lifetime */
 +
 +static void *wait_for_capture( void *arg )
 +{
@@ -835,10 +862,8 @@ index 000000000000..0d2cc3e378f6
 +    char *argv[] = {python, isolated, no_cache, (char *)script, NULL};
 +    posix_spawn_file_actions_t actions;
 +    int pair[2], ret;
-+    struct timeval timeout = { 45, 0 };
 +
 +    if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair )) return -1;
-+    if (setsockopt( pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout) )) goto failed;
 +    if (posix_spawn_file_actions_init( &actions )) goto failed;
 +    ret = posix_spawn_file_actions_adddup2( &actions, pair[1], STDIN_FILENO );
 +    if (!ret) ret = posix_spawn_file_actions_addclosefrom_np( &actions, 3 );
@@ -866,12 +891,29 @@ index 000000000000..0d2cc3e378f6
 +    return -1;
 +}
 +
-+static BOOL receive_bytes( int fd, char *dst, size_t len )
++static int64_t capture_millis(void)
 +{
++    struct timespec now;
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static BOOL receive_bytes( int fd, char *dst, size_t len, int64_t deadline )
++{
++    struct pollfd pfd = {fd, POLLIN};
++
 +    while (len)
 +    {
-+        ssize_t count = recv( fd, dst, len, 0 );
-+        if (count < 0 && errno == EINTR) continue;
++        int64_t remaining = deadline - capture_millis();
++        ssize_t count;
++        int ret;
++
++        if (remaining <= 0) return FALSE;
++        ret = poll( &pfd, 1, remaining );
++        if (ret < 0 && errno == EINTR) continue;
++        if (ret <= 0) return FALSE;
++        count = recv( fd, dst, len, MSG_DONTWAIT );
++        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 +        if (count <= 0) return FALSE;
 +        dst += count;
 +        len -= count;
@@ -883,20 +925,34 @@ index 000000000000..0d2cc3e378f6
 +{
 +    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 +    static int fd = -1;
++    static int64_t suspended_until;
 +    int32_t request[] = {x, y, image->width, image->height};
++    int64_t now, deadline;
 +    char ready;
 +    BOOL ret = FALSE;
 +
 +    pthread_mutex_lock( &mutex );
++    /* One deadline covers startup, portal consent and the whole frame, including short reads. */
++    now = capture_millis();
++    if (now < suspended_until)
++    {
++        suspended_until = now + CAPTURE_IDLE_MS;
++        goto done;
++    }
++    deadline = now + CAPTURE_TIMEOUT_MS;
 +    if (fd == -1 && (fd = start_capture( script )) == -1) goto done;
-+    if (send( fd, request, sizeof(request), MSG_NOSIGNAL ) != sizeof(request) ||
-+        !receive_bytes( fd, &ready, 1 )) goto closed;
++    if (send( fd, request, sizeof(request), MSG_NOSIGNAL | MSG_DONTWAIT ) != sizeof(request) ||
++        !receive_bytes( fd, &ready, 1, deadline )) goto closed;
 +    if (!ready) goto done;
-+    if (!receive_bytes( fd, image->data, (size_t)image->bytes_per_line * image->height )) goto closed;
++    if (!receive_bytes( fd, image->data, (size_t)image->bytes_per_line * image->height, deadline )) goto closed;
 +    ret = TRUE;
 +    goto done;
 +
 +closed:
++    /* Closing the socket cancels any pending portal request. After a timeout the helper
++     * cannot suppress retries itself, so wait for a pause in the same burst of reads. */
++    now = capture_millis();
++    if (now >= deadline) suspended_until = now + CAPTURE_IDLE_MS;
 +    close( fd );
 +    fd = -1;
 +done:
@@ -936,7 +992,7 @@ index 000000000000..0d2cc3e378f6
 +    return TRUE;
 +}
 diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
-index d79d000fbdc1..a4b6c2aedb7e 100644
+index d79d000fbdc1..f454914a349f 100644
 --- a/dlls/winex11.drv/init.c
 +++ b/dlls/winex11.drv/init.c
 @@ -228,15 +228,31 @@ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
@@ -1026,7 +1082,7 @@ index d79d000fbdc1..a4b6c2aedb7e 100644
      client_surface_update_offscreen( hwnd, surface );
  }
  
-@@ -382,27 +410,41 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+@@ -382,27 +410,42 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
  {
      struct x11drv_client_surface *surface = impl_from_client_surface( client );
      HWND hwnd = client->hwnd, toplevel = client->toplevel;
@@ -1041,7 +1097,7 @@ index d79d000fbdc1..a4b6c2aedb7e 100644
 +    if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
 +    {
 +        if (!get_window_visual( window, &visual )) return;
-+        surface->notify_frame = visual.depth == 32 && X11DRV_get_wm_window( toplevel ) != window;
++        surface->dst_argb = visual.depth == 32;
 +        set_dc_drawable( surface->hdc_dst, window, &visual, &rect_dst, TRUE );
 +    }
  
@@ -1058,12 +1114,14 @@ index d79d000fbdc1..a4b6c2aedb7e 100644
 -        set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
      NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
  
-     NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
+-    NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
 -                     surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
-+                     surface->hdc_src, 0, 0, surface->changes.width, surface->changes.height, SRCCOPY, 0 );
-+    /* The renderer can be in another process. Queue the notification on the
-+     * blitting connection so the frame owner never samples the preceding image. */
-+    if (surface->notify_frame)
++    /* Activation can put the same drawable in a frame without changing its
++     * geometry. Resolve ownership on each ARGB present, then notify the owner
++     * on the blitting connection so it cannot sample the preceding image. */
++    if (NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
++                         surface->hdc_src, 0, 0, surface->changes.width, surface->changes.height, SRCCOPY, 0 ) &&
++        surface->dst_argb && X11DRV_get_wm_window( toplevel ) != window)
 +    {
 +        XEvent event = {.xclient = {.type = ClientMessage, .window = window, .format = 32,
 +                                    .message_type = x11drv_atom(_WINE_FRAME_PRESENT),
@@ -1074,7 +1132,7 @@ index d79d000fbdc1..a4b6c2aedb7e 100644
      XFlush( gdi_display );
  
      if (region) NtGdiDeleteObjectApp( region );
-@@ -443,6 +485,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
+@@ -443,6 +486,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
  
      if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
      surface->colormap = colormap;
@@ -1082,7 +1140,7 @@ index d79d000fbdc1..a4b6c2aedb7e 100644
      rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
      if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
  
-@@ -623,11 +666,14 @@ static const struct user_driver_funcs x11drv_funcs =
+@@ -623,11 +667,14 @@ static const struct user_driver_funcs x11drv_funcs =
      .pVkKeyScanEx = X11DRV_VkKeyScanEx,
      .pNotifyIMEStatus = X11DRV_NotifyIMEStatus,
      .pSetIMECompositionRect = X11DRV_SetIMECompositionRect,
@@ -1111,7 +1169,7 @@ index 697bd5a6b2ae..7bdea30c6306 100644
      TRACE( "new Pbuffer drawable as %p (%lx)\n", gl, gl->drawable );
      *drawable = &gl->base;
 diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
-index 18d2dffb80f2..708ec0bcf107 100644
+index 18d2dffb80f2..29c9e0246956 100644
 --- a/dlls/winex11.drv/xrender.c
 +++ b/dlls/winex11.drv/xrender.c
 @@ -49,6 +49,9 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -1140,7 +1198,7 @@ index 18d2dffb80f2..708ec0bcf107 100644
  
  #define MS_MAKE_TAG( _x1, _x2, _x3, _x4 ) \
            ( ( (ULONG)_x4 << 24 ) |     \
-@@ -380,6 +385,153 @@ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
+@@ -380,6 +385,161 @@ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
      return &xrender_funcs;
  }
  
@@ -1226,7 +1284,7 @@ index 18d2dffb80f2..708ec0bcf107 100644
 +{
 +    RECT area = {0, 0, title->caption_size.cx, title->caption_size.cy};
 +    XRenderPictFormat *body_format, *title_format;
-+    Picture body, pixels, dst, mask;
++    Picture body, pixels, buffer, dst, mask;
 +    int x, y, w, h;
 +
 +    if (!title->caption_pixels || !title->whole_window || !owner->whole_window) return;
@@ -1239,13 +1297,18 @@ index 18d2dffb80f2..708ec0bcf107 100644
 +    h = area.bottom - y;
 +    body = pXRenderCreatePicture( gdi_display, owner->whole_window, body_format, 0, NULL );
 +    pixels = pXRenderCreatePicture( gdi_display, title->caption_pixels, title_format, 0, NULL );
++    buffer = pXRenderCreatePicture( gdi_display, title->caption_buffer, title_format, 0, NULL );
 +    dst = pXRenderCreatePicture( gdi_display, title->whole_window, title_format, 0, NULL );
-+    pXRenderComposite( gdi_display, PictOpSrc, body, None, dst, x, y, 0, 0, x, y, w, h );
++    /* The compositor may consume the first damage event immediately. Publish
++     * only the finished image, never the intermediate background. */
++    pXRenderComposite( gdi_display, PictOpSrc, body, None, buffer, x, y, 0, 0, x, y, w, h );
 +    pthread_mutex_lock( &xrender_mutex );
 +    mask = get_mask_pict( title->layered_alpha * 257 );
-+    pXRenderComposite( gdi_display, PictOpOver, pixels, mask, dst, x, y, 0, 0, x, y, w, h );
++    pXRenderComposite( gdi_display, PictOpOver, pixels, mask, buffer, x, y, 0, 0, x, y, w, h );
 +    pthread_mutex_unlock( &xrender_mutex );
++    pXRenderComposite( gdi_display, PictOpSrc, buffer, None, dst, x, y, 0, 0, x, y, w, h );
 +    pXRenderFreePicture( gdi_display, dst );
++    pXRenderFreePicture( gdi_display, buffer );
 +    pXRenderFreePicture( gdi_display, pixels );
 +    pXRenderFreePicture( gdi_display, body );
 +}
@@ -1260,23 +1323,26 @@ index 18d2dffb80f2..708ec0bcf107 100644
 +    BOOL handled = FALSE;
 +
 +    if (!xrender_error_base || !(title = get_win_data( hwnd ))) return FALSE;
-+    if (title->whole_window == window && title->frame_caption && (owner = get_win_data( title->frame_owner )))
++    if (title->whole_window == window && title->frame_role == FRAME_CAPTION)
 +    {
 +        OffsetRect( &area, rect->left, rect->top );
 +        if (!title->caption_pixels || title->caption_size.cx != image->width || title->caption_size.cy != image->height)
 +        {
-+            if (title->caption_pixels) XFreePixmap( gdi_display, title->caption_pixels );
++            free_caption_pixmaps( title );
 +            title->caption_size = (SIZE){image->width, image->height};
 +            title->caption_pixels = XCreatePixmap( gdi_display, window, image->width, image->height, image->depth );
++            title->caption_buffer = XCreatePixmap( gdi_display, window, image->width, image->height, image->depth );
 +            area = *rect;
 +        }
 +        XPutImage( gdi_display, title->caption_pixels, gc, image, area.left - rect->left, area.top - rect->top,
 +                   area.left, area.top, area.right - area.left, area.bottom - area.top );
 +        title->layered_alpha = surface->alpha_bits >> 24;
-+        owner->caption_hwnd = hwnd;
-+        draw_caption( owner, title, &area );
-+        release_win_data( owner );
-+        handled = TRUE;
++        if (is_frame_caption( title ) && (owner = get_win_data( title->frame_owner )))
++        {
++            draw_caption( owner, title, &area );
++            release_win_data( owner );
++            handled = TRUE;
++        }
 +    }
 +    release_win_data( title );
 +    return handled;
@@ -1294,7 +1360,7 @@ index 18d2dffb80f2..708ec0bcf107 100644
  /* Helper function to convert from a color packed in a 32-bit integer to a XRenderColor */
  static void get_xrender_color( struct xrender_physdev *physdev, COLORREF src_color, XRenderColor *dst_color )
  {
-@@ -989,6 +1141,7 @@ static INT xrenderdrv_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID
+@@ -989,6 +1149,7 @@ static INT xrenderdrv_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID
                  enum wxr_format format = physdev->format;
                  unsigned int i;
  
@@ -1302,7 +1368,7 @@ index 18d2dffb80f2..708ec0bcf107 100644
                  if (set->visual.visual)
                  {
                      for (i = 0; i < WXR_NB_FORMATS; ++i)
-@@ -1671,7 +1824,9 @@ static void xrender_stretch_blit( struct xrender_physdev *physdev_src, struct xr
+@@ -1671,7 +1832,9 @@ static void xrender_stretch_blit( struct xrender_physdev *physdev_src, struct xr
      }
      else /* color -> color (can be at different depths) or mono -> mono */
      {
@@ -1313,7 +1379,7 @@ index 18d2dffb80f2..708ec0bcf107 100644
              mask_pict = get_no_alpha_mask();
  
          xrender_blit( PictOpSrc, src_pict, mask_pict, dst_pict,
-@@ -2258,6 +2413,21 @@ static const struct gdi_dc_funcs xrender_funcs =
+@@ -2258,6 +2421,21 @@ static const struct gdi_dc_funcs xrender_funcs =
  
  #else /* SONAME_LIBXRENDER */
  

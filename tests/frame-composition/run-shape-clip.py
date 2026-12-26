@@ -13,6 +13,7 @@ import threading
 import time
 
 from isolated import desktop
+from native_input import Rectangle, input_region, shape, x
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
@@ -38,13 +39,11 @@ if not args.fixture:
 report = {'host_desktop_used': False, 'account_data_used': False, 'phases': [],
           'driver_sha256': hashlib.sha256((runtime / 'lib/wine/x86_64-unix/winex11.so').read_bytes()).hexdigest(),
           'fixture_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(), 'existing_niri': args.existing_niri}
-x = C.CDLL('libX11.so.6')
-x.XOpenDisplay.argtypes = [C.c_char_p]
-x.XOpenDisplay.restype = C.c_void_p
-x.XCloseDisplay.argtypes = [C.c_void_p]
 x.XSelectInput.argtypes = [C.c_void_p, C.c_ulong, C.c_long]
 x.XCheckTypedWindowEvent.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p]
 x.XSync.argtypes = [C.c_void_p, C.c_int]
+x.XGetGeometry.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_int),
+                           C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint)]
 x.XGetImage.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_ulong, C.c_int]
 x.XGetImage.restype = C.c_void_p
 x.XGetPixel.argtypes = [C.c_void_p, C.c_int, C.c_int]
@@ -54,9 +53,38 @@ x.XTranslateCoordinates.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C
                                     C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_ulong)]
 
 
+def event_counter(display, window, event_type, matches=None):
+    def count():
+        event = (C.c_long * 24)()
+        x.XSync(display, False)
+        total = 0
+        while x.XCheckTypedWindowEvent(display, window, event_type, event):
+            if matches is None or matches(event):
+                total += 1
+        return total
+
+    return count
+
+
+def watch_shape(display, window):
+    shape.XShapeQueryExtension.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
+    shape.XShapeSelectInput.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong]
+    base, error = C.c_int(), C.c_int()
+    assert shape.XShapeQueryExtension(display, C.byref(base), C.byref(error))
+    shape.XShapeSelectInput(display, window, 1)  # ShapeNotifyMask
+    x.XSync(display, False)
+    return event_counter(display, window, base.value)
+
+
+class DamageNotify(C.Structure):
+    _fields_ = [('type', C.c_int), ('serial', C.c_ulong), ('send_event', C.c_int), ('display', C.c_void_p),
+                ('drawable', C.c_ulong), ('damage', C.c_ulong), ('level', C.c_int), ('more', C.c_int),
+                ('timestamp', C.c_ulong), ('area', Rectangle), ('geometry', Rectangle)]
+
+
 @contextmanager
-def watch_damage(display, window):
-    """Compare raw X11 drawing operations for uploads with identical shape and size."""
+def watch_damage(display, window, point=None):
+    """Count raw drawing operations on the whole drawable or at one unchanged pixel."""
     damage = C.CDLL('libXdamage.so.1')
     damage.XDamageQueryExtension.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
     damage.XDamageCreate.argtypes = [C.c_void_p, C.c_ulong, C.c_int]
@@ -66,14 +94,11 @@ def watch_damage(display, window):
     assert damage.XDamageQueryExtension(display, C.byref(base), C.byref(error))
     handle = damage.XDamageCreate(display, window, 0)  # XDamageReportRawRectangles
 
-    def count():
-        event = (C.c_long * 24)()
-        x.XSync(display, False)
-        total = 0
-        while x.XCheckTypedWindowEvent(display, window, base.value, event):
-            total += 1
-        return total
+    def covers_point(event):
+        area = DamageNotify.from_buffer(event).area
+        return area.x <= point[0] < area.x + area.width and area.y <= point[1] < area.y + area.height
 
+    count = event_counter(display, window, base.value, covers_point if point else None)
     count()  # Discard the initial report for the existing drawable.
     try:
         yield count
@@ -118,10 +143,31 @@ with context as env:
         x.XDestroyImage(image)
         return value
 
+    def size(window):
+        root, left, top = C.c_ulong(), C.c_int(), C.c_int()
+        width, height, border, depth = C.c_uint(), C.c_uint(), C.c_uint(), C.c_uint()
+        assert x.XGetGeometry(display, window, C.byref(root), C.byref(left), C.byref(top), C.byref(width),
+                              C.byref(height), C.byref(border), C.byref(depth))
+        return [width.value, height.value]
+
     def origin(window, frame):
         left, top, child = C.c_int(), C.c_int(), C.c_ulong()
         assert x.XTranslateCoordinates(display, window, frame, 0, 0, C.byref(left), C.byref(top), C.byref(child))
         return [left.value, top.value]
+
+    def bounding_region(window):
+        count, ordering = C.c_int(), C.c_int()
+        rects = shape.XShapeGetRectangles(display, window, 0, C.byref(count), C.byref(ordering))
+        try:
+            return [[r.x, r.y, r.width, r.height] for r in rects[:count.value]] if count.value else []
+        finally:
+            x.XFree(rects)
+
+    def child_at(frame, left, top):
+        # Query the topmost mapped child at a frame-local point without moving the pointer.
+        dx, dy, child = C.c_int(), C.c_int(), C.c_ulong()
+        assert x.XTranslateCoordinates(display, frame, frame, left, top, C.byref(dx), C.byref(dy), C.byref(child))
+        return child.value
 
     with (qa / 'wine.log').open('w') as log:
         command = [str(runtime / 'bin/wine'), str(fixture), 'caption' if args.caption else 'shape']
@@ -136,12 +182,12 @@ with context as env:
 
         threading.Thread(target=read, daemon=True).start()
 
-        def advance(phase, layout=False):
+        def advance(phase, layout=False, expected_size=(320, 32)):
             app.stdin.write(phase + '\n')
             app.stdin.flush()
             state = messages.get(timeout=10)
             assert state.get('phase') == phase and state['overlay'] == ready['overlay'], state
-            assert state['size'] == [320, 32], state
+            assert tuple(state['size']) == expected_size, state
             if not layout:
                 assert state['frame'] == frame and state['offset'] == [0, 0], state
                 assert not x.XCheckTypedWindowEvent(display, frame, 22, event), 'unexpected ConfigureNotify'
@@ -162,11 +208,8 @@ with context as env:
 
         def check_owner_click(state):
             from screencast import recording
-            x.XDefaultRootWindow.argtypes = [C.c_void_p]
-            x.XDefaultRootWindow.restype = C.c_ulong
             left, top = origin(state['body'], x.XDefaultRootWindow(display))
             with recording(qa, env, 'owner-click', interactive=True) as capture:
-                x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
                 root, child = C.c_ulong(), C.c_ulong()
                 rx, ry, dx, dy, mask = [C.c_int() for _ in range(5)]
                 deadline = time.monotonic() + 3
@@ -212,37 +255,175 @@ with context as env:
                                          sample['buttons'] == [color, 0xffff0000, 0xffff0000, color] * 3)
                 report['phases'].append(sample)
 
+        def check_body_border():
+            for phase, border in [('body-initial', 4), ('body-remove', 0), ('body-shrink', 0), ('body-expand', 0),
+                                  ('body-restore', 4), ('body-unchanged', 4)]:
+                state = messages.get(timeout=20)
+                assert state.get('phase') == phase and state['frame'] != state['body'], state
+                offset = origin(state['body'], state['frame'])
+                extents = subprocess.check_output(['xprop', '-id', str(state['frame']), '_GTK_FRAME_EXTENTS'],
+                                                  env=env, text=True)
+                margins = [int(n) for n in extents.partition('=')[2].split(',')]
+                body_size, frame_size = size(state['body']), size(state['frame'])
+                passed = (state['unchanged'] and offset == [border] * 2 and margins == [border] * 4 and
+                          body_size == [320, 240] and frame_size == [length + 2 * border for length in body_size])
+                if phase == 'body-initial':
+                    frame_id = state['frame']
+                    count = watch_shape(display, frame_id)
+                else:
+                    state['frame_updates'] = count()
+                    passed = passed and state['frame'] == frame_id and bool(state['frame_updates']) == (
+                        phase != 'body-unchanged')
+                if not border:
+                    position = origin(frame_id, x.XDefaultRootWindow(display))
+                    if phase == 'body-remove':
+                        initial_position = position
+                    expected = [[0, 0, 160 if phase == 'body-shrink' else 320, 240]]
+                    state.update(position=position, bounding=bounding_region(state['body']),
+                                 frame_input=input_region(env, frame_id))
+                    passed = (passed and position == initial_position and
+                              state['bounding'] == state['frame_input'] == expected)
+                report['phases'].append(dict(state, offset=offset, margins=margins, body_size=body_size,
+                                             frame_size=frame_size, passed=bool(passed)))
+                app.stdin.write('next\n')
+                app.stdin.flush()
+
+        def check_borderless_caption():
+            # No resize strip and no geometry change can hide stale title or frame input.
+            advance('opaque', layout=True)
+            for phase, width in [('borderless', 320), ('shrink', 160), ('repaint', 160), ('rectangular', 320)]:
+                state = advance(phase, layout=True)
+                position = origin(frame, x.XDefaultRootWindow(display))
+                if phase == 'borderless':
+                    initial = position
+                bounds = bounding_region(state['body'])
+                region = input_region(env, frame)
+                # Left title strip and rightmost button both remain in the uploaded bitmap.
+                colors = [pixel(frame, px, 12) for px in (10, 315)]
+                hits = [child_at(frame, px, 12) == state['overlay'] for px in (10, 315)]
+                aligned = origin(state['body'], frame) == origin(state['overlay'], frame) == state['offset'] == [0, 0]
+                passed = (state['frame'] == state['owner_frame'] == frame and state['hit'] and aligned and
+                          position == initial and size(frame) == size(state['body']) == [320, 240] and
+                          bounds == region == [[0, 0, width, 240]] and hits == [True, width == 320] and
+                          colors == [0xffff0000, 0xffff0000 if width == 320 else 0])
+                report['phases'].append(dict(phase='caption-' + phase, position=position, bounding=bounds,
+                                             frame_input=region, hits=hits, colors=colors, passed=bool(passed)))
+            advance('restore-border', layout=True)
+
+        def check_title_layout(phase, expected):
+            state = advance(phase, layout=True)
+            assert (state['frame'] != frame) == (phase == 'new-owner'), state
+            if phase == 'fullscreen':
+                props = subprocess.check_output(['xprop', '-id', str(state['frame']), '_NET_WM_STATE'],
+                                                env=env, text=True)
+                assert '_NET_WM_STATE_FULLSCREEN' in props, props
+            body = origin(state['body'], state['frame'])
+            title = origin(state['overlay'], state['frame'])
+            attached = state['owner_frame'] == state['frame']
+            passed = attached and body == title == expected and state['offset'] == [0, 0] and state['hit']
+            report['phases'].append(dict(phase=phase, body=body, title=title, attached=attached,
+                                         offset=state['offset'], hit=state['hit'], passed=bool(passed)))
+
+        def check_owner_shape(state, phase, clipped=False):
+            current = state['frame']
+            # Sample the left clip, an opaque pixel, a transparent hole and the faint right corner.
+            points = [(4, 4), (9, 14), (14, 16), (114, 16), (323, 4)]
+            colors = [pixel(current, *point) for point in points]
+            hits = [child_at(current, *point) == state['overlay'] for point in points]
+            empty = 0 in state['size']
+            bounds = bounding_region(state['overlay'])
+            blue, red = 0xff0000ff, 0xffff0000
+            expected = [blue if clipped else red] * 2 + [red, blue, 0xff0101ff]
+            passed = (state['owner_frame'] == current != frame and state['offset'] == [0, 0] and
+                      bool(state['hit']) == bool(bounds) == (not empty) and
+                      hits == ([False] * 5 if empty else [not clipped, not clipped, True, False, True]) and
+                      colors == ([blue] * 5 if empty else expected))
+            report['phases'].append(dict(phase=phase, size=state['size'], colors=colors, hits=hits,
+                                         bounding=bounds, passed=bool(passed)))
+
+        def check_title_restore():
+            # Zero width crosses the surface allocation boundary. No new bitmap accompanies either resize.
+            state = advance('empty-title', layout=True, expected_size=(0, 0))
+            check_owner_shape(state, 'empty-title')
+            check_owner_shape(advance('restore-title', layout=True), 'restore-title')
+
+            # Height alone preserves the backing size. The explicit title region must survive independently.
+            advance('opaque', layout=True)
+            check_owner_shape(advance('clip-title', layout=True), 'clip-title', clipped=True)
+            state = advance('flat-title', layout=True, expected_size=(320, 0))
+            check_owner_shape(state, 'flat-title')
+            check_owner_shape(advance('restore-title', layout=True), 'restore-clipped-title', clipped=True)
+            check_owner_shape(advance('unclip-title', layout=True), 'unclip-title')
+
+        def check_owner_changes():
+            # Reparent a clipped title without changing its original mask. Recolour the new body blue.
+            advance('body-only', layout=True)
+            advance('opaque', layout=True)
+            advance('rounded', layout=True)
+            check_title_layout('new-owner', [4, 4])
+            advance('tint', layout=True)
+            advance('body-only', layout=True)
+            state = advance('opaque', layout=True)
+            check_owner_shape(state, 'rounded-to-new-owner')
+            if not args.existing_niri:
+                check_owner_click(state)
+
+            # A detached title must recover both ends of the first row before any new upload.
+            advance('rounded', layout=True)
+            detached = advance('detach', layout=True)
+            raw = bounding_region(detached['overlay'])
+            corners = [any(y == 0 and left <= px < left + width for left, y, width, _ in raw) for px in (0, 319)]
+            passed = detached['owner_frame'] != detached['frame'] and all(corners)
+            report['phases'].append(dict(phase='detached-title', bounding=raw, passed=passed))
+            advance('rectangular', layout=True)
+            advance('reattach', layout=True)
+            state = advance('opaque', layout=True)
+            check_owner_shape(state, 'reattached-title')
+
         def check_caption():
             # Keep the title mapped and change only the body region in both directions.
             for phase, expected in [('rounded', [0, 0]), ('rectangular', [0xffff0000, 0xff01ff01])]:
-                advance(phase, layout=True)
-                corners = [pixel(frame, x, 4) for x in (4, 323)]
-                inside = [pixel(frame, x, 12) for x in (12, 42, 110)]
-                passed = corners == expected and inside == [0xffff0000, 0xff01ff01, 0xff00ff00]
-                report['phases'].append(dict(phase=phase, corners=corners, inside=inside, passed=passed))
+                state = advance(phase, layout=True)
+                corners = [pixel(frame, px, 4) for px in (4, 323)]
+                inside = [pixel(frame, px, 12) for px in (12, 42, 110)]
+                hits = [child_at(frame, px, 4) == state['overlay'] for px in (4, 323)]
+                passed = (corners == expected and inside == [0xffff0000, 0xff01ff01, 0xff00ff00] and
+                          hits == [phase == 'rectangular'] * 2 and state['hit'])
+                report['phases'].append(dict(phase=phase, corners=corners, inside=inside, hits=hits,
+                                             passed=bool(passed)))
 
             # The last source column (321) is outside the layout but maps to its last column (319).
-            advance('dirty-edge')
-            edge = [pixel(frame, x, 12) for x in (8, 319, 322, 323)]
-            below = pixel(frame, 323, 13)
+            shape_count = watch_shape(display, frame)
+            # New shape pixels may generate exposures. The distant left pixel must stay untouched.
+            with watch_damage(display, ready['overlay'], point=(4, 8)) as count:
+                advance('dirty-edge')
+                edge_updates = shape_count()
+                edge = [pixel(frame, x, 12) for x in (8, 319, 322, 323)]
+                below, distant = pixel(frame, 323, 13), count()
+                advance('opaque')
+                full = count()
             passed = edge == [0xffff0000, 0xffff0000, 0xff00ff00, 0xff0000ff] and below == 0xff00ff00
-            report['phases'].append(dict(phase='dirty-edge', edge=edge, below=below, passed=passed))
-            # Restore the original shape before comparing damage from two equal-sized updates.
-            advance('opaque')
+            report['phases'].append(dict(phase='dirty-edge', edge=edge, below=below, frame_updates=edge_updates,
+                                         distant=distant, full=full,
+                                         passed=passed and edge_updates > 0 and distant == 0 and full > 0))
             # A one-pixel update changes the constant alpha even outside the dirty rectangle.
             advance('fade')
             solid, mixed = pixel(frame, 8, 12), pixel(frame, 72, 12)
             report['phases'].append(dict(phase='fade', solid=solid, mixed=mixed,
                                          passed=(solid, mixed) == (0xff807f00, 0xff40bf00)))
             # The second upload changes both colour and alpha. It must not publish the old image first.
-            with watch_damage(display, ready['overlay']) as count:
+            # A single pixel must never be published as background and then as blended output.
+            with watch_damage(display, ready['overlay'], point=(10, 8)) as count:
+                shape_count()  # Drain the preceding alpha and mask changes.
                 advance('tint')
+                tint_updates = shape_count()
                 tinted, control = pixel(frame, 14, 12), count()
                 advance('opaque')
                 opaque, combined = pixel(frame, 14, 12), count()
-            passed = tinted == 0xff007f80 and opaque == 0xffff0000 and control == combined > 0
+            passed = tinted == 0xff007f80 and opaque == 0xffff0000 and control == combined == 1
             report['phases'].append(dict(phase='combined', tinted=tinted, opaque=opaque, control=control,
-                                         combined=combined, passed=passed))
+                                         combined=combined, frame_updates=tint_updates,
+                                         passed=passed and not tint_updates))
             advance('failed')
             unchanged = pixel(frame, 8, 12)
             advance('fade')
@@ -271,27 +452,19 @@ with context as env:
             report['phases'].append(dict(phase='small', error=state['error'], tip=tip, edge=edge,
                                          bottom=bottom, passed=passed))
             for phase, expected in [('remove-border', [0, 0]), ('restore-border', [4, 4]),
-                                    ('fullscreen', [0, 0]), ('restore', [4, 4]), ('new-owner', [4, 4])]:
-                state = advance(phase, layout=True)
-                assert (state['frame'] != frame) == (phase == 'new-owner'), state
-                if phase == 'fullscreen':
-                    props = subprocess.check_output(['xprop', '-id', str(state['frame']), '_NET_WM_STATE'],
-                                                    env=env, text=True)
-                    assert '_NET_WM_STATE_FULLSCREEN' in props, props
-                body = origin(state['body'], state['frame'])
-                title = origin(state['overlay'], state['frame'])
-                attached = state['owner_frame'] == state['frame']
-                passed = attached and body == title == expected and state['offset'] == [0, 0] and state['hit']
-                report['phases'].append(dict(phase=phase, body=body, title=title, attached=attached,
-                                             offset=state['offset'], hit=state['hit'], passed=bool(passed)))
-            if not args.existing_niri:
-                check_owner_click(state)
+                                    ('fullscreen', [0, 0]), ('restore', [4, 4])]:
+                check_title_layout(phase, expected)
+            check_borderless_caption()
+            check_owner_changes()
             state = advance('resize-callback', layout=True)
             attached = origin(state['body'], state['frame']) == origin(state['overlay'], state['frame'])
             report['phases'].append(dict(phase='resize-callback', offset=state['offset'], hit=state['hit'],
                                          passed=bool(attached and state['offset'] == [0, 0] and state['hit'])))
+            check_title_restore()
 
         try:
+            if not args.caption:
+                check_body_border()
             ready = messages.get(timeout=20)
             assert ready.get('phase') == 'ready', ready
             assert ready['frame'] != ready['body']

@@ -47,16 +47,16 @@ if [[ ! -f "$state/prefix/system.reg" ]]; then
   restored_registry=1
 fi
 read -r version revision < "$root/application-version"
-if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; then
+client=$(python3 "$root/prefix-state.py" --startup "$state/prefix" "$revision")
+if [[ "$client" == IDLE ]]; then
   # Repair the idle prefix before the first Wine registry command.
   python3 "$root/template/wecom-compat/scripts/prepare-startup.py" \
-    --prefix "$state/prefix" --prune-winebth --require-idle >>"$state/prefix/wecom-startup.log" 2>&1
+    --prefix "$state/prefix" --prune-devices --require-idle >>"$state/prefix/wecom-startup.log" 2>&1
   if (( restored_registry )); then
     WINEPREFIX="$state/prefix" WINESERVER="$root/wine/bin/wineserver" WINEDEBUG=-all \
       WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=' "$root/wine/bin/wine" wineboot --init 9>&-
     python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"
   fi
-  export WECOM_STARTUP_PREPARED=1
   python3 "$root/configure-prefix.py" "$root" "$state/prefix" --idle-checked --stage-settings
   marker="$state/prefix/.wecom-application"
   content="$(cat "$root/template/wecom-compat/configs/application.sha256")"
@@ -82,7 +82,10 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
     done
   fi
   python3 "$root/patch-wemail.py" --prefix "$state/prefix"
-  mv -fT -- "$state/prefix/.wecom-display-fonts.new" "$state/prefix/.wecom-display-fonts.json"
+  settings="$state/prefix/.wecom-display-fonts"
+  if [[ -f "$settings.new" ]]; then
+    mv -fT -- "$settings.new" "$settings.json"
+  fi
   if [[ ! -f "$marker" || "$current" != "$revision" ]]; then
     # A runtime-only upgrade reuses the application files but must still retire old adapters.
     rm -rf -- "$state/prefix/wecom-compat/scripts" "$state/prefix/wecom-compat/configs"
@@ -91,26 +94,12 @@ if python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"; 
     printf '%s\n' "$revision" > "$marker.new"
     mv -fT -- "$marker.new" "$marker"
   fi
-else
-  status=$?
-  if [[ "$status" != 124 ]]; then
-    exit "$status"
-  fi
-  if [[ "$(cat "$state/prefix/.wecom-application" 2>/dev/null || true)" != "$revision" ]]; then
-    printf '%s\n' '企业微信已更新安装包；请关闭正在运行的企业微信后重新打开。' >&2
-    exit 1
-  fi
-  if python3 "$root/prefix-state.py" --wecom-running "$state/prefix"; then
-    # The running client already has an Explorer desktop. Wait for WeCom's own
-    # second instance to finish forwarding this activation before returning.
-    export WECOM_REUSE_DESKTOP=1
-  else
-    status=$?
-    if [[ "$status" != 1 ]]; then
-      exit "$status"
-    fi
-  fi
+elif [[ "$client" == WECOM ]]; then
+  export WECOM_REUSE_DESKTOP=1
 fi
+# The desktop launcher already selected the locale and checked prefix state under setup.lock.
+# Only an idle prefix may be repaired, even if a different client still owns the desktop.
+export WECOM_STARTUP_PREPARED=1
 export WECOM_PREFIX="$state/prefix"
 export WECOM_LOG_DIR="$state/logs"
 if [[ "${WECOM_REUSE_DESKTOP:-0}" != 1 ]]; then

@@ -1,10 +1,12 @@
 # 变更日志
 
-## 5.0.13.8035-13（预发布候选版）
+## 5.0.13.8035-13（开发中）
 
-- 在聊天中右击图片并选择“保存至微盘”，存放位置、目录图标和按钮能完整显示。见 [#39](https://github.com/pujx233/wecom-linux/issues/39)。
-- 在 XFCE 下从面板恢复主窗口时，左右上角不再出现黑块。见 [#40](https://github.com/pujx233/wecom-linux/issues/40)。
-- 双击 DOCX、XLSX、PPTX 附件时，默认使用桌面上对应的应用打开，保留已有文件关联。见 [#37](https://github.com/pujx233/wecom-linux/issues/37)。
+- 双击聊天中的 DOCX、XLSX 和 PPTX 附件时，默认调用系统应用打开。升级时保留已有的自定义关联。见 [#37](https://github.com/pujx233/wecom-linux/issues/37)。
+- 修复将聊天图片保存至微盘时弹窗发白、标题栏内容没有随正文刷新的问题。见 [#39](https://github.com/pujx233/wecom-linux/issues/39)。
+- 修复主窗口上方两个圆角发黑的问题。正文可见范围变化后，标题栏的显示和点击范围随之更新。见 [#40](https://github.com/pujx233/wecom-linux/issues/40)。
+- 修复拖动期间取消窗口缩放后，原边缘仍会拦截点击的问题。
+- 重复启动时，若原客户端恰好退出，新进程会先清理上次退出遗留的锁，再启动企业微信。
 
 ## [5.0.13.8035-12](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-12)（2026-12-20，预发布）
 

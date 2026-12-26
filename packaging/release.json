@@ -5,6 +5,12 @@
   "status": "prerelease",
   "updated": "2026-12-26",
   "wecom_version": "5.0.13.8035",
+  "tray_icon": {
+    "version": "5.0.13.8035",
+    "frame": "64x64-cfc71b83",
+    "symbol": "FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg",
+    "symbol_sha256": "c8d3f8d30a3e3e61b60dd21f1941bed6986c74e78045546d0d90a8652cf94f8a"
+  },
   "installer_url": "https://dldir1.qq.com/wework/work_weixin/WeCom_5.0.13.8035.exe",
   "installer_sha256": "af4b1b25037045d4e329e934950a69fbf7bd139e7d08c9deea19a22e544e4195",
   "wine_version": "12.0-rc2",
@@ -12,15 +18,15 @@
   "upstream_adapter": "tbsangel/archlinux-wine-wecom-setup@f0ad4711049476bb2d87b40acaff53ca5ee58124",
   "wine_source_sha256": "68bddd845a17d1f182eaf4a8d707723249f114e6ec95ef65c3aaa018e31b1d62",
   "prelogin_archive_sha256": "94eb246b3562e8e2e1d672a2f9c1edc91a15034a37106b6a6d7faae8dddcae62",
-  "wine_patch_sha256": "939cc55c3016b55f22f48f30f100134fb0e3cfda655bbdfb1e1bcfc083559e16",
+  "wine_patch_sha256": "f35f8fbec99cb8c4639c7d6251c6054965dd7eec7e87271591631f0e2a6d4bcc",
   "source_bundle": {
     "filename": "wine-a2dbe4e6354dfa797077a08d9674ddd274530a98.tar.gz",
     "sha256": "68bddd845a17d1f182eaf4a8d707723249f114e6ec95ef65c3aaa018e31b1d62",
     "patch_filename": "wine-12.0-rc2-x11-popups.patch",
-    "patch_sha256": "939cc55c3016b55f22f48f30f100134fb0e3cfda655bbdfb1e1bcfc083559e16",
+    "patch_sha256": "f35f8fbec99cb8c4639c7d6251c6054965dd7eec7e87271591631f0e2a6d4bcc",
     "verified_files": 12505,
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "patched_tree": "9023fcac9b475f5a609a9dfbd097e82cd0594248"
+    "patched_tree": "064cadc60af15732d5b16bf02d9516d948598b4f"
   },
   "xlib_source_bundle": {
     "filename": "libX11-wecom-source.tar.zst",
@@ -102,8 +108,8 @@
     "wineserver": "f17dc67adb2b0378a929a190d5984d21bce64e203c07bde973d51606cfdb3471",
     "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
     "ntdll-i386.dll": "8e6707705348d7387609042a7def2f405566bb341f996d586d5be66ad169f196",
-    "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "c9027ed309dca5f9eb3a98b54ba09e6030230c33566e7a7608e9b6d3ec83a219",
+    "win32u.so": "9e0130b4e5169d34e03c96103499eb8e56854d56f60f32c48cf3dc8cb49437f0",
+    "winex11.so": "fa018a3fb99fe181a09d4c13dc1acaa849e95a79c1ae06c03594e5178e4b82e8",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
     "imm32-i386.dll": "f13e70d201181d3aecdd54ec1ed3c8bda78d713875df7041b741b0103e1d0265",
     "imm32-x86_64.dll": "9428d998bfb9efc7d913b1b1803299e900e0fb199a11a06318fbe316ce654966",
@@ -117,12 +123,12 @@
     "ntoskrnl.exe-x86_64-windows": "522e892da5ac5c118f02be019f6910b961497c71c7fd2ea28ed97dc4e1b2325e",
     "cfgmgr32.dll-x86_64-windows": "71bb9d5f1adf4550b4b3ac9659878accb5d1448b6efda863cdce161043b77e36",
     "setupapi.dll-x86_64-windows": "96c064e15cf42efd71bea9eee90710622a3beedcb1be8f36e231fd69bbf4c4b1",
-    "wineboot.exe-x86_64-windows": "63f6f306760914a68f4b40a7b7cfb433dd4ebff89c95952c05b4335bad2ac12b",
+    "wineboot.exe-x86_64-windows": "6cc1b0655a483bc36f1923c0de1a24aaea33a593d2d8f7924fe6ca258468cb0b",
     "mountmgr.so": "437705816508feab5fbd1442bf10113c16bbcd077b470d48e97e1e22a3a2b95f",
     "winewayland.so": "b6ce372f295d1b1f82598a917e767a61a1ed519bceebd4e84ca31aa11db2dfd7",
-    "comdlg32-i386.dll": "81d2bead5d7ae1264e0fd0ab7d2bf9f3891a5667fae962c6e81d0f218651a467",
+    "comdlg32-i386.dll": "79ec566774b3f728db70ba522766e67cfbee12721c117f40c187daa4ee599c50",
     "shell32-i386.dll": "0952269d1e325edaf5a7de94ed8a07644efcd66fbabfd82bc96f9a5b7453cfe2",
-    "comdlg32-x86_64.dll": "66c161363e17a245a07e55b942495dce3369cf1175cc24c4fb232ae263ec82c5",
+    "comdlg32-x86_64.dll": "321f00b93978341034248fb18c49ec46ebcf59a07ffd8a29812ae773d7f4f7dd",
     "shell32-x86_64.dll": "8b02c7d055f3c3a2ad1de721b38a6f7096308dd69a26b4767e6a84f437f6b408",
     "comdlg32.so": "303f027f933642c75870170c6b10e5b8ca928d675a95663534e153309ec57aac",
     "explorer-i386.exe": "b4450e2351f75f3f9a4ffc6ca2c9996663c28491c4b64846925752a970f65392",
@@ -151,7 +157,7 @@
   "helpers_sha256": {
     "set-status-font.exe": "172a4b8cbeb86c544820677818a2b082e247be45f94681309a43e657b9120156"
   },
-  "wine_runtime_sha256": "2575f2d910b678a6a57afdff9fa3f977f54c08640f68abaa2196a42d69a4c152",
+  "wine_runtime_sha256": "72ab929710225b3a6120fb7cc0810a9f777cf0c616d38b9e92eab49c62d34fa2",
   "wine_build": {
     "source": "source_bundle",
     "architectures": [

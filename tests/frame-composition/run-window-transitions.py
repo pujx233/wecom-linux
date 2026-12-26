@@ -101,6 +101,31 @@ with desktop(qa, second_monitor='2560x1440' if case == 'placement' else None) as
                            env=env, check=True, timeout=30)
         subprocess.run([env['WINESERVER'], '-w'], env=env, check=True, timeout=30)
         run('scale', env)
+    elif case == 'capture-deadline':
+        # Exercise the production deadline and framing without accessing the user's portal.
+        helper = qa / 'partial.py'
+        helper.write_text(r"""import socket, struct, time
+from pathlib import Path
+calls = Path(__file__).with_suffix('.calls')
+with socket.socket(fileno=0) as sock:
+    first = not calls.exists()
+    with calls.open('a') as log:
+        print('partial' if first else 'full', file=log)
+    if first:
+        assert len(sock.recv(16, socket.MSG_WAITALL)) == 16
+        time.sleep(12)
+        sock.sendall(b'\x01\x33\x22')
+        time.sleep(10)
+        sock.sendall(b'\x11\x00')
+        sock.settimeout(34)
+        assert sock.recv(1) == b''
+    else:
+        for _ in range(2):
+            x, y, width, height = struct.unpack('=iiii', sock.recv(16, socket.MSG_WAITALL))
+            sock.sendall(b'\x01' + b'\x33\x22\x11\x00' * (width * height))
+""")
+        run(case, env | {'WINE_X11_SCREENCAST': str(helper)})
+        assert helper.with_suffix('.calls').read_text().splitlines() == ['partial', 'full']
     elif case == 'capture':
         # Reproduce EOF before exit, without opening a portal on the host.
         helper = qa / 'helper.py'

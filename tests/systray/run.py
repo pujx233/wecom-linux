@@ -256,6 +256,41 @@ def standalone_menu(bits, app, response):
     bus_name(bus, 'org.kde.StatusNotifierWatcher', acquire=True)
 
 
+def embedded_clicks(bits, app, response):
+    def command(name):
+        app.stdin.write((name + '\n').encode())
+        event = response()
+        assert event['stage'] == name and event['ok'], event
+
+    def callbacks(name, expected):
+        messages = [(icon, button + offset, x, 18) for icon, button, x in expected for offset in (0, 1)]
+        actual = [response() for _ in messages]
+        check(f'{bits}/{name}', [(ev['wparam'], ev['lparam'], ev['x'], ev['y']) for ev in actual] == messages, actual)
+
+    command('add')
+    command('add-peer')
+    with subprocess.Popen([qa / 'panel'], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as host:
+        def send(key):
+            host.stdin.write(key)
+            assert host.stdout.read(1) == key, key
+
+        send(b'b')
+        callbacks('independent icons and ordered clicks without reply',
+                  [(72, 0x201, 208), (71, 0x204, 108), (71, 0x207, 108), (71, 0x204, 108)])
+        send(b'm')
+        callbacks('new socket position', [(71, 0x204, 308)])
+        send(b'd')
+        command('delete')
+        command('add')
+        # This second deadline is later than the deleted icon's. A stale callback
+        # to the same HWND and icon ID would be observed before this one.
+        send(b'r')
+        callbacks('deletion discards pending click', [(72, 0x204, 208)])
+        command('delete-peer')
+        command('delete')
+    assert host.returncode == 0
+
+
 @contextmanager
 def native_desktop():
     env = {k: v for k, v in os.environ.items() if not k.startswith(('WINE', 'WAYLAND', 'XDG_'))}
@@ -263,7 +298,10 @@ def native_desktop():
                       ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data')]:
         (qa / name).mkdir(mode=0o700)
         env[key] = str(qa / name)
+    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', Path(__file__).with_name('panel.c'),
+                    '-lX11', '-o', qa / 'panel'], check=True)
     env.update(XDG_SESSION_TYPE='x11', XMODIFIERS='@im=none', WINEPREFIX=str(qa / 'prefix'),
+               WINE_X11_GNOME_TRAY_DPI='96',
                WINESERVER=str(qa / 'wine/bin/wineserver'), WINEDEBUG='-all',
                WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=')
     with ExitStack() as stack:
@@ -381,7 +419,9 @@ with (native_desktop() if args.x11 else desktop(qa)) as env:
                         summary = None if actual is None else [actual[0], actual[1],
                             actual[2].hex() if len(actual[2]) <= 4 else hashlib.sha256(actual[2]).hexdigest()]
                         check(f'{bits}/{index}/{stage}: exact SNI pixels', actual == expected, summary)
-                    if not args.x11:
+                    if args.x11:
+                        embedded_clicks(bits, app, response)
+                    else:
                         standalone_menu(bits, app, response)
                 finally:
                     app.stdin.write(b'quit\n')

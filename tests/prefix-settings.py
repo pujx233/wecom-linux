@@ -26,6 +26,8 @@ qa.mkdir(parents=True, exist_ok=False)
 sys.path.insert(0, str(Path(__file__).with_name('frame-composition')))
 from isolated import desktop
 from screencast import recording
+sys.path.insert(0, str(files / 'template/wecom-compat/scripts'))
+from prefix_processes import State, prefix_state
 
 probe = qa / 'ui-environment.exe'
 probe32 = qa / 'ui-environment32.exe'
@@ -78,7 +80,6 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
     else:
         applied.pop('WECOM_DPI', None)
     stamp = prefix / '.wecom-display-fonts.json'
-    before = stamp.stat().st_mtime_ns if stamp.exists() else None
     runtime = (files / 'wine-runtime-id').read_text().strip()
     revision = (files / 'application-version').read_text().split()[1]
     with (qa / (label + '.log')).open('w') as log:
@@ -87,13 +88,8 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             assert process.poll() in (None, 0), (label, process.returncode)
-            # wait_idle() must finish before the inspection process enters this prefix. The preparatory
-            # DPI stamp can still contain valid runtime and font revisions while reg.exe is active.
-            settings = json.loads(stamp.read_text()) if stamp.exists() and stamp.stat().st_mtime_ns != before else {}
-            configured = ('pending_dpi' not in settings and settings.get('runtime') == runtime
-                          and settings.get('fonts'))
-            application = prefix / '.wecom-application'
-            if configured and application.exists() and application.read_text().strip() == revision:
+            # Starting the inspection process earlier can keep the prefix busy during registry setup.
+            if prefix_state(prefix) == State.WECOM:
                 main = [window for window in inspect(env) if window['class'] == 'WeChatLogin']
                 if main:
                     break
@@ -104,6 +100,8 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
         time.sleep(.3)
         capture(qa / (label + '.png'))
         settings = json.loads(stamp.read_text())
+        assert (prefix / '.wecom-application').read_text().strip() == revision
+        assert 'pending_dpi' not in settings and settings['runtime'] == runtime and settings['fonts'], settings
         assert settings['dpi'] == dpi, settings
         assert settings['locale'] == client_env(env)['LC_CTYPE'], settings
         automatic = override in (None, 'auto') and not settings['manual']

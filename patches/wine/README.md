@@ -65,4 +65,8 @@ python3 patches/wine/export-series.py \
   --output patches/wine/wine-12.0-rc2-x11-popups.patch --verify-source
 ```
 
+只有上游源码归档时，用 `--archive /absolute/wine-source.tar.gz` 替换 `--source /absolute/wine-source`，省略 `--verify-source`。脚本在临时目录中解包并按 `series.txt` 重放补丁。
+
+[打包脚本](../../packaging/package.py)核对归档指纹后，使用同一入口重放补丁。生成的源码树必须匹配构建清单，累计补丁必须与交付文件逐字节一致。复用已构建的运行库时也执行这两项检查。
+
 只调整补丁分组时，导出前后应得到相同的 Wine 源码。[构建清单](../../packaging/release.json)记录源码与运行库指纹，受测安装包的结果见[验证说明](../../docs/wine-validation.md)。

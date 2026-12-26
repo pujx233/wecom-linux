@@ -156,6 +156,7 @@ def registry_dword(text, key, name):
 
 def configure(root, prefix, idle_checked=False, stage_settings=False):
     from prefix_processes import State, prefix_state, wait_idle
+    from prefix_settings import read_settings
 
     wine = root / 'wine/bin/wine'
     server = root / 'wine/bin/wineserver'
@@ -167,7 +168,7 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
             return  # An already running client keeps its current configuration.
         idle.check_returncode()
     stamp = prefix / '.wecom-display-fonts.json'
-    previous = json.loads(stamp.read_text()) if stamp.exists() else {}
+    previous = read_settings(stamp)
     user_reg = (prefix / 'user.reg').read_text(encoding='utf-8', errors='replace')
     system_reg = (prefix / 'system.reg').read_text(encoding='utf-8', errors='replace')
     current = registry_dword(user_reg, r'Control Panel\Desktop', 'LogPixels') or None
@@ -264,10 +265,15 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
         finally:
             if wait_idle(prefix, server):
                 raise SystemExit('Wine prefix did not become idle after registry import.')
-    pending.write_text(json.dumps({'dpi': dpi, 'manual': manual, 'fonts': font_revision, 'locale': locale_name,
-                                  'runtime': runtime_revision}) + '\n')
-    if not stage_settings:
-        os.replace(pending, stamp)
+    completed = {'dpi': dpi, 'manual': manual, 'fonts': font_revision, 'locale': locale_name,
+                 'runtime': runtime_revision}
+    if previous != completed:
+        pending.write_text(json.dumps(completed) + '\n')
+        if not stage_settings:
+            os.replace(pending, stamp)
+    elif stage_settings:
+        # A previous attempt may have staged different settings before the application update failed.
+        pending.unlink(missing_ok=True)
     print(f'WeCom prefix: {dpi} DPI ({dpi_mode}), fonts {"updated" if update_fonts else "current"}')
 
 

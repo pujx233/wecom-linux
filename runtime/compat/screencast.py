@@ -32,7 +32,8 @@ REQUEST = 'org.freedesktop.portal.Request'
 SESSION = 'org.freedesktop.portal.Session'
 GEOMETRY = struct.Struct('=iiii')
 IDLE_SECONDS = 2
-# GNOME still composites its chooser over the desktop during the close animation.
+# Start can succeed while GNOME still composites the closing chooser. Count stream
+# setup against this observed interval, as the portal has no animation-done signal.
 CHOOSER_FADE_MS = 350
 
 
@@ -81,11 +82,11 @@ def frame_bytes(data, offset, stride, output, request):
 class Capture:
     def __init__(self, bus, client=None):
         self.client = client
-        self.waiting = None
         self.bus = bus
         self.session = self.subscription = self.pipeline = self.fd = None
         self.sample = self.sink = self.output = None
         self.revoked = False
+        self.present_after = 0
 
     def close_object(self, path, interface):
         try:
@@ -94,46 +95,52 @@ class Capture:
             if not error.matches(Gio.dbus_error_quark(), Gio.DBusError.UNKNOWN_METHOD):
                 print(f'{interface}.Close: {error}', file=sys.stderr)
 
+    def wait(self, ready):
+        # Wine owns the deadline for the whole read. Closing its socket cancels
+        # whichever portal or stream operation is currently waiting.
+        context = GLib.MainContext.default()
+        peer = None
+        if self.client:
+            peer = fd_source_new(self.client.fileno(), GLib.IO_HUP | GLib.IO_ERR)
+            peer.set_callback(lambda *_: GLib.SOURCE_REMOVE)
+            peer.attach(context)
+        try:
+            while True:
+                if peer and peer.is_destroyed():
+                    raise ConnectionError('Screen reader disconnected')
+                if self.revoked:
+                    raise RuntimeError('Screen stream revoked')
+                if ready():
+                    return
+                context.iteration(True)
+        finally:
+            if peer:
+                peer.destroy()
+
     def request(self, method, signature, *args, **options):
         # Subscribe before sending. A fast portal can emit Response before the method returns.
         options['handle_token'] = GLib.Variant('s', 'wecom_' + secrets.token_hex(12))
         params = GLib.Variant(signature, (*args, options))
-        loop = GLib.MainLoop()
         handle = None
         result = []
 
         def response(bus, sender, path, interface, signal, values):
             if path == handle:
                 result.append(values.unpack())
-                loop.quit()
 
         subscription = self.bus.signal_subscribe(PORTAL, REQUEST, 'Response', None, None, 0, response)
         try:
             reply = self.bus.call_sync(PORTAL, DESKTOP, CAST, method, params, GLib.VariantType('(o)'), 0, 4000)
             handle, = reply.unpack()
-            timer = GLib.timeout_source_new_seconds(30)
-            timer.set_callback(lambda *_: loop.quit())
-            timer.attach(None)
-            peer = None
-            if self.client:
-                peer = fd_source_new(self.client.fileno(), GLib.IO_HUP | GLib.IO_ERR)
-                peer.set_callback(lambda *_: loop.quit())
-                peer.attach(None)
-            self.waiting = loop
             try:
-                loop.run()
-            finally:
-                self.waiting = None
-                timer.destroy()
-                if peer:
-                    peer.destroy()
-            if not result:
+                self.wait(lambda: bool(result))
+            except (ConnectionError, RuntimeError):
                 self.close_object(handle, REQUEST)
-                raise TimeoutError(f'{method} interrupted')
+                raise
             code, fields = result[0]
             if code == 2:
                 raise RuntimeError(f'{method} failed')
-            if code or self.revoked:
+            if code:
                 raise PermissionError(f'{method} cancelled')
             return fields
         finally:
@@ -146,6 +153,8 @@ class Capture:
         self.subscription = self.bus.signal_subscribe(PORTAL, SESSION, 'Closed', self.session, None, 0, self.on_closed)
         self.request('SelectSources', '(oa{sv})', self.session, types=GLib.Variant('u', 1))
         streams = self.request('Start', '(osa{sv})', self.session, '')['streams']
+        if 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'):
+            self.present_after = GLib.get_monotonic_time() + CHOOSER_FADE_MS * 1000
         (node, properties), = streams
         self.output = monitor_rect(x11_monitors(), properties)
         _, _, width, height = self.output
@@ -172,27 +181,59 @@ class Capture:
     def on_closed(self, *_):
         self.revoked = True
         self.sample = None
-        if self.waiting:
-            self.waiting.quit()
+
+    def frame_ready(self):
+        failure = self.pipeline.get_bus().pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR)
+        if failure and failure.type == Gst.MessageType.ERROR:
+            raise RuntimeError(str(failure.parse_error()[0]))
+        if failure or self.revoked or self.sink.is_eos():
+            raise RuntimeError('No active screen stream')
+        latest = self.sink.try_pull_sample(0)
+        if latest is not None:
+            self.sample = latest
+        return self.sample is not None
+
+    def first_frame(self):
+        if self.present_after > GLib.get_monotonic_time():
+            fade = GLib.timeout_source_new(0)
+            fade.set_ready_time(self.present_after)
+            fade.set_callback(lambda *_: GLib.SOURCE_REMOVE)
+            fade.attach(None)
+            try:
+                self.wait(fade.is_destroyed)
+            finally:
+                fade.destroy()
+
+        # The streaming thread only wakes the context. Pull the latest sample and
+        # handle errors, revocation and disconnects on the same thread as D-Bus.
+        context = GLib.MainContext.default()
+
+        def new_sample(sink):
+            context.wakeup()
+            return Gst.FlowReturn.OK
+
+        bus = self.pipeline.get_bus()
+        messages = fd_source_new(bus.get_pollfd().fd, GLib.IO_IN)
+        messages.set_callback(lambda *_: GLib.SOURCE_CONTINUE)
+        messages.attach(context)
+        handler = self.sink.connect('new-sample', new_sample)
+        self.sink.set_property('emit-signals', True)
+        try:
+            self.wait(self.frame_ready)
+        finally:
+            self.sink.set_property('emit-signals', False)
+            self.sink.disconnect(handler)
+            messages.destroy()
 
     def send(self, client, request):
         if self.session is None:
             self.open()
         if self.sample is None:
-            self.sample = self.sink.try_pull_sample(5 * Gst.SECOND)
-            if self.sample and 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'):
-                GLib.usleep(CHOOSER_FADE_MS * 1000)
-        latest = self.sink.try_pull_sample(0)
-        if latest is not None:
-            self.sample = latest
+            self.first_frame()
         context = GLib.MainContext.default()
         while context.pending():
             context.iteration(False)
-        failure = self.pipeline.get_bus().pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR)
-        if failure and failure.type == Gst.MessageType.ERROR:
-            raise RuntimeError(str(failure.parse_error()[0]))
-        if failure or self.revoked or not self.sample or self.sink.is_eos():
-            raise RuntimeError('No active screen stream')
+        self.frame_ready()
         buf = self.sample.get_buffer()
         plane = GstVideo.buffer_get_video_meta(buf) or GstVideo.VideoInfo.new_from_caps(self.sample.get_caps())
         ok, mapping = buf.map(Gst.MapFlags.READ)

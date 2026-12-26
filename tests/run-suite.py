@@ -120,6 +120,8 @@ def main():
             env={'WECOM_QA_SCALE': '2'} if mode == 'scale' else {}, prepare=True, quick=True)
     add('ime-rime', 'ime-position/run-caret.py', ['--rime'], prepare=True, requires='rime')
     add('ime-caret', 'ime-position/run-caret.py', prepare=True, quick=True)
+    add('capture-deadline', 'frame-composition/run-window-transitions.py', ['capture-deadline'],
+        level='development', prepare=True)
     add('desktop-capture', 'desktop-capture.py', ['--files', files], quick=True)
     add('process-exit', 'process-exit.py', ['--runtime', wine, '--output', output / 'process-exit'], quick=True)
     add('initial-thread-dpi', 'run-initial-thread-dpi.py',
@@ -234,6 +236,9 @@ def main():
         case = 'maximized-remap-' + bits
         add(case, 'frame-composition/run-frame-remap.py',
             ['--runtime', wine, '--output', output / case, '--bits', bits, '--full-workarea'])
+    for mode in ('pending-move', 'pending-resize', 'create-after-move', 'drag-style'):
+        add('caption-' + mode, 'frame-composition/run-frame-move-race.py', ['--' + mode],
+            level='development', prepare=True)
     add('roles-32', 'frame-composition/run-frame-roles.py', ['--bits', '32'], prepare=True)
     for bits in ('32', '64'):
         add('roles-input-' + bits, 'frame-composition/run-frame-roles.py',

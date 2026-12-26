@@ -17,7 +17,8 @@ MODES = (
     "view-close", "view-close-notimpl", "view-reuse", "cancel", "folder", "veto",
     "folder-veto", "folder-redirect", "save", "save-filter", "save-filter-no-default",
     "save-veto", "save-readonly", "save-unsupported", "save-shell-navigation", "close",
-    "slow-close", "custom", "reuse", "reuse-custom", "reuse-setfolder", "early-response",
+    "slow-close", "type-close", "folder-changing-close", "overwrite-close", "custom",
+    "reuse", "reuse-custom", "reuse-setfolder", "early-response",
     "provider-exit-before-reply", "quit", "invalid-uri", "invalid-response", "invalid-filter",
     "missing-file", "provider-exit", "spoof", "unavailable", "manager-dir", "manager-one",
     "manager-two", "manager-explorer", "manager-fallback", *(f"document-{ext}" for ext in DOCUMENTS),
@@ -100,8 +101,9 @@ for bits, compiler in ((32, "i686-w64-mingw32-gcc"), (64, "x86_64-w64-mingw32-gc
     )
 files = root / "中文目录"
 files.mkdir(exist_ok=True)
-for ext in DOCUMENTS:
-    (files / f"示例 01.{ext}").write_text("QA only\n")
+documents = {f"document-{ext}": files / f"示例 01.{ext}" for ext in DOCUMENTS}
+for path in documents.values():
+    path.write_text("QA only\n")
 a = files / "文件 空格'引号$().txt"
 b = files / "第二个.LOG"
 a.write_text("QA only\n")
@@ -202,7 +204,7 @@ def method(conn, sender, path, iface, method, args, invocation):
         code = 0
         selected = (
             [late_file]
-            if (mode == "view-late" or mode == "folder-veto" and state["requests"] == 1
+            if (mode in ("view-late", "folder-changing-close") or mode == "folder-veto" and state["requests"] == 1
                 or mode == "folder-redirect" and state["requests"] == 2)
             else [files]
             if mode == "folder"
@@ -211,7 +213,8 @@ def method(conn, sender, path, iface, method, args, invocation):
             else [files / "新报告"]
             if mode in ("save", "save-filter", "save-filter-no-default", "save-veto")
             else [a]
-            if mode in ("veto", "reuse", "reuse-custom", "reuse-setfolder", "folder-veto", "folder-redirect")
+            if mode in ("veto", "reuse", "reuse-custom", "reuse-setfolder", "folder-veto", "folder-redirect",
+                        "overwrite-close")
             else [a, b]
         )
         uris = [p.as_uri() for p in selected]
@@ -298,15 +301,16 @@ for bits in (32, 64):
                     if mode in ("manager-one", "manager-explorer")
                     else actual == [a.as_uri(), b.as_uri()]
                 ), actual
-            if mode in ("manager-dir", "manager-fallback") or mode.startswith("document-"):
+            if mode in ("manager-dir", "manager-fallback") or mode in documents:
                 deadline = time.monotonic() + 5
                 while len(open_log.read_text().splitlines()) == open_before and time.monotonic() < deadline:
                     time.sleep(0.02)
                 assert len(open_log.read_text().splitlines()) == open_before + 1, (bits, mode)
-                expected = str(files)
-                if mode.startswith("document-"):
-                    expected = (files / ("示例 01." + mode.removeprefix("document-"))).as_uri()
-                assert json.loads(open_log.read_text().splitlines()[-1]) == [expected]
+                expected = documents[mode].as_uri() if mode in documents else str(files)
+                result["xdg_open_args"] = json.loads(open_log.read_text().splitlines()[-1])
+                assert result["xdg_open_args"] == [expected], (bits, mode, result)
+                if mode in documents:
+                    assert len(manager_calls) == manager_before and len(calls) == before, (bits, mode)
         else:
             assert result["owner_enabled"] and result["callbacks_valid"], result
             assert not result["stale_result"], result
@@ -327,6 +331,10 @@ for bits in (32, 64):
             elif mode == "view-reuse":
                 assert result["hr"] == 0 and result["paths"] and result["view_acquired"], result
                 assert result["accepted"] == 1 and len(calls) - before == 1, result
+            elif mode in ("type-close", "folder-changing-close", "overwrite-close"):
+                assert result["hr"] == 0x80004004 and len(calls) - before == 1, result
+                assert result["type_changed"] == 2 and result["folder_changed"] == 1, result
+                assert not result["selection_changed"] and not result["accepted"], result
             elif mode in ("close", "slow-close", "custom", "reuse-custom", "unavailable", "save-unsupported"):
                 assert result["hr"] == 0x80004004 and result["ticks"] >= 10, result
             elif mode in ("cancel", "reuse", "reuse-setfolder", "quit"):
@@ -383,6 +391,7 @@ for bits in (32, 64):
             "calls": calls,
             "close_calls": close_calls,
             "manager_calls": manager_calls,
+            "wine_inf_sha256": hashlib.sha256((runtime / "share/wine/wine.inf").read_bytes()).hexdigest(),
             "runtime_components": {
                 str(p.relative_to(runtime)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for arch in ("i386-windows", "x86_64-windows")

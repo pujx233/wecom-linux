@@ -43,16 +43,8 @@ os.environ['WECOM_QA_ROOT'] = str(qa)
 runtime = args.runtime.resolve()
 args.core = (args.core or runtime / 'lib/wine/x86_64-unix/win32u.so').resolve()
 args.driver = (args.driver or runtime / 'lib/wine/x86_64-unix/winex11.so').resolve()
-header = (args.source / 'include/ntuser.h').read_text()
-internal = header.split('enum wine_internal_message')[1].split('};')[0]
-# Private messages follow the selected Wine tree. Reject explicit renumbering inside the sequence.
-before, marker, _ = internal.partition('WM_WINE_IME_UPDATE')
-assert marker and before.count('=') == 1 and 'WM_WINE_DESTROYWINDOW = 0x80000000' in before
-ime_update = 0x80000000 + before.count('WM_WINE_')
-fixture = (ROOT / 'ime-position/ime-update.h').read_text()
-assert f'#define WM_IME_UPDATE_TEST {ime_update:#x}u' in fixture, 'Update the fixture message code'
-assert 'NtUserImeDriverCall       = 0x0305' in header
-assert 'WINE_IME_TO_ASCII_EX,\n    WINE_IME_POST_UPDATE' in header
+subprocess.run(['gcc', '-fsyntax-only', '-D__WINESRC__', '-I', args.source / 'include',
+                ROOT / 'ime-position/ime-abi.c'], check=True)
 overlay = qa / 'wine'
 (overlay / 'lib/wine/x86_64-unix').mkdir(parents=True)
 link_runtime_libraries(runtime, overlay)
@@ -112,9 +104,14 @@ try:
                        stderr=log, check=True, timeout=10)
         subprocess.run([str(overlay / 'bin/wineserver'), '-k'], env=env, check=True, timeout=10)
         subprocess.run([str(overlay / 'bin/wineserver'), '-w'], env=env, check=True, timeout=10)
+        # Wine setup and IBus startup run independently. Wait for IBus to own
+        # its name on the private session bus before opening its own socket.
+        subprocess.run(['gdbus', 'wait', '--session', '--timeout=10', 'org.freedesktop.IBus'],
+                       env=env, stdout=buslog, stderr=buslog, check=True, timeout=12)
         monitor = subprocess.Popen(['dbus-monitor', '--address', env['IBUS_ADDRESS'],
             "type='method_call',interface='org.freedesktop.IBus.InputContext',member='SetCursorLocation'"],
             env=env, stdout=subprocess.PIPE, stderr=buslog, text=True, bufsize=1)
+        cursor_seen = threading.Event()
         def read_bus():
             values = None
             for line in monitor.stdout:
@@ -123,6 +120,7 @@ try:
                     values.append(int(line.split()[1]))
                     if len(values) == 4:
                         report['cursor_locations'].append(values)
+                        cursor_seen.set()
                         values = None
         threading.Thread(target=read_bus, daemon=True).start()
         app = subprocess.Popen([str(overlay / 'bin/wine'), str(qa / ('ime-process' + args.parent_bits + '.exe')),
@@ -254,8 +252,8 @@ try:
             wait_for(lambda v: v.get('comp') == [] and v.get('child') == 1)
             wait_for(lambda v: v['event'] == 'end' and v['child'] == 1)
             command('end')
-            deadline = time.monotonic() + 3
-            while not report['cursor_locations'] and time.monotonic() < deadline: time.sleep(.02)
+            cursor_seen.wait(timeout=3)
+            assert monitor.poll() is None, f'IBus monitor exited with {monitor.returncode}, see ibus.log'
             assert ready['physical'] in [v[:2] for v in report['cursor_locations']], report['cursor_locations']
             assert not any(v.get('child') == 0 and v['event'] == 'composition' for v in report['events'])
             report['composition_and_position_passed'] = True

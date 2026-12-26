@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "ime-update.h"
 
 static _Thread_local Display *probe_display;
 static _Thread_local XEvent probe_event;
@@ -64,9 +65,9 @@ Bool XFilterEvent(XEvent *event, Window window)
             probe_event.xkey.time = 10;
             probe_armed = 1;
         }
-        /* WINE_IME_POST_UPDATE=1, NtUserImeDriverCall=0x0305. */
-        if (call && operation <= 4) call((void *)(uintptr_t)(uint32_t)event->xkey.root, 1, 1,
-                                         (intptr_t)strings, NULL, 0x0305, 0);
+        if (call && operation <= 4)
+            call((void *)(uintptr_t)(uint32_t)event->xkey.root, IME_POST_UPDATE_TEST, 1,
+                 (intptr_t)strings, NULL, IME_DRIVER_CALL_TEST, 0);
         if (module) dlclose(module);
         return True;
     }

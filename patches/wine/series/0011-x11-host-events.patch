@@ -1,5 +1,5 @@
 diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
-index bac8b4a4b2f4..bb23aa4e5530 100644
+index bac8b4a4b2f4..c5d47eae349b 100644
 --- a/dlls/winex11.drv/event.c
 +++ b/dlls/winex11.drv/event.c
 @@ -37,9 +37,11 @@
@@ -176,10 +176,22 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      }
      else flags &= ~RDW_ALLCHILDREN;
  
-@@ -900,6 +937,21 @@ static BOOL X11DRV_MapNotify( HWND hwnd, XEvent *event )
+@@ -900,6 +937,33 @@ static BOOL X11DRV_MapNotify( HWND hwnd, XEvent *event )
          data->reparenting = 0;
      }
  
++    if (data->preserved_background &&
++        event->xmap.window == (data->frame_window ? data->frame_window : data->whole_window))
++    {
++        XSetWindowBackgroundPixmap( data->display, data->whole_window, None );
++        data->preserved_background = FALSE;
++        if (data->caption_hwnd)
++        {
++            refresh_owned_caption( data, NULL );
++            XFlush( gdi_display );
++        }
++    }
++
 +    /* WM_STATE can precede the WM's initial stacking decision; synchronize after the frame is mapped. */
 +    if (data->managed && event->xmap.window == data->frame_window)
 +        NtUserPostMessage( hwnd, WM_X11DRV_SYNC_OWNED_STACK, 0, 0 );
@@ -198,7 +210,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      if (!data->managed && !data->embedded && data->desired_state.wm_state != WithdrawnState)
      {
          HWND hwndFocus = get_focus();
-@@ -974,9 +1026,11 @@ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
+@@ -974,9 +1038,11 @@ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
      struct x11drv_win_data *data;
      RECT rect;
      POINT pos = {event->x, event->y};
@@ -210,7 +222,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
  
      /* update our view of the window tree for mouse event coordinate mapping */
      if (data->whole_window && data->parent && !data->parent_invalid)
-@@ -985,17 +1039,26 @@ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
+@@ -985,17 +1051,26 @@ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
          host_window_configure_child( data->parent, data->whole_window, rect, event->send_event );
      }
  
@@ -238,7 +250,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      return NtUserPostMessage( hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
  }
  
-@@ -1029,7 +1092,6 @@ static BOOL X11DRV_GravityNotify( HWND hwnd, XEvent *xev )
+@@ -1029,7 +1104,6 @@ static BOOL X11DRV_GravityNotify( HWND hwnd, XEvent *xev )
          if (!event->send_event) pos = host_window_map_point( data->parent, event->x, event->y );
          else if (is_virtual_desktop()) FIXME( "synthetic event mapping not implemented\n" );
  
@@ -246,7 +258,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
          OffsetRect( &rect, pos.x - rect.left, pos.y - rect.top );
          window_configure_notify( data, event->serial, &rect );
      }
-@@ -1114,9 +1176,11 @@ static void handle_wm_state_notify( HWND hwnd, XPropertyEvent *event )
+@@ -1114,9 +1188,11 @@ static void handle_wm_state_notify( HWND hwnd, XPropertyEvent *event )
  {
      struct x11drv_win_data *data;
      UINT value = 0;
@@ -259,7 +271,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      if (event->state == PropertyNewValue) value = get_window_wm_state( event->display, event->window );
      window_wm_state_notify( data, event->serial, value, event->time );
      activate = value == NormalState && !data->wm_state_serial && data->current_state.activate;
-@@ -1141,10 +1205,20 @@ static void handle_net_wm_state_notify( HWND hwnd, XPropertyEvent *event )
+@@ -1141,10 +1217,20 @@ static void handle_net_wm_state_notify( HWND hwnd, XPropertyEvent *event )
  {
      struct x11drv_win_data *data;
      UINT value = 0;
@@ -281,7 +293,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      release_win_data( data );
  
      NtUserPostMessage( hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
-@@ -1220,7 +1294,29 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
+@@ -1220,7 +1306,29 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
  {
      XPropertyEvent *event = &xev->xproperty;
  
@@ -311,7 +323,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      if (event->atom == x11drv_atom(WM_STATE)) handle_wm_state_notify( hwnd, event );
      if (event->atom == x11drv_atom(_XEMBED_INFO)) handle_xembed_info_notify( hwnd, event );
      if (event->atom == x11drv_atom(_NET_WM_STATE)) handle_net_wm_state_notify( hwnd, event );
-@@ -1229,6 +1325,8 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
+@@ -1229,6 +1337,8 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
      if (event->atom == x11drv_atom(WM_NORMAL_HINTS)) handle_wm_normal_hints_notify( hwnd, event );
      if (event->atom == x11drv_atom(_NET_SUPPORTED)) handle_net_supported_notify( event );
      if (event->atom == x11drv_atom(_NET_ACTIVE_WINDOW)) handle_net_active_window( event );
@@ -320,7 +332,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
  
      return TRUE;
  }
-@@ -1578,6 +1676,22 @@ static void handle_xdnd_leave_event( HWND hwnd, XClientMessageEvent *event )
+@@ -1578,6 +1688,22 @@ static void handle_xdnd_leave_event( HWND hwnd, XClientMessageEvent *event )
  }
  
  
@@ -343,7 +355,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
  struct client_message_handler
  {
      int    atom;                                  /* protocol atom */
-@@ -1586,6 +1700,7 @@ struct client_message_handler
+@@ -1586,6 +1712,7 @@ struct client_message_handler
  
  static const struct client_message_handler client_messages[] =
  {
@@ -351,7 +363,7 @@ index bac8b4a4b2f4..bb23aa4e5530 100644
      { XATOM_MANAGER,      handle_manager_message },
      { XATOM_WM_PROTOCOLS, handle_wm_protocols },
      { XATOM__XEMBED,      handle_xembed_protocol },
-@@ -1605,6 +1720,7 @@ static BOOL X11DRV_ClientMessage( HWND hwnd, XEvent *xev )
+@@ -1605,6 +1732,7 @@ static BOOL X11DRV_ClientMessage( HWND hwnd, XEvent *xev )
      XClientMessageEvent *event = &xev->xclient;
      unsigned int i;
  

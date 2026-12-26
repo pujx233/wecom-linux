@@ -81,6 +81,64 @@ static void state(const char *phase, DWORD error)
     clicked = NULL;
 }
 
+static BOOL body_step(const char *phase, const RECT *initial)
+{
+    RECT current;
+    char command[16];
+
+    pump();
+    GetWindowRect(body, &current);
+    printf("{\"phase\":\"%s\",\"body\":%llu,\"frame\":%llu,\"unchanged\":%d}\n", phase,
+           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_whole_window"),
+           (unsigned long long)(UINT_PTR)GetPropW(body, L"__wine_x11_wm_window"), EqualRect(initial, &current));
+    fflush(stdout);
+    return fgets(command, sizeof(command), stdin) && !strncmp(command, "next", 4);
+}
+
+static BOOL set_region(HWND window, HRGN region)
+{
+    if (!SetWindowRgn(window, region, TRUE))
+    {
+        if (region) DeleteObject(region);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL shrink_body_region(void)
+{
+    HRGN region = CreateRectRgn(0, 0, 160, 240);
+    return region && set_region(body, region);
+}
+
+static BOOL set_title_owner(HWND previous, HWND owner)
+{
+    return (HWND)SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, (LONG_PTR)owner) == previous &&
+           GetWindow(overlay, GW_OWNER) == owner &&
+           SetWindowPos(overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+}
+
+/* Run before creating any owned HWND. All changes preserve the Win32 body rectangle. */
+static BOOL check_body_border(void)
+{
+    const UINT flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    DWORD style = GetWindowLongW(body, GWL_STYLE);
+    RECT initial;
+
+    GetWindowRect(body, &initial);
+    if (!body_step("body-initial", &initial)) return FALSE;
+    SetWindowLongW(body, GWL_STYLE, style & ~WS_THICKFRAME);
+    if (!SetWindowPos(body, NULL, 0, 0, 0, 0, flags) || !body_step("body-remove", &initial)) return FALSE;
+
+    /* With no resize strip, the frame must follow changes to the body's bounding shape alone. */
+    if (!shrink_body_region() || !body_step("body-shrink", &initial) || !set_region(body, NULL) ||
+        !body_step("body-expand", &initial)) return FALSE;
+
+    SetWindowLongW(body, GWL_STYLE, style);
+    if (!SetWindowPos(body, NULL, 0, 0, 0, 0, flags) || !body_step("body-restore", &initial)) return FALSE;
+    return SetWindowPos(body, NULL, 0, 0, 0, 0, flags) && body_step("body-unchanged", &initial);
+}
+
 int main(int argc, char **argv)
 {
     BOOL caption = argc == 2 && !strcmp(argv[1], "caption");
@@ -112,6 +170,7 @@ int main(int argc, char **argv)
     ShowWindow(body, SW_SHOW);
     UpdateWindow(body);
     pump();
+    if (!caption && !check_body_border()) return 26;
     GetWindowRect(body, &rect);
     position = (POINT){rect.left, rect.top};
     if (caption)
@@ -176,13 +235,34 @@ int main(int argc, char **argv)
             BLENDFUNCTION faint = {AC_SRC_OVER, 0, 64, AC_SRC_ALPHA};
             if (UpdateLayeredWindow(overlay, NULL, NULL, &size, dc, &past_edge, 0, &faint, ULW_ALPHA)) return 20;
         }
-        else if (!strcmp(command, "rounded") || !strcmp(command, "rectangular"))
+        else if (!strcmp(command, "shrink"))
         {
-            HRGN region = NULL;
-            if (!strcmp(command, "rounded") && !(region = CreateRoundRectRgn(0, 0, 321, 241, 32, 32))) return 28;
-            if (!SetWindowRgn(body, region, TRUE)) return 29;
+            if (!shrink_body_region()) return 29;
+        }
+        else if (!strcmp(command, "rounded") || !strcmp(command, "rectangular") || !strcmp(command, "repaint"))
+        {
+            if (strcmp(command, "repaint"))
+            {
+                HRGN region = NULL;
+                if (!strcmp(command, "rounded") && !(region = CreateRoundRectRgn(0, 0, 321, 241, 32, 32))) return 28;
+                if (!set_region(body, region)) return 29;
+            }
             InvalidateRect(body, NULL, FALSE);
             UpdateWindow(body);
+        }
+        else if (!strcmp(command, "empty-title") || !strcmp(command, "flat-title") ||
+                 !strcmp(command, "restore-title"))
+        {
+            int width = !strcmp(command, "empty-title") ? 0 : size.cx;
+            int height = !strcmp(command, "restore-title") ? size.cy : 0;
+            if (!SetWindowPos(overlay, NULL, 0, 0, width, height,
+                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return 32;
+        }
+        else if (!strcmp(command, "clip-title") || !strcmp(command, "unclip-title"))
+        {
+            HRGN region = NULL;
+            if (!strcmp(command, "clip-title") && !(region = CreateRectRgn(8, 0, size.cx, size.cy))) return 33;
+            if (!set_region(overlay, region)) return 34;
         }
         else if (!strcmp(command, "dirty-edge"))
         {
@@ -241,9 +321,11 @@ int main(int argc, char **argv)
             SetWindowLongW(body, GWL_STYLE, GetWindowLongW(body, GWL_STYLE) & ~WS_THICKFRAME);
             if (!SetWindowPos(body, NULL, 0, 0, 321, 240, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER)) return 11;
         }
-        else if (!strcmp(command, "restore-border"))
+        else if (!strcmp(command, "restore-border") || !strcmp(command, "borderless"))
         {
-            SetWindowLongW(body, GWL_STYLE, GetWindowLongW(body, GWL_STYLE) | WS_THICKFRAME);
+            DWORD style = GetWindowLongW(body, GWL_STYLE);
+            SetWindowLongW(body, GWL_STYLE, !strcmp(command, "borderless") ?
+                           style & ~WS_THICKFRAME : style | WS_THICKFRAME);
             if (!SetWindowPos(body, NULL, 0, 0, 0, 0,
                               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)) return 14;
         }
@@ -260,9 +342,16 @@ int main(int argc, char **argv)
             if (!other) return 12;
             ShowWindow(other, SW_SHOW);
             pump();
-            if ((HWND)SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, (LONG_PTR)other) != body ||
-                !SetWindowPos(overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)) return 13;
+            if (!set_title_owner(body, other)) return 13;
             body = other;
+        }
+        else if (!strcmp(command, "detach"))
+        {
+            if (!set_title_owner(body, NULL)) return 30;
+        }
+        else if (!strcmp(command, "reattach"))
+        {
+            if (!set_title_owner(NULL, body)) return 31;
         }
         else if (!strcmp(command, "fullscreen"))
         {

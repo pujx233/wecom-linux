@@ -601,7 +601,7 @@ index 7a352639a899..1d5ea3e0bee7 100644
  
  
 diff --git a/dlls/win32u/imm.c b/dlls/win32u/imm.c
-index 28acfe8bc244..e52956c7c8ea 100644
+index 28acfe8bc244..8d533c953641 100644
 --- a/dlls/win32u/imm.c
 +++ b/dlls/win32u/imm.c
 @@ -37,7 +37,8 @@ struct ime_update
@@ -786,7 +786,7 @@ index 28acfe8bc244..e52956c7c8ea 100644
          update->scan = previous->scan;
          update->vkey = previous->vkey;
          update->key_consumed = TRUE;
-@@ -500,6 +598,50 @@ static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR **strings, struct
+@@ -500,6 +598,53 @@ static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR **strings, struct
      free( tmp );
  }
  
@@ -828,8 +828,11 @@ index 28acfe8bc244..e52956c7c8ea 100644
 +    /* Do not deliver a delayed composition to a different focused control. */
 +    if (get_focus() != hwnd || NtUserGetAncestor( hwnd, GA_ROOT ) != source) return;
 +    if (NtUserGetKeyboardLayout( 0 ) != ULongToHandle(update->hkl))
++    {
++        /* Layout activation can dispatch messages and change the focused control. */
 +        NtUserActivateKeyboardLayout( ULongToHandle(update->hkl), 0 );
-+    if (get_focus() != hwnd || NtUserGetAncestor( hwnd, GA_ROOT ) != source) return;
++        if (get_focus() != hwnd || NtUserGetAncestor( hwnd, GA_ROOT ) != source) return;
++    }
 +    if ((ime_hwnd = get_default_ime_window( hwnd )))
 +        post_ime_update( hwnd, update->cursor_pos, strings, NULL, ime_hwnd );
 +}
@@ -837,7 +840,7 @@ index 28acfe8bc244..e52956c7c8ea 100644
  static UINT get_comp_clause_count( UINT comp_len, UINT cursor_begin, UINT cursor_end )
  {
      if (cursor_begin == cursor_end || (cursor_begin == 0 && cursor_end == comp_len))
-@@ -542,16 +684,6 @@ static void set_comp_attr( BYTE *comp_attr, UINT comp_attr_len, UINT cursor_begi
+@@ -542,16 +687,6 @@ static void set_comp_attr( BYTE *comp_attr, UINT comp_attr_len, UINT cursor_begi
      }
  }
  
@@ -854,7 +857,7 @@ index 28acfe8bc244..e52956c7c8ea 100644
  static UINT ime_to_tascii_ex( UINT vkey, UINT lparam, const BYTE *state, COMPOSITIONSTRING *compstr,
                                BOOL *key_consumed, HIMC himc )
  {
-@@ -667,7 +799,7 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
+@@ -667,7 +802,7 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
              struct ime_update *update;
  
              if (!(update = calloc( 1, sizeof(*update) ))) return STATUS_NO_MEMORY;
@@ -863,7 +866,7 @@ index 28acfe8bc244..e52956c7c8ea 100644
              update->vkey = LOWORD(wparam);
  
              res = user_driver->pImeToAsciiEx( wparam, lparam, params->state, &update );
-@@ -686,7 +818,8 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
+@@ -686,7 +821,8 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
          }
          return ime_to_tascii_ex( wparam, lparam, params->state, params->compstr, params->key_consumed, params->himc );
      case WINE_IME_POST_UPDATE:

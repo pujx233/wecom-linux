@@ -5,11 +5,6 @@ set -euo pipefail
 : "${WECOM_WINESERVER:?Set WECOM_WINESERVER to the private Wine server}"
 WECOM_PREFIX="$(cd -- "$WECOM_PREFIX" && pwd -P)"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [[ ${WECOM_STARTUP_PREPARED:-0} != 1 ]]; then
-  wecom_locale=$(python3 "$script_dir/select-locale.py")
-  unset LC_ALL
-  export LANG="$wecom_locale" LC_CTYPE="$wecom_locale" LC_MESSAGES="$wecom_locale"
-fi
 app="$WECOM_PREFIX/drive_c/Program Files (x86)/WXWork/WXWork.exe"
 app_args=()
 if [[ "${WECOM_CEF_IME_FIX:-1}" == 1 ]]; then
@@ -33,6 +28,9 @@ else
   wine_env+=(WINE_X11_SCREENCAST=)
 fi
 if [[ "${WECOM_STARTUP_PREPARED:-0}" != 1 ]]; then
+  wecom_locale=$(python3 "$script_dir/select-locale.py")
+  unset LC_ALL
+  export LANG="$wecom_locale" LC_CTYPE="$wecom_locale" LC_MESSAGES="$wecom_locale"
   python3 "$script_dir/prepare-startup.py" --prefix "$WECOM_PREFIX" \
     >>"$WECOM_PREFIX/wecom-startup.log" 2>&1
 fi

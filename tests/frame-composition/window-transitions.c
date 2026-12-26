@@ -136,18 +136,33 @@ static void change_scale(void)
     DestroyWindow(win);
 }
 
-static void capture_exit(void)
+static void capture(BOOL deadline)
 {
     HDC screen = GetDC(NULL), target = CreateCompatibleDC(screen);
     int width = GetSystemMetrics(SM_CXSCREEN), height = GetSystemMetrics(SM_CYSCREEN);
     HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
     HGDIOBJ old = SelectObject(target, bitmap);
     assert(old && bitmap);
-    for (int i = 0; i < 5; i++) {
+    if (deadline) {
+        ULONGLONG start = GetTickCount64(), elapsed;
         assert(!BitBlt(target, 0, 0, width, height, screen, 0, 0, SRCCOPY | CAPTUREBLT));
-        GdiFlush();
+        elapsed = GetTickCount64() - start;
+        printf("partial frame expired after %llu ms\n", (unsigned long long)elapsed);
+        assert(elapsed >= 44000 && elapsed < 55000);
+        /* A rapid retry must not reopen the chooser. An idle burst can start a new session. */
+        assert(!BitBlt(target, 0, 0, width, height, screen, 0, 0, SRCCOPY | CAPTUREBLT));
+        Sleep(2200);
+        for (int i = 0; i < 2; ++i) {
+            assert(BitBlt(target, 0, 0, width, height, screen, 0, 0, SRCCOPY | CAPTUREBLT));
+            assert(GetPixel(target, width - 1, height - 1) == RGB(17, 34, 51));
+        }
+    } else {
+        for (int i = 0; i < 5; i++) {
+            assert(!BitBlt(target, 0, 0, width, height, screen, 0, 0, SRCCOPY | CAPTUREBLT));
+            GdiFlush();
+        }
+        checkpoint("reaped");
     }
-    checkpoint("reaped");
     SelectObject(target, old);
     DeleteObject(bitmap);
     DeleteDC(target);
@@ -169,7 +184,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "meeting")) placement(TRUE);
     else if (!strcmp(argv[1], "other")) placement(FALSE);
     else if (!strcmp(argv[1], "scale")) change_scale();
-    else if (!strcmp(argv[1], "capture")) capture_exit();
+    else if (!strcmp(argv[1], "capture")) capture(FALSE);
+    else if (!strcmp(argv[1], "capture-deadline")) capture(TRUE);
     else return 1;
     return 0;
 }

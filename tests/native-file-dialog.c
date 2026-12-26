@@ -12,6 +12,8 @@ static IFileDialog *dialog;
 static unsigned int ticks, accepted, selection_changed, type_changed, folder_changed, veto;
 static DWORD calling_thread;
 static BOOL callbacks_valid = TRUE, close_requested, custom;
+static enum { CLOSE_NONE, CLOSE_TYPE, CLOSE_FOLDER_CHANGING, CLOSE_OVERWRITE } close_on;
+static BOOL closed_in_callback;
 static BOOL quit_requested, fallback_requested;
 static BOOL view_requested, view_late, view_close, view_reuse, view_acquired, require_initial_folder;
 static BOOL view_on_ok, save_navigation, folder_veto, folder_redirect;
@@ -40,13 +42,19 @@ static void check_callback(IFileDialog *dlg)
 {
     IOleWindow *window;
     HWND hwnd;
-    callbacks_valid = callbacks_valid && calling_thread == GetCurrentThreadId();
+    callbacks_valid = callbacks_valid && !closed_in_callback && calling_thread == GetCurrentThreadId();
     if (SUCCEEDED(IFileDialog_QueryInterface(dlg, &IID_IOleWindow, (void **)&window)))
     {
         callbacks_valid = callbacks_valid && SUCCEEDED(IOleWindow_GetWindow(window, &hwnd)) && IsWindow(hwnd);
         IOleWindow_Release(window);
     }
     else callbacks_valid = FALSE;
+}
+
+static void close_from_callback(IFileDialog *dlg)
+{
+    closed_in_callback = TRUE;
+    if (FAILED(IFileDialog_Close(dlg, E_ABORT))) callbacks_valid = FALSE;
 }
 
 static HRESULT WINAPI events_query(IFileDialogEvents *iface, REFIID iid, void **out)
@@ -81,6 +89,7 @@ static HRESULT WINAPI events_ok(IFileDialogEvents *iface, IFileDialog *dlg)
 static HRESULT WINAPI events_changing(IFileDialogEvents *iface, IFileDialog *dlg, IShellItem *folder)
 {
     check_callback(dlg);
+    if (close_on == CLOSE_FOLDER_CHANGING) close_from_callback(dlg);
     if (folder_veto && !folder_attempts++) return S_FALSE;
     if (folder_redirect && !folder_attempts++)
     {
@@ -146,12 +155,19 @@ static HRESULT WINAPI events_type(IFileDialogEvents *iface, IFileDialog *dlg)
 {
     type_changed++;
     check_callback(dlg);
+    /* The first notification initializes the dialog, the second reports the portal's selection. */
+    if (close_on == CLOSE_TYPE && type_changed == 2) close_from_callback(dlg);
     return S_OK;
 }
 static HRESULT WINAPI events_overwrite(IFileDialogEvents *iface, IFileDialog *dlg, IShellItem *item,
                                        FDE_OVERWRITE_RESPONSE *response)
 {
     *response = FDEOR_ACCEPT;
+    if (close_on == CLOSE_OVERWRITE)
+    {
+        check_callback(dlg);
+        close_from_callback(dlg);
+    }
     return S_OK;
 }
 static IFileDialogEventsVtbl events_vtbl = {
@@ -304,6 +320,13 @@ int main(int argc, char **argv)
     folder_veto = argc > 1 && !strcmp(argv[1], "folder-veto");
     folder_redirect = argc > 1 && !strcmp(argv[1], "folder-redirect");
     close_requested = argc > 1 && (!strcmp(argv[1], "close") || !strcmp(argv[1], "slow-close"));
+    if (argc > 1 && !strcmp(argv[1], "type-close")) close_on = CLOSE_TYPE;
+    if (argc > 1 && !strcmp(argv[1], "folder-changing-close")) close_on = CLOSE_FOLDER_CHANGING;
+    if (argc > 1 && !strcmp(argv[1], "overwrite-close"))
+    {
+        close_on = CLOSE_OVERWRITE;
+        save = TRUE;
+    }
     custom = argc > 1 && !strcmp(argv[1], "custom");
     quit_requested = argc > 1 && !strcmp(argv[1], "quit");
     fallback_requested = unsupported_save || (argc > 1 && !strcmp(argv[1], "unavailable"));
@@ -382,7 +405,8 @@ int main(int argc, char **argv)
         ticks = 0;
         hr = IFileDialog_Show(dialog, owner);
     }
-    if (view_requested && FAILED(hr))
+    if (close_on != CLOSE_NONE && !closed_in_callback) callbacks_valid = FALSE;
+    if ((view_requested || closed_in_callback) && FAILED(hr))
     {
         stale_result = SUCCEEDED(IFileDialog_GetResult(dialog, &item));
         if (stale_result) IShellItem_Release(item);

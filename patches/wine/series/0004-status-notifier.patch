@@ -1,9 +1,9 @@
 diff --git a/dlls/winex11.drv/sni_dbus.c b/dlls/winex11.drv/sni_dbus.c
 new file mode 100644
-index 000000000000..2a20bcaaa6fe
+index 000000000000..718d985f6d33
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.c
-@@ -0,0 +1,1375 @@
+@@ -0,0 +1,1402 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -146,6 +146,7 @@ index 000000000000..2a20bcaaa6fe
 +static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_t worker;
 +static int wake_pipe[2] = {-1, -1}, worker_running, stopping;
++static uint64_t gui_deadline;
 +static void *dbus_handle;
 +
 +enum { DIRTY_ICON = 1, DIRTY_TIP = 2, DIRTY_STATUS = 4, DIRTY_REGISTER = 8 };
@@ -629,6 +630,20 @@ index 000000000000..2a20bcaaa6fe
 +    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 +}
 +
++/* Only the GUI thread owns pending tray clicks. The worker merely wakes it
++ * at the earliest deadline, alongside the existing notification timeouts. */
++void sni_schedule_wakeup( unsigned int delay )
++{
++    uint64_t deadline = monotonic_millis() + delay;
++    pthread_mutex_lock( &mutex );
++    if (!gui_deadline || deadline < gui_deadline)
++    {
++        gui_deadline = deadline;
++        wake_worker();
++    }
++    pthread_mutex_unlock( &mutex );
++}
++
 +static struct balloon *find_balloon( uint64_t token )
 +{
 +    struct balloon *balloon;
@@ -982,6 +997,16 @@ index 000000000000..2a20bcaaa6fe
 +            return NULL;
 +        }
 +        timeout = prepare_notifications();
++        if (gui_deadline)
++        {
++            uint64_t now = monotonic_millis();
++            if (now >= gui_deadline)
++            {
++                gui_deadline = 0;
++                sni_wake_gui();
++            }
++            else if (timeout < 0 || gui_deadline - now < timeout) timeout = gui_deadline - now;
++        }
 +        for (item = items; item; item = item->next)
 +            if (item->connection) count++;
 +        if (notification_connection) count++;
@@ -1333,6 +1358,7 @@ index 000000000000..2a20bcaaa6fe
 +    pthread_mutex_unlock( &mutex );
 +    if (join) pthread_join( worker, NULL );
 +    pthread_mutex_lock( &mutex );
++    gui_deadline = 0;
 +    for (item = items; item; item = next)
 +    {
 +        next = item->next;
@@ -1370,6 +1396,7 @@ index 000000000000..2a20bcaaa6fe
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
 +                  unsigned int height, const unsigned char *argb, int hidden, int embedded ) { return 0; }
 +void sni_dbus_set_embedded( uint64_t token, int embedded ) {}
++void sni_schedule_wakeup( unsigned int delay ) {}
 +int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
 +                     const unsigned char *argb, int hidden ) { return 0; }
 +int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
@@ -1381,10 +1408,10 @@ index 000000000000..2a20bcaaa6fe
 +#endif
 diff --git a/dlls/winex11.drv/sni_dbus.h b/dlls/winex11.drv/sni_dbus.h
 new file mode 100644
-index 000000000000..9478e59cc1bb
+index 000000000000..07a1e0be886d
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,58 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -1428,6 +1455,8 @@ index 000000000000..9478e59cc1bb
 +
 +int sni_query_pointer( struct sni_point *point );
 +int sni_queue_event( uint64_t token, unsigned int action, const struct sni_point *point );
++int sni_wake_gui(void);
++void sni_schedule_wakeup( unsigned int delay );
 +
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
 +                  unsigned int height, const unsigned char *argb, int hidden, int embedded );
@@ -1443,10 +1472,10 @@ index 000000000000..9478e59cc1bb
 +#endif
 diff --git a/dlls/winex11.drv/sni_event.c b/dlls/winex11.drv/sni_event.c
 new file mode 100644
-index 000000000000..67f66a056ad3
+index 000000000000..a525c07e6e0d
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_event.c
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,179 @@
 +/*
 + * StatusNotifierItem native-to-GUI event bridge
 + *
@@ -1559,11 +1588,23 @@ index 000000000000..67f66a056ad3
 +                          &point->x, &point->y, &x, &y, &mask );
 +}
 +
++/* Called on the worker. An already queued action will also run the GUI timers. */
++int sni_wake_gui(void)
++{
++    XEvent wake = {0};
++    wake.xclient.type = ClientMessage;
++    wake.xclient.window = collector;
++    wake.xclient.message_type = event_atom;
++    wake.xclient.format = 32;
++    if (!XSendEvent( worker_display, collector, False, NoEventMask, &wake )) return FALSE;
++    XFlush( worker_display );
++    return TRUE;
++}
++
 +/* Safe on a native pthread: no Wine, Win32, HICON or HWND operation is performed here. */
 +int sni_queue_event( uint64_t token, unsigned int action, const struct sni_point *point )
 +{
 +    struct sni_event *event;
-+    XEvent wake = {0};
 +    BOOL ret = FALSE;
 +
 +    if (!token || action < SNI_ACTION_ACTIVATE || action > SNI_ACTION_BALLOON_CLICK) return FALSE;
@@ -1576,15 +1617,7 @@ index 000000000000..67f66a056ad3
 +
 +    pthread_mutex_lock( &event_mutex );
 +    if (!gui_display) goto done;
-+    if (!event_head)
-+    {
-+        wake.xclient.type = ClientMessage;
-+        wake.xclient.window = collector;
-+        wake.xclient.message_type = event_atom;
-+        wake.xclient.format = 32;
-+        if (!XSendEvent( worker_display, collector, False, NoEventMask, &wake )) goto done;
-+        XFlush( worker_display );
-+    }
++    if (!event_head && !sni_wake_gui()) goto done;
 +    if (event_tail) event_tail->next = event;
 +    else event_head = event;
 +    event_tail = event;
@@ -1611,6 +1644,7 @@ index 000000000000..67f66a056ad3
 +    event_head = event_tail = NULL;
 +    pthread_mutex_unlock( &event_mutex );
 +
++    systray_process_timeouts();
 +    while (pending)
 +    {
 +        next = pending->next;
@@ -1623,10 +1657,10 @@ index 000000000000..67f66a056ad3
 +}
 diff --git a/dlls/winex11.drv/sni_event.h b/dlls/winex11.drv/sni_event.h
 new file mode 100644
-index 000000000000..7801930046ff
+index 000000000000..4801d5fb5a3d
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_event.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +/*
 + * StatusNotifierItem callbacks on the Explorer GUI thread
 + *
@@ -1653,6 +1687,7 @@ index 000000000000..7801930046ff
 +
 +extern BOOL systray_plug_event( XEvent *event );
 +extern void systray_manager_changed( Display *display );
++extern void systray_process_timeouts(void);
 +extern BOOL sni_events_init(void);
 +extern void sni_events_cleanup(void);
 +extern BOOL sni_process_event( XClientMessageEvent *event );
@@ -1662,10 +1697,10 @@ index 000000000000..7801930046ff
 +#endif
 diff --git a/dlls/winex11.drv/systray.c b/dlls/winex11.drv/systray.c
 new file mode 100644
-index 000000000000..9e98b66d57d6
+index 000000000000..dc987d8ba526
 --- /dev/null
 +++ b/dlls/winex11.drv/systray.c
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,665 @@
 +/*
 + * X11 StatusNotifierItem integration
 + *
@@ -1691,7 +1726,6 @@ index 000000000000..9e98b66d57d6
 +#include "config.h"
 +
 +#include <limits.h>
-+#include <poll.h>
 +#include <stdio.h>
 +
 +#include "x11drv.h"
@@ -1699,6 +1733,17 @@ index 000000000000..9e98b66d57d6
 +#include "sni_dbus.h"
 +
 +WINE_DEFAULT_DEBUG_CHANNEL(systray);
++
++/* An unchanged panel allocation sends no ConfigureNotify. Keep the existing
++ * fallback bound off the Explorer GUI thread. */
++#define TRAY_ORIGIN_TIMEOUT 180
++
++struct tray_click
++{
++    struct list entry;
++    unsigned int action;
++    int x, y, dx, dy;
++};
 +
 +struct tray_icon
 +{
@@ -1708,11 +1753,14 @@ index 000000000000..9e98b66d57d6
 +    DWORD state;
 +    uint64_t token;
 +    Window plug, socket;
++    struct list waiting, clicks;
++    DWORD origin_requested;
 +    unsigned int width, height;
 +    unsigned char *pixels;
 +};
 +
 +static struct list icon_list = LIST_INIT(icon_list);
++static struct list waiting_icons = LIST_INIT(waiting_icons);
 +static uint64_t next_token;
 +static Display *tray_display;
 +static Window tray_manager;
@@ -1736,9 +1784,24 @@ index 000000000000..9e98b66d57d6
 +    return NULL;
 +}
 +
++/* A replacement socket must not inherit clicks from the old panel. */
++static void detach_socket( struct tray_icon *icon )
++{
++    struct tray_click *click, *next;
++
++    if (!list_empty( &icon->clicks )) list_remove( &icon->waiting );
++    LIST_FOR_EACH_ENTRY_SAFE( click, next, &icon->clicks, struct tray_click, entry )
++    {
++        list_remove( &click->entry );
++        free( click );
++    }
++    icon->socket = None;
++}
++
 +static void delete_icon( struct tray_icon *icon )
 +{
 +    list_remove( &icon->entry );
++    detach_socket( icon );
 +    sni_dbus_remove( icon->token );
 +    if (icon->plug) XDestroyWindow( tray_display, icon->plug );
 +    free( icon->pixels );
@@ -1839,7 +1902,6 @@ index 000000000000..9e98b66d57d6
 +    char name[] = "wine", class[48];
 +    XClassHint hint = {name, class};
 +
-+    icon->socket = None;
 +    icon->plug = XCreateSimpleWindow( tray_display, root_window, 0, 0, 1, 1, 0, 0, 0 );
 +    /* AppIndicators keys legacy icons by WM_CLASS and PID. Explorer owns many plugs. */
 +    snprintf( class, sizeof(class), "WineTrayIcon-%lx", icon->plug );
@@ -1905,7 +1967,8 @@ index 000000000000..9e98b66d57d6
 +    if (icon->state & NIS_HIDDEN)
 +    {
 +        if (icon->plug) XDestroyWindow( tray_display, icon->plug );
-+        icon->socket = icon->plug = None;
++        detach_socket( icon );
++        icon->plug = None;
 +    }
 +    else if (!icon->plug && tray_manager) dock_icon( icon );
 +    else if (width) paint_plug( icon, NULL );
@@ -1926,56 +1989,113 @@ index 000000000000..9e98b66d57d6
 +    LIST_FOR_EACH_ENTRY( icon, &icon_list, struct tray_icon, entry )
 +    {
 +        if (icon->plug) XDestroyWindow( display, icon->plug );
-+        icon->plug = icon->socket = None;
++        detach_socket( icon );
++        icon->plug = None;
 +        if (switch_backend) sni_dbus_set_embedded( icon->token, !!manager );
 +        if (manager && !(icon->state & NIS_HIDDEN)) dock_icon( icon );
 +    }
 +}
 +
-+/* Shell caches the socket origin when it allocates the icon. Moving a panel
-+ * container (e.g. when a neighbour disappears) can leave both the socket and
-+ * the synthetic click at the old position. Report the current geometry once
-+ * to request a fresh allocation, without moving or resizing the socket.
-+ * An unchanged allocation sends no ConfigureNotify, so bound the wait. */
-+static void refresh_tray_origin( struct tray_icon *icon, int *x, int *y )
++static void dispatch_click( uint64_t token, const struct tray_click *click, const XConfigureEvent *config )
 +{
-+    Window socket = icon->socket;
-+    struct pollfd fd = {ConnectionNumber( tray_display ), POLLIN};
-+    XEvent event = { .xconfigure = { .type = ConfigureNotify, .event = socket, .window = socket } };
-+    XWindowAttributes attr;
-+    DWORD start;
-+    int remaining;
++    int x = config ? config->x : click->x;
++    int y = config ? config->y : click->y;
++    struct sni_point point = {((x + click->dx) * tray_dpi + 48) / 96,
++                              ((y + click->dy) * tray_dpi + 48) / 96};
 +
-+    if (!socket || !XGetWindowAttributes( tray_display, socket, &attr )) return;
-+    event.xconfigure.x = attr.x;
-+    event.xconfigure.y = attr.y;
-+    event.xconfigure.width = attr.width;
-+    event.xconfigure.height = attr.height;
-+    event.xconfigure.override_redirect = attr.override_redirect;
-+    XSendEvent( tray_display, socket, False, NoEventMask, &event );
-+    start = NtGetTickCount();
-+    do
++    sni_dispatch_event( token, click->action, &point );
++}
++
++static void finish_clicks( struct tray_icon *icon, const XConfigureEvent *config )
++{
++    struct list clicks = LIST_INIT(clicks);
++    struct tray_click *click, *next;
++    uint64_t token = icon->token;
++
++    /* A callback may delete or replace its icon. Detach the batch first. */
++    list_remove( &icon->waiting );
++    list_move_tail( &clicks, &icon->clicks );
++    LIST_FOR_EACH_ENTRY_SAFE( click, next, &clicks, struct tray_click, entry )
 +    {
-+        while (XCheckTypedWindowEvent( tray_display, socket, ConfigureNotify, &event ))
++        dispatch_click( token, click, config );
++        free( click );
++    }
++}
++
++void systray_process_timeouts(void)
++{
++    while (!list_empty( &waiting_icons ))
++    {
++        struct tray_icon *icon = LIST_ENTRY( list_head( &waiting_icons ), struct tray_icon, waiting );
++        DWORD elapsed = NtGetTickCount() - icon->origin_requested;
++
++        if (elapsed < TRAY_ORIGIN_TIMEOUT)
 +        {
-+            if (event.xconfigure.send_event) continue;
-+            paint_plug( icon, &event.xconfigure );
-+            if (event.xconfigure.x == *x && event.xconfigure.y == *y) continue;
-+            *x = event.xconfigure.x;
-+            *y = event.xconfigure.y;
-+            return;
++            sni_schedule_wakeup( TRAY_ORIGIN_TIMEOUT - elapsed );
++            break;
 +        }
-+        remaining = 180 - (NtGetTickCount() - start);
-+    } while (remaining > 0 && poll( &fd, 1, remaining ) > 0);
++        finish_clicks( icon, NULL );
++    }
++}
++
++/* Moving a panel container can leave both the XEmbed socket and the synthetic
++ * click at the old origin. Ask Shell for a fresh allocation without moving
++ * the socket. Subsequent clicks on this icon share the request in FIFO order. */
++static void handle_click( struct tray_icon *icon, const XButtonEvent *event )
++{
++    uint64_t token = icon->token;
++    struct tray_click click = {0}, *pending;
++    XWindowAttributes attr;
++
++    switch (event->button)
++    {
++    case Button1: click.action = SNI_ACTION_ACTIVATE; break;
++    case Button2: click.action = SNI_ACTION_SECONDARY; break;
++    case Button3: click.action = SNI_ACTION_CONTEXT_MENU; break;
++    default: return;
++    }
++    if (!XGetWindowAttributes( tray_display, icon->plug, &attr )) return;
++    /* A synthetic event may use a requested size of 1x1. Center the actual slot. */
++    click.x = event->x_root - event->x;
++    click.y = event->y_root - event->y;
++    click.dx = attr.width / 2;
++    click.dy = attr.height / 2;
++    if (list_empty( &icon->clicks ))
++    {
++        Window socket = icon->socket;
++        XEvent request = { .xconfigure = { .type = ConfigureNotify, .event = socket, .window = socket } };
++
++        if (click.action != SNI_ACTION_CONTEXT_MENU || !socket ||
++            !XGetWindowAttributes( tray_display, socket, &attr )) goto immediate;
++        request.xconfigure.x = attr.x;
++        request.xconfigure.y = attr.y;
++        request.xconfigure.width = attr.width;
++        request.xconfigure.height = attr.height;
++        request.xconfigure.override_redirect = attr.override_redirect;
++        if (!XSendEvent( tray_display, socket, False, NoEventMask, &request )) goto immediate;
++        XFlush( tray_display );
++    }
++    if (!(pending = malloc( sizeof(*pending) ))) goto immediate;
++    *pending = click;
++    if (list_empty( &icon->clicks ))
++    {
++        icon->origin_requested = NtGetTickCount();
++        if (list_empty( &waiting_icons )) sni_schedule_wakeup( TRAY_ORIGIN_TIMEOUT );
++        list_add_tail( &waiting_icons, &icon->waiting );
++    }
++    list_add_tail( &icon->clicks, &pending->entry );
++    return;
++
++immediate:
++    /* Even if the queue cannot grow, an earlier button must be delivered first. */
++    if (!list_empty( &icon->clicks )) finish_clicks( icon, NULL );
++    dispatch_click( token, &click, NULL );
 +}
 +
 +BOOL systray_plug_event( XEvent *event )
 +{
 +    struct tray_icon *icon;
 +    XWindowAttributes attr;
-+    struct sni_point point;
-+    unsigned int action;
-+    int x, y;
 +
 +    if (event->xany.display != tray_display || !event->xany.window) return FALSE;
 +    if (event->type == DestroyNotify && event->xdestroywindow.window == tray_manager)
@@ -1987,7 +2107,14 @@ index 000000000000..9e98b66d57d6
 +    {
 +        if (icon->socket == event->xany.window && event->type == ConfigureNotify)
 +        {
-+            if (!event->xconfigure.send_event) paint_plug( icon, &event->xconfigure );
++            if (event->xconfigure.send_event) return TRUE;
++            paint_plug( icon, &event->xconfigure );
++            if (!list_empty( &icon->clicks ))
++            {
++                struct tray_click *click = LIST_ENTRY( list_head( &icon->clicks ), struct tray_click, entry );
++                if (event->xconfigure.x != click->x || event->xconfigure.y != click->y)
++                    finish_clicks( icon, &event->xconfigure );
++            }
 +            return TRUE;
 +        }
 +        if (icon->plug != event->xany.window) continue;
@@ -1995,7 +2122,7 @@ index 000000000000..9e98b66d57d6
 +        {
 +        case ReparentNotify:
 +            if (event->xreparent.send_event) break;
-+            icon->socket = None;
++            detach_socket( icon );
 +            if (event->xreparent.parent == root_window)
 +                systray_manager_changed( tray_display );
 +            else if (XGetWindowAttributes( tray_display, event->xreparent.parent, &attr ) && attr.override_redirect)
@@ -2009,20 +2136,7 @@ index 000000000000..9e98b66d57d6
 +            paint_plug( icon, NULL );
 +            break;
 +        case ButtonRelease:
-+            action = event->xbutton.button == Button1 ? SNI_ACTION_ACTIVATE :
-+                     event->xbutton.button == Button3 ? SNI_ACTION_CONTEXT_MENU :
-+                     event->xbutton.button == Button2 ? SNI_ACTION_SECONDARY : 0;
-+            /* Shell's synthetic event may use a requested size of 1x1. Use its
-+             * origin and the center of the slot actually allocated by the panel. */
-+            if (!action || !XGetWindowAttributes( tray_display, icon->plug, &attr )) break;
-+            x = event->xbutton.x_root - event->xbutton.x;
-+            y = event->xbutton.y_root - event->xbutton.y;
-+            if (action == SNI_ACTION_CONTEXT_MENU) refresh_tray_origin( icon, &x, &y );
-+            x += attr.width / 2;
-+            y += attr.height / 2;
-+            point.x = (x * tray_dpi + 48) / 96;
-+            point.y = (y * tray_dpi + 48) / 96;
-+            sni_dispatch_event( icon->token, action, &point );
++            handle_click( icon, &event->xbutton );
 +            break;
 +        }
 +        return TRUE;
@@ -2087,6 +2201,7 @@ index 000000000000..9e98b66d57d6
 +        return FALSE;
 +    }
 +    if (data->uFlags & NIF_TIP) get_tip_text( data->szTip, title, sizeof(title) );
++    list_init( &icon->clicks );
 +    icon->owner = data->hWnd;
 +    icon->id = data->uID;
 +    icon->token = ++next_token;

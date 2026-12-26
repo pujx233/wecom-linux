@@ -120,11 +120,24 @@ def prefix_components(components):
     return targets
 
 
+def verify_wine_series(archive, patch_path, bundle, work_dir):
+    root = patch_path.parent
+    require((root / 'base-revision').read_text().strip() == bundle['upstream_commit'], 'Wrong Wine revision')
+    verify_hash(archive, bundle['sha256'])
+    patch = patch_path.read_bytes()
+    require(hashlib.sha256(patch).hexdigest() == bundle['patch_sha256'], f'Wrong Wine patch: {patch_path}')
+    # A cached runtime can still match the release manifest after an edit to the ordered patches.
+    with tempfile.TemporaryDirectory(prefix='wine-series-', dir=work_dir) as tmp:
+        output = Path(tmp) / 'cumulative.patch'
+        replay = json.loads(subprocess.check_output([sys.executable, root / 'export-series.py',
+                            '--archive', archive, '--work-dir', tmp, '--output', output]))
+        require(replay['tree'] == bundle['patched_tree'] and output.read_bytes() == patch,
+                'Wine series differs from the release tree or cumulative patch. Run export-series.py.')
+    return patch
+
+
 def verify_inputs(args, spec, patch_path):
     require(not args.stage.exists(), f'Use a new staging directory: {args.stage}')
-    patch = patch_path.read_bytes()
-    require(hashlib.sha256(patch).hexdigest() == spec['wine_patch_sha256'],
-            f'Wine patch does not match the runtime release manifest: {patch_path}')
     hashes = set(spec['artifacts_sha256']) - {'libcef.dll'}
     require(hashes == set(spec['wine_components']), 'Wine component and SHA256 manifest keys differ')
     bundle = spec['source_bundle']
@@ -132,12 +145,13 @@ def verify_inputs(args, spec, patch_path):
     require(all(build[key] == bundle[key] for key in ('upstream_commit', 'patched_tree', 'patch_sha256'))
             and build['build'] == spec['wine_build'] and build['wine_version'] == spec['wine_version'],
             'Wine runtime source and release manifest differ')
-    verify_hash(args.wine_source, bundle['sha256'])
+    require(spec['wine_patch_sha256'] == bundle['patch_sha256'], 'Inconsistent Wine patch hashes')
     verify_hash(args.xlib_source, spec['xlib_source_bundle']['sha256'])
     verify_hash(args.installer, spec['installer_sha256'])
     require(digest_runtime(args.runtime) == spec['wine_runtime_sha256'],
             'Complete Wine runtime differs from the release manifest')
-    return patch
+    args.stage.parent.mkdir(parents=True, exist_ok=True)
+    return verify_wine_series(args.wine_source, patch_path, bundle, args.stage.parent)
 
 
 def load_base(args, spec, extracted):
@@ -314,14 +328,18 @@ def normalize_modes(root):
             path.chmod(mode)
 
 
-def render_tray_icons(application, target):
+def render_tray_icons(application, target, spec):
     """Render WeCom's own small-size symbol at panel resolution during packaging."""
     import gi
     gi.require_version('GdkPixbuf', '2.0')
     from gi.repository import GdkPixbuf
 
-    symbol = application / ('FlutterPlugins/data/flutter_assets/packages/lib_desktop_wui/'
-                            'assets/icon/general/wecom_symbol/wecom_symbol_colored_16_dark.svg')
+    icon = spec['tray_icon']
+    require(icon['version'] == spec['wecom_version'], 'Tray frame belongs to a different WeCom version')
+    frame = icon['frame']
+    require(re.fullmatch(r'[1-9][0-9]*x[1-9][0-9]*-[0-9a-f]{8}', frame), 'Invalid tray frame identifier')
+    symbol = application / spec['wecom_version'] / icon['symbol']
+    verify_hash(symbol, icon['symbol_sha256'])
     target.mkdir()
     for size in (16, 20, 24, 28, 32, 48, 64):
         image = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(symbol), size, size, True)
@@ -330,13 +348,12 @@ def render_tray_icons(application, target):
         argb = bytearray(len(rgba))
         for channel in range(4):
             argb[(channel + 1) % 4::4] = rgba[channel::4]
-        # FNV-1a of the 64x64 straight ARGB frame from WXWork 5.0.13.8035 when online.
-        (target / f'64x64-cfc71b83-{size}.argb').write_bytes(argb)
+        (target / f'{frame}-{size}.argb').write_bytes(argb)
 
 
 def write_metadata(args, repo, spec, files, template, application, icon_source, wine_patch):
     # Wine, application and font digests include the installed file modes.
-    render_tray_icons(application / spec['wecom_version'], template / 'wecom-compat/tray')
+    render_tray_icons(application, template / 'wecom-compat/tray', spec)
     normalize_modes(files)
     packaged = {name: digest(files / relative) for name, relative in spec['wine_components'].items()}
     runtime_sha256 = digest_runtime(files / 'wine')
@@ -478,7 +495,6 @@ def main():
     wine_patch = verify_inputs(args, spec, repo / 'patches/wine' / spec['source_bundle']['patch_filename'])
     components = prefix_components(spec['wine_components'])
 
-    args.stage.parent.mkdir(parents=True, exist_ok=True)
     files = args.stage / 'opt/apps/com.qq.wecom.spark/files'
     template = files / 'template'
     with tempfile.TemporaryDirectory(prefix='wecom-prelogin-', dir=args.stage.parent) as extracted:

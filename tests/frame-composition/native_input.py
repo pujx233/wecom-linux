@@ -68,19 +68,23 @@ def pointer_target(env):
         return {'point': [rx.value, ry.value], 'native_target': child.value}
 
 
+class ClientMessage(C.Structure):
+    _fields_ = [('type', C.c_int), ('serial', C.c_ulong), ('send_event', C.c_int),
+                ('display', C.c_void_p), ('window', C.c_ulong), ('message_type', C.c_ulong),
+                ('format', C.c_int), ('data', C.c_long * 5)]
+
+
+class Event(C.Union):
+    _fields_ = [('client', ClientMessage), ('padding', C.c_long * 24)]
+
+
+x.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+x.XInternAtom.restype = C.c_ulong
+x.XSendEvent.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_long, C.POINTER(Event)]
+x.XSync.argtypes = [C.c_void_p, C.c_int]
+
+
 def activate_window(env, window):
-    class ClientMessage(C.Structure):
-        _fields_ = [('type', C.c_int), ('serial', C.c_ulong), ('send_event', C.c_int),
-                    ('display', C.c_void_p), ('window', C.c_ulong), ('message_type', C.c_ulong),
-                    ('format', C.c_int), ('data', C.c_long * 5)]
-
-    class Event(C.Union):
-        _fields_ = [('client', ClientMessage), ('padding', C.c_long * 24)]
-
-    x.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
-    x.XInternAtom.restype = C.c_ulong
-    x.XSendEvent.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_long, C.POINTER(Event)]
-    x.XSync.argtypes = [C.c_void_p, C.c_int]
     with connection(env) as display:
         event = Event()
         event.client = ClientMessage(33, 0, True, display, window,

@@ -4,16 +4,16 @@
   "all_passed": false,
   "source": {
     "upstream_commit": "a2dbe4e6354dfa797077a08d9674ddd274530a98",
-    "tree": "9023fcac9b475f5a609a9dfbd097e82cd0594248",
-    "cumulative_patch_sha256": "939cc55c3016b55f22f48f30f100134fb0e3cfda655bbdfb1e1bcfc083559e16"
+    "tree": "064cadc60af15732d5b16bf02d9516d948598b4f",
+    "cumulative_patch_sha256": "f35f8fbec99cb8c4639c7d6251c6054965dd7eec7e87271591631f0e2a6d4bcc"
   },
-  "regression_status": "not_run",
+  "regression_status": "targeted_passed_after_retests",
   "runtime_sha256": {
     "wineserver": "f17dc67adb2b0378a929a190d5984d21bce64e203c07bde973d51606cfdb3471",
     "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
     "ntdll-i386.dll": "66b5cc01bd112a0e354c478a1a2c2634fd8c899476801ccad99c310f450f29c2",
-    "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "c9027ed309dca5f9eb3a98b54ba09e6030230c33566e7a7608e9b6d3ec83a219",
+    "win32u.so": "9e0130b4e5169d34e03c96103499eb8e56854d56f60f32c48cf3dc8cb49437f0",
+    "winex11.so": "fa018a3fb99fe181a09d4c13dc1acaa849e95a79c1ae06c03594e5178e4b82e8",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
     "imm32-i386.dll": "23287b557e1cf86d3a444c4d02dd6dd5667f070b5ab2111da1996da8eba7f637",
     "imm32-x86_64.dll": "c85a236e2c12fa81989c1bd3528e1ed36fc121b31b8290c81f928a3c11100dde",
@@ -27,12 +27,12 @@
     "ntoskrnl.exe-x86_64-windows": "3a61a1adae6a6daa486865dd3af7fd9d47803ee8e0d76df15566c02f509b0b18",
     "cfgmgr32.dll-x86_64-windows": "05420c49da28278323c4b33bbba28da59034294ab10146e2b226d80e61dbe68d",
     "setupapi.dll-x86_64-windows": "8c4373d9968dab5245e5ca0d96766c9b1acdb44e706da4cd46b09c5356265fc4",
-    "wineboot.exe-x86_64-windows": "cf93316c0d75aa6b1570287df79501e47fa13b05e660ee7ae23c4fbab5dc98bc",
+    "wineboot.exe-x86_64-windows": "6b7c82cf9ab4f477b16c23059bbf3c86a2bfa973a61efee3a00787fbdf6d83b1",
     "mountmgr.so": "437705816508feab5fbd1442bf10113c16bbcd077b470d48e97e1e22a3a2b95f",
     "winewayland.so": "b6ce372f295d1b1f82598a917e767a61a1ed519bceebd4e84ca31aa11db2dfd7",
-    "comdlg32-i386.dll": "293a218e3596d3eef56f0f6392eb55a5ed7d3dbe5a06a00c49f56e23273f099c",
+    "comdlg32-i386.dll": "ac32e5e074fc63c38e7a480725c374b2793f2c3e9229472acc8796bb89c4d53f",
     "shell32-i386.dll": "a4eb0cfb142680cf43ab9429c59ae47c4063ec344922b910a58aeb5d0a472af4",
-    "comdlg32-x86_64.dll": "3c2f465cad293d5c3ee4946c8222476e46742382e1b29f8434be19740324cd82",
+    "comdlg32-x86_64.dll": "f0bcbcc9664d99ba8e39a631149ab17b3ce3e2c2f4c6b432432765a9f8e501a6",
     "shell32-x86_64.dll": "3b5e1426db3420b16477a6a44f54c945263a246b6387a42433685fe6c506d744",
     "comdlg32.so": "303f027f933642c75870170c6b10e5b8ca928d675a95663534e153309ec57aac",
     "explorer-i386.exe": "6b57c72ac85ac83e9dc9224637ddd13290fdb14bdc2795ad8d4c75b7fd753448",
@@ -55,6 +55,166 @@
     "dwmapi-i386.dll": "40ffd6461979a7904038892eac6aa9195667554c84250ae40ebc7f8567dbf6e9",
     "dwmapi-x86_64.dll": "9afa4412605d5fa9ec5b8ade8cf9a8ed1239e4d350479cdb9aaaeaa028a8300c"
   },
-  "wine_runtime_sha256": "f7528cf824164611b6bf6a537d89378bc11659697739dd20c8ecb10c762ffbe0",
-  "launcher_sha256": "610b4d47dd3a6479a0a54726112e8fa08ecdce04695bc284b426f6b522211c54"
+  "wine_runtime_sha256": "8ef17aec0afa07a76660730a47b5d5becd7469c75092862dd0e88a12cb349926",
+  "launcher_sha256": "63f06546bf82a46b7d5fa39673a5fcdbeca429c79eda87dc5acb68d20007508a",
+  "scope": "targeted",
+  "deb_sha256": "af93bec70ca8338ffa5d9f1493cc41ab077217635ddeb92b7da249b64908ce51",
+  "isolated": {
+    "development": {
+      "groups": [
+        "caption-drag-style",
+        "ime-process-32-64",
+        "ime-process-64-32",
+        "paint-resume-32",
+        "paint-resume-64",
+        "pnp-queue"
+      ],
+      "passed": 6
+    },
+    "release": {
+      "groups": [
+        "desktop-capture",
+        "display-dpi",
+        "foreign-dc",
+        "foreign-gl",
+        "frame-compositor",
+        "frame-compositor-dpi",
+        "frame-remap-32",
+        "frame-remap-64",
+        "frame-resize-input-32-100",
+        "frame-resize-input-32-133",
+        "frame-resize-input-32-200",
+        "frame-resize-input-64-100",
+        "frame-resize-input-64-133",
+        "frame-resize-input-64-200",
+        "ibus-supervision",
+        "ime-process-32-32",
+        "ime-process-64-64",
+        "launcher",
+        "launcher-clean",
+        "odd-geometry-32",
+        "odd-geometry-64",
+        "prefix-settings",
+        "shape",
+        "systray",
+        "systray-gnome",
+        "systray-gnome-192",
+        "systray-x11",
+        "upgrade",
+        "winebth-registry"
+      ],
+      "passed": 29
+    },
+    "distinct_groups": 35,
+    "full_regression": false,
+    "runtime_verified": true,
+    "account_used": false,
+    "host_desktop_used": false,
+    "upgrade": {
+      "previous_package_version": "5.0.13.8035-12",
+      "associations": {
+        "fresh": {
+          "docx": "Wine.OfficeDocument",
+          "xlsx": "Wine.OfficeDocument",
+          "pptx": "Wine.OfficeDocument",
+          "pdf": "pdffile"
+        },
+        "upgrade": {
+          "docx": "Wine.OfficeDocument",
+          "xlsx": "WeComTest.Sheet",
+          "pptx": "Wine.OfficeDocument",
+          "pdf": "pdffile"
+        },
+        "same-version": {
+          "docx": "Wine.OfficeDocument",
+          "xlsx": "WeComTest.Sheet",
+          "pptx": "Wine.OfficeDocument",
+          "pdf": "pdffile"
+        },
+        "recovered": {
+          "docx": "Wine.OfficeDocument",
+          "xlsx": "Wine.OfficeDocument",
+          "pptx": "Wine.OfficeDocument",
+          "pdf": "pdffile"
+        }
+      },
+      "account_used": false,
+      "main_desktop_used": false,
+      "fresh_prefix_reclaimed_after_archived_phase": true,
+      "busy_prefix_unchanged": true,
+      "running_client_continued": true,
+      "previous_package_restart_required": true,
+      "normal_exit_left_background": true,
+      "startup_guard_preserved": true,
+      "old_adapter_and_zero_meeting_dpi_removed": true,
+      "nonzero_meeting_dpi_preserved": true,
+      "private_data_preserved": true,
+      "same_version_not_recopied": true,
+      "same_version_stale_combase_repaired": true,
+      "same_version_missing_licensing_repaired": true,
+      "same_version_missing_user32_repaired": true,
+      "same_version_missing_msftedit_repaired": true,
+      "same_version_missing_ole32_repaired": true,
+      "same_version_missing_gdiplus_repaired": true,
+      "system_registry_recovered": true,
+      "first_start_without_7z_7zz_7za": true,
+      "template_unchanged": true,
+      "passed": true
+    },
+    "popup_render_order": [
+      "active",
+      "late",
+      "move"
+    ],
+    "caption_composition_phases": 35,
+    "resize_input_checks": 120,
+    "documents": {
+      "open_cases": 8,
+      "bits": [
+        32,
+        64
+      ],
+      "formats": [
+        "docx",
+        "xlsx",
+        "pptx",
+        "pdf"
+      ],
+      "docx_opened_in_wps": true,
+      "entry_point": "ShellExecuteExW",
+      "docx_sha256": "14804e13a82d060abd9d8fa8de57ce59dd5eedd25ecb2d9f7ada9e75db1a45ae",
+      "chat_double_click_tested": false
+    },
+    "retests": [
+      {
+        "group": "upgrade",
+        "failure": "首次启动在 60 秒内没有观察到符合条件的窗口。",
+        "result": "原时限复测通过"
+      },
+      {
+        "group": "upgrade",
+        "failure": "旧包导入注册表后未确认目录空闲。尚未进入升级阶段，具体原因未确定。",
+        "result": "四阶段复测通过，另做 8 轮写注册表与等待退出检查均通过"
+      },
+      {
+        "group": "systray-x11",
+        "failure": "只读隔离环境下私有 D-Bus 无法查询 AppArmor 策略。",
+        "result": "独立 Xvfb 和私有 D-Bus 下 116 项通过"
+      },
+      {
+        "group": "launcher",
+        "failure": "并行运行时启动器无法确认 Wine 进程状态并中止，具体原因未确定。",
+        "result": "单独复测通过"
+      }
+    ]
+  },
+  "real_client": {
+    "status": "not_run",
+    "full_regression": false,
+    "executed": 0
+  },
+  "reported_environment": {
+    "debian_sid_xfce_x11": "not_run",
+    "ubuntu_26_04_wayland": "not_run"
+  }
 }

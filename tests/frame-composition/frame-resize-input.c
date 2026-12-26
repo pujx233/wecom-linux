@@ -16,13 +16,15 @@ static void record(const char *event)
     RECT rect;
     GetWindowRect(owner, &rect);
     printf("{\"event\":\"%s\",\"rect\":[%ld,%ld,%ld,%ld],\"frame\":%lu,\"body\":%lu,"
-           "\"shadow\":%lu,\"shadow_exstyle\":%lu,\"expected_shadow_exstyle\":%lu,\"shadow_presses\":%u,"
+           "\"caption\":%lu,\"shadow\":%lu,\"shadow_exstyle\":%lu,\"expected_shadow_exstyle\":%lu,"
+           "\"shadow_presses\":%u,"
            "\"client_presses\":%u,\"caption_presses\":%u,\"enters\":%u,\"exits\":%u,"
            "\"backdrop_presses\":%u,\"nc_presses\":%u,\"size_commands\":%u,\"pressed_size_commands\":%u,"
            "\"corrections\":%u,\"cursor_hit\":%u,\"button_hit\":%u,\"button_down\":%d,\"border\":[%d,%d]}\n",
            event, rect.left, rect.top, rect.right, rect.bottom,
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_wm_window"),
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_whole_window"),
+           (unsigned long)(ULONG_PTR)GetPropA(caption, "__wine_x11_whole_window"),
            (unsigned long)(ULONG_PTR)GetPropA(shadow, "__wine_x11_whole_window"),
            (unsigned long)GetWindowLongW(shadow, GWL_EXSTYLE), (unsigned long)shadow_exstyle, shadow_presses,
            client_presses, caption_presses, enters, exits,
