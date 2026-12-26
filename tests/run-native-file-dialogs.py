@@ -11,6 +11,7 @@ import time
 
 from gi.repository import Gio, GLib
 
+DOCUMENTS = ("docx", "xlsx", "pptx", "pdf")
 MODES = (
     "open", "initial-folder", "view-required", "view-late", "view-ok", "view-ok-veto",
     "view-close", "view-close-notimpl", "view-reuse", "cancel", "folder", "veto",
@@ -19,7 +20,7 @@ MODES = (
     "slow-close", "custom", "reuse", "reuse-custom", "reuse-setfolder", "early-response",
     "provider-exit-before-reply", "quit", "invalid-uri", "invalid-response", "invalid-filter",
     "missing-file", "provider-exit", "spoof", "unavailable", "manager-dir", "manager-one",
-    "manager-two", "manager-explorer", "manager-fallback",
+    "manager-two", "manager-explorer", "manager-fallback", *(f"document-{ext}" for ext in DOCUMENTS),
 )
 
 parser = argparse.ArgumentParser(description="Exercise the native bridge using a private mock D-Bus service.")
@@ -99,6 +100,8 @@ for bits, compiler in ((32, "i686-w64-mingw32-gcc"), (64, "x86_64-w64-mingw32-gc
     )
 files = root / "中文目录"
 files.mkdir(exist_ok=True)
+for ext in DOCUMENTS:
+    (files / f"示例 01.{ext}").write_text("QA only\n")
 a = files / "文件 空格'引号$().txt"
 b = files / "第二个.LOG"
 a.write_text("QA only\n")
@@ -282,9 +285,9 @@ for bits in (32, 64):
         (root / f"review-{bits}-{mode}.log").write_text(r.stdout + r.stderr)
         result = next((json.loads(s) for s in r.stdout.splitlines() if s.startswith('{"hr"')), None)
         assert r.returncode == 0 and result, (bits, mode, r.returncode, r.stdout, r.stderr)
-        if mode.startswith("manager-"):
+        if mode.startswith(("manager-", "document-")):
             assert result["hr"] == 0, result
-            if mode != "manager-dir":
+            if mode.startswith("manager-") and mode != "manager-dir":
                 deadline = time.monotonic() + 5
                 while len(manager_calls) == manager_before and time.monotonic() < deadline:
                     time.sleep(0.02)
@@ -295,12 +298,15 @@ for bits in (32, 64):
                     if mode in ("manager-one", "manager-explorer")
                     else actual == [a.as_uri(), b.as_uri()]
                 ), actual
-            if mode in ("manager-dir", "manager-fallback"):
+            if mode in ("manager-dir", "manager-fallback") or mode.startswith("document-"):
                 deadline = time.monotonic() + 5
                 while len(open_log.read_text().splitlines()) == open_before and time.monotonic() < deadline:
                     time.sleep(0.02)
                 assert len(open_log.read_text().splitlines()) == open_before + 1, (bits, mode)
-                assert json.loads(open_log.read_text().splitlines()[-1]) == [str(files)]
+                expected = str(files)
+                if mode.startswith("document-"):
+                    expected = (files / ("示例 01." + mode.removeprefix("document-"))).as_uri()
+                assert json.loads(open_log.read_text().splitlines()[-1]) == [expected]
         else:
             assert result["owner_enabled"] and result["callbacks_valid"], result
             assert not result["stale_result"], result
@@ -384,6 +390,7 @@ for bits in (32, 64):
                     runtime / f"lib/wine/{arch}/comdlg32.dll",
                     runtime / f"lib/wine/{arch}/shell32.dll",
                     runtime / f"lib/wine/{arch}/explorer.exe",
+                    runtime / f"lib/wine/{arch}/winebrowser.exe",
                 )
             },
         },

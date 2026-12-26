@@ -213,6 +213,14 @@ with context as env:
                 report['phases'].append(sample)
 
         def check_caption():
+            # Keep the title mapped and change only the body region in both directions.
+            for phase, expected in [('rounded', [0, 0]), ('rectangular', [0xffff0000, 0xff01ff01])]:
+                advance(phase, layout=True)
+                corners = [pixel(frame, x, 4) for x in (4, 323)]
+                inside = [pixel(frame, x, 12) for x in (12, 42, 110)]
+                passed = corners == expected and inside == [0xffff0000, 0xff01ff01, 0xff00ff00]
+                report['phases'].append(dict(phase=phase, corners=corners, inside=inside, passed=passed))
+
             # The last source column (321) is outside the layout but maps to its last column (319).
             advance('dirty-edge')
             edge = [pixel(frame, x, 12) for x in (8, 319, 322, 323)]

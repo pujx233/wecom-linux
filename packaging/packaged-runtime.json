@@ -4,7 +4,7 @@
     "ntdll.so": "a513b298a48ac2f561d5deac17035c85c8bbf893e54de4398057b9cb771635cd",
     "ntdll-i386.dll": "66b5cc01bd112a0e354c478a1a2c2634fd8c899476801ccad99c310f450f29c2",
     "win32u.so": "e3d2b93787e201c0935da4a51b203bb5ac77f59dc9d9ffb9a25b20a30172b522",
-    "winex11.so": "daace23c784e4687124df239d73f143f0f1f5b5143980a69e3cfdfb8cbd008fe",
+    "winex11.so": "c9027ed309dca5f9eb3a98b54ba09e6030230c33566e7a7608e9b6d3ec83a219",
     "wineps.so": "797fa822d46eb686a5c8d465824619878e3bd10e09c6c1ef07c5322ed80a2ebf",
     "imm32-i386.dll": "23287b557e1cf86d3a444c4d02dd6dd5667f070b5ab2111da1996da8eba7f637",
     "imm32-x86_64.dll": "c85a236e2c12fa81989c1bd3528e1ed36fc121b31b8290c81f928a3c11100dde",
@@ -47,9 +47,9 @@
     "dwmapi-x86_64.dll": "9afa4412605d5fa9ec5b8ade8cf9a8ed1239e4d350479cdb9aaaeaa028a8300c"
   },
   "wine_pe_debug_removed": true,
-  "patched_tree": "d2c0265dc2fbcb36fe84401d22bdf643eb839c13",
-  "wine_runtime_sha256": "cd87612946e94e340de8f2ca745597f7d6e301c5543179b47c888984bac286f5",
-  "launcher_sha256": "e8cc3ccd647d0ccc5c74be14dcfc63dfc5c1a4141c03613528a078be629ffa74",
+  "patched_tree": "9023fcac9b475f5a609a9dfbd097e82cd0594248",
+  "wine_runtime_sha256": "f7528cf824164611b6bf6a537d89378bc11659697739dd20c8ecb10c762ffbe0",
+  "launcher_sha256": "610b4d47dd3a6479a0a54726112e8fa08ecdce04695bc284b426f6b522211c54",
   "wemail_application_sha256": {
     "WeMail.exe": "f03b3f3b8c2891ae420f348e68072128f9224da7831b0aa1e37a6db42d8d9343",
     "platforms/qwindows.dll": "440b7e9370392945f3bbc632f606aa04ee09f05258d73cdee14a5d643c0f496c"

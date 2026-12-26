@@ -6,6 +6,8 @@
 
 | 问题 | 已有证据或改动 | 待确认 |
 | --- | --- | --- |
+| [#39 保存至微盘弹窗发白](https://github.com/pujx233/wecom-linux/issues/39) | 旧版把 RGB 正文复制至 ARGB 窗口时清空了透明度，标题栏还会遮住正文。调整客户区提交与标题栏合成后，XFCE 下目录、按钮和标题均可读 | Debian sid 原机复核 |
+| [#40 主窗口上方圆角黑块](https://github.com/pujx233/wecom-linux/issues/40) | 标题栏越过正文圆角，恢复窗口时把区域外的黑色带到了屏幕上。现随两个窗口的形状变化重新取交集 | Debian sid 原机复核 |
 | [#3 界面缩放](https://github.com/pujx233/wecom-linux/issues/3) | 从两个旧版升级及同版启动通过。自动、临时指定与保留手工 DPI 的路径有单独用例。模拟 GNOME 物理布局且 X11 未提供 DPI 时，200% 主屏取 192 DPI | 双屏会议中缩放回切可将普通主窗放大到跨屏，见会议-3 |
 | [#5 拖动黑边、最大化闪黑](https://github.com/pujx233/wecom-linux/issues/5) | 修订版在 GNOME Wayland 下最大化文档和微盘时仍有[短暂局部黑条](wine-validation.md#六项失败)，未见整窗黑屏 | 定位最大化过渡时露出黑色的绘制区域，在 KDE 两屏分别设为 130% 和 200% 时复核 |
 | [#12 拖动时标题栏抖动](https://github.com/pujx233/wecom-linux/issues/12) | GNOME 46 X11、120 DPI 下，[修订前首次慢拖](wine-validation.md#120-dpi-标题栏专项)松手后按钮偏移 1 像素。修订版相同起点与大小下首轮及追加 27 轮均未见相对偏移，宽度 1350、1351 时各项按钮操作通过 | 首次偏移的触发条件和报告者的 Intel 显卡环境待复核。鼠标从关闭按钮横移到标题栏空白处时可能保留高亮，移入正文后恢复 |
@@ -25,6 +27,8 @@
 窗口状态、层级与绘制的技术依据见[共享外框设计](window-management-refactor.md)。GNOME Wayland 下的结果只覆盖相应的 XWayland 路径，GNOME 原生 X11、KDE 和 XFCE 的报告需分别核对。
 
 ## 文件与剪贴板
+
+- [#37 双击 DOCX 无响应](https://github.com/pujx233/wecom-linux/issues/37)。旧版的 Wine 缺少文件关联，打开请求在送到桌面前就失败。现在 DOCX、XLSX、PPTX 沿用 PDF 的桌面打开路径。Ubuntu 26.04 下已核对 WPS 中的 DOCX 文件名与正文，聊天附件双击仍需用真实样本复核。
 
 - [#32 聊天附件无法粘贴](https://github.com/pujx233/wecom-linux/issues/32)。旧版提供的 URI 列表在 Dolphin 可用，Thunar 提示剪贴板为空。补充复制格式后，两者都能粘贴英文名和含空格的中文名附件，落盘内容与原件一致。
 - [#33 另存为的文档目录](https://github.com/pujx233/wecom-linux/issues/33)。旧版的“文档”打开 Wine 用户目录。实测文档、桌面、下载、图片都能保存到指定的 XDG 目录，原账号目录 `Documents/WXWork` 保持不变。

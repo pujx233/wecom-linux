@@ -116,6 +116,10 @@ GNOME Shell 有时仍按上一帧的位置排列候选框。因此，在使用�
 
 ## 文件、剪贴板与通知
 
+### 附件打开方式
+
+私有 Wine 的 `wine.inf` 在初始化和升级时为 DOCX、XLSX、PPTX 注册 `Wine.OfficeDocument`。扩展名和打开命令均采用 `FLG_ADDREG_NOCLOBBER`，保留已有的默认值。`ShellExecuteExW` 按文件关联启动 `winebrowser.exe`，由它把文件 URI 交给桌面默认应用。PDF 继续使用 `pdffile`。若扩展名没有关联，Wine 会先返回 `SE_ERR_NOASSOC`，桌面端收不到请求。
+
 ### 文件选择器
 
 普通 `IFileDialog` 通过 `org.freedesktop.portal.FileChooser` 打开系统文件选择器。旧式对话框、带自定义控件的对话框，以及需要 `IShellBrowser` 的 COM 回调使用 Wine 自带的文件视图。

@@ -561,7 +561,7 @@ index 10ccb6e1413c..c0dae787087c 100644
  /* driver.c */
  extern const struct gdi_dc_funcs null_driver;
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 1f910400893d..17ca47dc8048 100644
+index 1f910400893d..987f33e78070 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
 @@ -24,6 +24,7 @@
@@ -628,7 +628,7 @@ index 1f910400893d..17ca47dc8048 100644
          else if (color_info->bmiHeader.biCompression == BI_RGB) alpha_bits = 0xff000000;
          else
          {
-@@ -1832,28 +1849,58 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -1832,28 +1849,60 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      if (shape_changed)
      {
  #ifdef HAVE_LIBXSHAPE
@@ -638,7 +638,7 @@ index 1f910400893d..17ca47dc8048 100644
 +        BOOL use_alpha = alpha_mask && ximage->depth == 32 && !window_surface->shape_region &&
 +                         window_surface->color_key == CLR_INVALID;
 +        struct x11drv_win_data *data;
-+        BOOL grouped = FALSE;
++        BOOL grouped = FALSE, keep_shape = use_alpha;
 +        Pixmap shape = None;
 +
 +        /* Top-level ARGB pixels already describe the visual shape. Keep the alpha-derived
@@ -657,13 +657,15 @@ index 1f910400893d..17ca47dc8048 100644
 +        if ((data = get_win_data( window_surface->hwnd )))
 +        {
 +            grouped = data->frame_owner || data->frame_window;
++            /* Retain the caption's own mask, including an explicit region, for body shape changes. */
++            if (data->frame_caption) keep_shape = TRUE;
 +            release_win_data( data );
 +        }
 +        /* Transparent child pixels must not clip the other windows in their native group. */
 +        XShapeCombineMask( gdi_display, surface->window, ShapeBounding, 0, 0,
 +                           use_alpha && !grouped ? None : shape, ShapeSet );
-+        set_window_surface_input_shape( window_surface->hwnd, surface->window, use_alpha ? shape : None );
-+        if (!use_alpha && shape) XFreePixmap( gdi_display, shape );
++        set_window_surface_input_shape( window_surface->hwnd, surface->window, keep_shape ? shape : None );
++        if (!keep_shape && shape) XFreePixmap( gdi_display, shape );
  #endif /* HAVE_LIBXSHAPE */
      }
  
@@ -697,7 +699,7 @@ index 1f910400893d..17ca47dc8048 100644
  
      return TRUE;
  }
-@@ -1954,21 +2001,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+@@ -1954,21 +2003,49 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
  
  static BOOL enable_direct_drawing( struct x11drv_win_data *data, BOOL layered )
  {
@@ -748,7 +750,7 @@ index 1f910400893d..17ca47dc8048 100644
  
      TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
  
-@@ -1992,9 +2067,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -1992,9 +2069,39 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
          *surface = NULL;  /* indicate that we want to draw directly to the window */
          goto done; /* draw directly to the window */
      }
@@ -934,10 +936,10 @@ index 000000000000..0d2cc3e378f6
 +    return TRUE;
 +}
 diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
-index d79d000fbdc1..786bf87762d7 100644
+index d79d000fbdc1..a4b6c2aedb7e 100644
 --- a/dlls/winex11.drv/init.c
 +++ b/dlls/winex11.drv/init.c
-@@ -228,7 +228,21 @@ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
+@@ -228,15 +228,31 @@ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
      return FALSE;
  }
  
@@ -956,19 +958,22 @@ index d79d000fbdc1..786bf87762d7 100644
 +    return TRUE;
 +}
 +
-+void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, int mode )
++void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, BOOL present )
  {
      struct x11drv_escape_set_drawable escape =
      {
-@@ -237,6 +251,7 @@ void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode )
+         .code = X11DRV_SET_DRAWABLE,
+         .drawable = drawable,
          .dc_rect = *rect,
-         .mode = mode,
+-        .mode = mode,
++        .mode = IncludeInferiors,
++        .present = present,
      };
 +    if (visual) escape.visual = *visual;
      NtGdiExtEscape( hdc, NULL, 0, X11DRV_ESCAPE, sizeof(escape), (LPSTR)&escape, 0, NULL );
  }
  
-@@ -287,10 +302,11 @@ static void x11drv_client_surface_detach( struct client_surface *client )
+@@ -287,10 +303,11 @@ static void x11drv_client_surface_detach( struct client_surface *client )
      }
  }
  
@@ -981,7 +986,7 @@ index d79d000fbdc1..786bf87762d7 100644
      int mask = 0;
  
      changes.x = rect.left;
-@@ -304,10 +320,21 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
+@@ -304,10 +321,21 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
      if (changes.height != surface->changes.height) mask |= CWHeight;
      if (!mask) return;
  
@@ -998,21 +1003,21 @@ index d79d000fbdc1..786bf87762d7 100644
 +    if (surface->hdc_src && (mask & (CWWidth | CWHeight)))
 +    {
 +        SetRect( &rect, 0, 0, changes.width, changes.height );
-+        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, IncludeInferiors );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, FALSE );
 +    }
  }
  
  static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_surface *surface )
-@@ -354,7 +381,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
+@@ -354,7 +382,7 @@ static void client_surface_update_offscreen( HWND hwnd, struct x11drv_client_sur
          OffsetRect( &rect, -rect.left, -rect.top );
          surface->hdc_dst = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
          surface->hdc_src = NtGdiOpenDCW( &device_str, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
 -        set_dc_drawable( surface->hdc_src, surface->window, &rect, IncludeInferiors );
-+        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, IncludeInferiors );
++        set_dc_drawable( surface->hdc_src, surface->window, &surface->visual, &rect, FALSE );
  
  #ifdef SONAME_LIBXCOMPOSITE
          if (usexcomposite) pXCompositeRedirectWindow( gdi_display, surface->window, CompositeRedirectManual );
-@@ -374,7 +401,7 @@ static void x11drv_client_surface_update( struct client_surface *client )
+@@ -374,7 +402,7 @@ static void x11drv_client_surface_update( struct client_surface *client )
      struct x11drv_client_surface *surface = impl_from_client_surface( client );
      HWND hwnd = client->hwnd;
  
@@ -1021,7 +1026,7 @@ index d79d000fbdc1..786bf87762d7 100644
      client_surface_update_offscreen( hwnd, surface );
  }
  
-@@ -382,27 +409,31 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+@@ -382,27 +410,41 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
  {
      struct x11drv_client_surface *surface = impl_from_client_surface( client );
      HWND hwnd = client->hwnd, toplevel = client->toplevel;
@@ -1036,7 +1041,8 @@ index d79d000fbdc1..786bf87762d7 100644
 +    if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
 +    {
 +        if (!get_window_visual( window, &visual )) return;
-+        set_dc_drawable( surface->hdc_dst, window, &visual, &rect_dst, IncludeInferiors );
++        surface->notify_frame = visual.depth == 32 && X11DRV_get_wm_window( toplevel ) != window;
++        set_dc_drawable( surface->hdc_dst, window, &visual, &rect_dst, TRUE );
 +    }
  
      /* if window is exclusive fullscreen, ignore the window region clipping rules */
@@ -1055,11 +1061,20 @@ index d79d000fbdc1..786bf87762d7 100644
      NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
 -                     surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
 +                     surface->hdc_src, 0, 0, surface->changes.width, surface->changes.height, SRCCOPY, 0 );
++    /* The renderer can be in another process. Queue the notification on the
++     * blitting connection so the frame owner never samples the preceding image. */
++    if (surface->notify_frame)
++    {
++        XEvent event = {.xclient = {.type = ClientMessage, .window = window, .format = 32,
++                                    .message_type = x11drv_atom(_WINE_FRAME_PRESENT),
++                                    .data.l = {rect_dst.left, rect_dst.top, rect_dst.right, rect_dst.bottom}}};
++        XSendEvent( gdi_display, window, False, NoEventMask, &event );
++    }
 +    client_surface_update_geometry( hwnd, surface, TRUE );
      XFlush( gdi_display );
  
      if (region) NtGdiDeleteObjectApp( region );
-@@ -443,6 +474,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
+@@ -443,6 +485,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
  
      if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
      surface->colormap = colormap;
@@ -1067,7 +1082,7 @@ index d79d000fbdc1..786bf87762d7 100644
      rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
      if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
  
-@@ -623,11 +655,14 @@ static const struct user_driver_funcs x11drv_funcs =
+@@ -623,11 +666,14 @@ static const struct user_driver_funcs x11drv_funcs =
      .pVkKeyScanEx = X11DRV_VkKeyScanEx,
      .pNotifyIMEStatus = X11DRV_NotifyIMEStatus,
      .pSetIMECompositionRect = X11DRV_SetIMECompositionRect,
@@ -1083,7 +1098,7 @@ index d79d000fbdc1..786bf87762d7 100644
      .pSystrayDockInsert = X11DRV_SystrayDockInsert,
      .pSystrayDockClear = X11DRV_SystrayDockClear,
 diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
-index 697bd5a6b2ae..98a433c62a48 100644
+index 697bd5a6b2ae..7bdea30c6306 100644
 --- a/dlls/winex11.drv/opengl.c
 +++ b/dlls/winex11.drv/opengl.c
 @@ -1321,7 +1321,7 @@ static BOOL x11drv_pbuffer_create( HDC hdc, int format, SIZE size, BOOL largest,
@@ -1091,12 +1106,12 @@ index 697bd5a6b2ae..98a433c62a48 100644
      gl->drawable = pbuffer;
      SetRect( &rect, 0, 0, gl->base.virtual_size.cx, gl->base.virtual_size.cy );
 -    set_dc_drawable( hdc, gl->drawable, &rect, IncludeInferiors );
-+    set_dc_drawable( hdc, gl->drawable, fmt->visual, &rect, IncludeInferiors );
++    set_dc_drawable( hdc, gl->drawable, fmt->visual, &rect, FALSE );
  
      TRACE( "new Pbuffer drawable as %p (%lx)\n", gl, gl->drawable );
      *drawable = &gl->base;
 diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
-index 18d2dffb80f2..7b1dd0b80186 100644
+index 18d2dffb80f2..708ec0bcf107 100644
 --- a/dlls/winex11.drv/xrender.c
 +++ b/dlls/winex11.drv/xrender.c
 @@ -49,6 +49,9 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -1109,7 +1124,15 @@ index 18d2dffb80f2..7b1dd0b80186 100644
  
  #ifndef RepeatNone  /* added in 0.10 */
  #define RepeatNone    0
-@@ -195,6 +198,7 @@ MAKE_FUNCPTR(XRenderQueryExtension)
+@@ -149,6 +152,7 @@ struct xrender_physdev
+     UINT               aa_flags;
+     int                cache_index;
+     BOOL               update_clip;
++    BOOL               present;
+     Picture            pict;
+     Picture            pict_src;
+     XRenderPictFormat *pict_format;
+@@ -195,6 +199,7 @@ MAKE_FUNCPTR(XRenderQueryExtension)
  #undef MAKE_FUNCPTR
  
  static pthread_mutex_t xrender_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1117,7 +1140,7 @@ index 18d2dffb80f2..7b1dd0b80186 100644
  
  #define MS_MAKE_TAG( _x1, _x2, _x3, _x4 ) \
            ( ( (ULONG)_x4 << 24 ) |     \
-@@ -380,6 +384,153 @@ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
+@@ -380,6 +385,153 @@ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
      return &xrender_funcs;
  }
  
@@ -1271,7 +1294,26 @@ index 18d2dffb80f2..7b1dd0b80186 100644
  /* Helper function to convert from a color packed in a 32-bit integer to a XRenderColor */
  static void get_xrender_color( struct xrender_physdev *physdev, COLORREF src_color, XRenderColor *dst_color )
  {
-@@ -2258,6 +2409,21 @@ static const struct gdi_dc_funcs xrender_funcs =
+@@ -989,6 +1141,7 @@ static INT xrenderdrv_ExtEscape( PHYSDEV dev, INT escape, INT in_count, LPCVOID
+                 enum wxr_format format = physdev->format;
+                 unsigned int i;
+ 
++                physdev->present = set->present;
+                 if (set->visual.visual)
+                 {
+                     for (i = 0; i < WXR_NB_FORMATS; ++i)
+@@ -1671,7 +1824,9 @@ static void xrender_stretch_blit( struct xrender_physdev *physdev_src, struct xr
+     }
+     else /* color -> color (can be at different depths) or mono -> mono */
+     {
+-        if (physdev_dst->pict_format->depth == 32 && physdev_src->pict_format->depth < 32)
++        /* GDI clears the spare byte on RGB copies. When presenting to a composited
++         * ARGB window it is opacity instead. Let XRender expand RGB to opaque ARGB. */
++        if (!physdev_dst->present && physdev_dst->pict_format->depth == 32 && physdev_src->pict_format->depth < 32)
+             mask_pict = get_no_alpha_mask();
+ 
+         xrender_blit( PictOpSrc, src_pict, mask_pict, dst_pict,
+@@ -2258,6 +2413,21 @@ static const struct gdi_dc_funcs xrender_funcs =
  
  #else /* SONAME_LIBXRENDER */
  

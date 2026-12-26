@@ -138,6 +138,14 @@ with desktop(qa, '3200x2000') as desktop_env:
                                              r'HKCU\Software\Tencent\WXWork', '/v', 'Version', '/reg:32'],
                                             env=env, text=True, timeout=15)
             assert version in query
+            # wineboot installs missing handlers, including on upgrade, without replacing a chosen application.
+            for ext in ('docx', 'xlsx'):
+                expected_class = 'WeComTest.Sheet' if ext == 'xlsx' and phase in ('upgrade', 'same-version') \
+                    else 'Wine.OfficeDocument'
+                association = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
+                                                       'HKCR\\.' + ext, '/ve', '/reg:32'],
+                                                      env=env, text=True, timeout=15)
+                assert expected_class in association, (phase, ext, association)
             query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
                                     r'HKCU\Software\Wine\AppDefaults\WXWork.exe\RichEdit',
                                     '/v', 'DuiLibIMEContext'], env=env, capture_output=True, timeout=15)
@@ -260,6 +268,8 @@ with desktop(qa, '3200x2000') as desktop_env:
         subprocess.run([str(old_files / 'wine/bin/wine'), 'reg', 'add', key, '/v', name,
                         '/t', 'REG_DWORD', '/d', str(value), '/f', '/reg:32'],
                        env=old_env, check=True, capture_output=True, timeout=15)
+    subprocess.run([str(old_files / 'wine/bin/wine'), 'reg', 'add', r'HKCR\.xlsx', '/ve',
+                    '/d', 'WeComTest.Sheet', '/f', '/reg:32'], env=old_env, check=True, capture_output=True, timeout=15)
     obsolete = prefix / 'wecom-compat/scripts/launch-wecom.sh'
     obsolete.write_text('#!/bin/sh\nexit 99\n')
     guard = prefix / 'wecom-compat/.startup-prepare.lock'

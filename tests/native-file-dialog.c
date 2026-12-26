@@ -233,10 +233,15 @@ static int check_manager(const char *mode)
     GetEnvironmentVariableW(L"WECOM_QA_FILES", directory, ARRAYSIZE(directory));
     swprintf(first, ARRAYSIZE(first), L"%ls\\文件 空格'引号$().txt", directory);
     swprintf(second, ARRAYSIZE(second), L"%ls\\第二个.LOG", directory);
-    if (!strcmp(mode, "manager-dir"))
+    if (!strcmp(mode, "manager-dir") || !strncmp(mode, "document-", 9))
     {
         SHELLEXECUTEINFOW exec = {.cbSize = sizeof(exec), .fMask = SEE_MASK_FLAG_NO_UI,
                                  .lpVerb = L"open", .lpFile = directory, .nShow = SW_SHOW};
+        if (!strncmp(mode, "document-", 9))
+        {
+            swprintf(first, ARRAYSIZE(first), L"%ls\\示例 01.%hs", directory, mode + 9);
+            exec.lpFile = first;
+        }
         hr = ShellExecuteExW(&exec) ? S_OK : E_FAIL;
     }
     else if (!strcmp(mode, "manager-explorer"))
@@ -313,7 +318,8 @@ int main(int argc, char **argv)
     if (view_requested && !view_close) fallback_requested = TRUE;
     calling_thread = GetCurrentThreadId();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (argc > 1 && !strncmp(argv[1], "manager-", 8)) return check_manager(argv[1]);
+    if (argc > 1 && (!strncmp(argv[1], "manager-", 8) || !strncmp(argv[1], "document-", 9)))
+        return check_manager(argv[1]);
     RegisterClassW(&cls);
     owner = CreateWindowW(cls.lpszClassName, L"原生文件选择测试", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                           300, 180, 400, 200, NULL, NULL, NULL, NULL);

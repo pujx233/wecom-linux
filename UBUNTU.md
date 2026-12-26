@@ -1,6 +1,6 @@
 # 使用与构建
 
-企业微信 Linux 适配版 5.0.13.8035-12 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
+企业微信 Linux 适配版 5.0.13.8035-13 内置 Wine 12.0-rc2。安装与升级见[下载安装](README.md#下载安装)。
 
 - [运行配置与用户目录](#运行配置与用户目录) · [显示缩放](#显示缩放) · [Wayland 截图](#wayland-截图) · [常用开关](#常用开关)
 - [系统依赖](#系统依赖) · [准备构建材料](#准备构建材料) · [构建 Wine 与辅助程序](#构建-wine-与辅助程序) · [打包 DEB](#打包-deb)
@@ -14,6 +14,8 @@
 | 启动日志 | `~/.local/share/wecom/logs/launch.log` 和 `~/.local/share/wecom/prefix/wecom-startup.log` |
 
 设置了 `XDG_DATA_HOME` 时，用户数据和日志位于 `$XDG_DATA_HOME/wecom` 下。再次启动同一版本会唤回已有窗口。
+DOCX、XLSX、PPTX 和 PDF 附件默认交给系统应用打开。若桌面上也无法打开同一文件，请先为该类型选择默认应用。
+
 升级前请完全退出企业微信。下次启动时，启动器会更新应用文件、Wine 组件和字体，并保留账号及聊天数据。
 
 启动器会核对正在运行的版本。若提示旧版仍在运行，请退出旧版后重新打开。
@@ -86,13 +88,13 @@ WECOM_DPI=auto /opt/apps/com.qq.wecom.spark/files/start.sh
 
 以下步骤在仓库根目录的同一个 Bash 会话中执行。主机需有 Git、gzip、curl、Docker、Python 3、`i686-w64-mingw32-gcc`、Binutils、`dpkg-deb`、`desktop-file-validate` 和新版 7-Zip（`7zz`）。
 
-准备包含[指定提交](patches/wine/base-revision)的本地 Wine Git 仓库。打包还需要一个[基包](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-8-rc12)来提取未登录模板和图标。可用基包的 SHA-256 列在[构建清单](packaging/release.json)的 `base_package_sha256` 中。
+准备包含[指定提交](patches/wine/base-revision)的本地 Wine Git 仓库。打包还需要一个[基包](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-12)来提取未登录模板和图标。可用基包的 SHA-256 列在[构建清单](packaging/release.json)的 `base_package_sha256` 中。
 
 将 `wine_repo` 和 `base` 改为本机路径，为本次构建选择新的工作目录。
 
 ```sh
 wine_repo=/absolute/wine-source
-base=/absolute/com.qq.wecom.spark_5.0.13.8035-8.rc12_amd64.deb
+base=/absolute/com.qq.wecom.spark_5.0.13.8035-12_amd64.deb
 work="$HOME/wecom-build"
 rev=$(cat patches/wine/base-revision)
 mkdir -p "$work/xlib-archives"
@@ -102,7 +104,7 @@ mkdir -p "$work/xlib-archives"
 
 ```sh
 xlib_source="$work/libX11-wecom-source.tar.zst"
-curl -fL https://github.com/pujx233/wecom-linux/releases/download/v5.0.13.8035-8-rc12/libX11-wecom-source.tar.zst \
+curl -fL https://github.com/pujx233/wecom-linux/releases/download/v5.0.13.8035-12/libX11-wecom-source.tar.zst \
   -o "$xlib_source"
 git -C "$wine_repo" archive --format=tar --prefix="wine-$rev/" "$rev" |
   gzip -n -4 > "$work/wine-$rev.tar.gz"
@@ -150,7 +152,7 @@ python3 packaging/package.py \
   --xlib-source "$xlib_source" \
   --installer "$installer" \
   --stage "$work/stage" \
-  --output "$work/com.qq.wecom.spark_5.0.13.8035-12_amd64.deb"
+  --output "$work/com.qq.wecom.spark_5.0.13.8035-13_amd64.deb"
 ```
 
 [打包脚本](packaging/package.py)装配模板、客户端、运行库和辅助程序，剥离 Wine PE 调试节并校验其余区段，最后对重复文件去重。

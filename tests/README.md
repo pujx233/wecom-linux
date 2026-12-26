@@ -122,9 +122,9 @@ python3 tests/run-suite.py \
 | `restore-taskbar-32/64` | 最小化并取消映射后，从任务栏请求激活。窗口管理器先清除 `_NET_WM_STATE_HIDDEN`，再映射窗口并报告 `NormalState`。驱动不重复请求最小化，Win32 前台与 X11 键盘焦点均回到原窗 |
 | `frame-remap-32/64` | WM 撤管时按 GTK 边距重挂、重显位置保持。隐藏显式移动、首次 Map 位置、无阴影/无外框与最大化还原对照 |
 | `odd-geometry-32/64` | 三种 DPI 感知模式、有无外框下的奇数物理位置与尺寸、静止时消息计数、后续宿主移动与应用请求，以及不同泵线程 DPI |
-| `frame-sync`、`frame-reuse`、`frame-compositor`、`frame-compositor-dpi`、`frame-resize-input` | 同步计数与缓冲复用、标题栏混色、跨 DPI 位图上传、更换所属窗口后的点击、正文单独重绘、隐藏阴影对布局的影响。32/64 位和 100%/133%/200% 下的八方向及圆角缩放、命中与按键消息、应用拒绝缩放、主体点击、连续输入形状和阴影穿透 |
+| `frame-sync`、`frame-reuse`、`frame-compositor`、`frame-compositor-dpi`、`frame-resize-input` | 同步计数与缓冲复用、标题栏混色和圆角区域切换、跨 DPI 位图上传、更换所属窗口后的点击、正文单独重绘、隐藏阴影对布局的影响。32/64 位和 100%/133%/200% 下的八方向及圆角缩放、命中与按键消息、应用拒绝缩放、主体点击、连续输入形状和阴影穿透 |
 | `surface-transition`、`own-dc`、`surface-lock` | 直接绘制与内存表面切换像素保留、CS_OWNDC 与 USER 锁顺序 |
-| `resize`、`extents-*`、`foreign`、`foreign-gl`、`foreign-dc`、`roles`、`roles-32`、`input`、`create`、`cards`、`native-size` | 尺寸与边距同步、跨进程 GDI 与 GL 窗口改尺寸后的首帧颜色。双架构角色声明、owner/parent 与原生父节点、晚创建及重挂生命周期。成员卡排层与尺寸边界 |
+| `resize`、`extents-*`、`foreign`、`foreign-gl`、`foreign-dc`、`roles`、`roles-32`、`input`、`create`、`cards`、`native-size` | 尺寸与边距同步、跨进程 GDI 与 GL 窗口改尺寸后的首帧颜色、ARGB 弹窗正文和半透明标题栏的实际像素。双架构角色声明、owner/parent 与原生父节点、晚创建及重挂生命周期。成员卡排层与尺寸边界 |
 | `frame-configure-ack-32/64` | 1×1 实际窗口与 2×2 合成回执不产生重复配置。解除约束后的显式尺寸请求仍更新 Win32、正文和外框 |
 
 `state-refresh` 用初始原生矩形明确设置宿主还原位置，核对还原前的状态后再执行应用刷新。
@@ -136,7 +136,7 @@ python3 tests/run-suite.py \
 | `ime-caret`、`ime-rime` | 在同一编辑区换字体和重建插入符、切换输入区、未配置的窗口类，以及可选的 Rime 跨屏候选位置 |
 | `ime-*`、`ime-process-*`、`xim-*` | 32/64 位与跨进程组合输入、候选定位优先级、XIC 生命周期、IBus 重启重连、私有 libX11 回调派发 |
 | `message-waits` | 32/64 位跨进程子窗口销毁、COM 代理释放计数、投递失败后重新调度和嵌套消息。共享输入队列中，父线程处理光标更新后，子窗口应收到 F9 的 `WM_KEYDOWN` |
-| `selection-contracts`、`native-dialogs` | 32/64 位文档及桌面目录映射、从导航树选择下载和图片后的实际文件路径、手输路径与 `WS_EX_NOACTIVATE` 契约，以及 84 项 Portal/Shell View 文件对话框用例 |
+| `selection-contracts`、`native-dialogs` | 32/64 位文档及桌面目录映射、从导航树选择下载和图片后的实际文件路径、手输路径与 `WS_EX_NOACTIVATE` 契约，以及 Portal/Shell View 文件对话框和 DOCX、XLSX、PPTX、PDF 打开路径（共 92 项） |
 | `clipboard`、`clipboard-bitmap`、`clipboard-ole` | 文件 URI 列表、文件管理器的复制格式、32/64 位 Xdnd 拖入时的文本回退与文件优先级、位图及跨架构 OLE `IDataObject` 剪贴板 |
 | `cursor-32/64`、`mouse-queue`、`gdiplus`、`popup-focus-32/64`、`preview-shadow` | 外进程光标像素、鼠标消息合并、GDI+ 缩放渲染、非受管弹窗焦点及预览阴影 |
 

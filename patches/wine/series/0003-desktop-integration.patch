@@ -2254,3 +2254,36 @@ index 97fa8c798c9c..a832db53ae3c 100644
  
  #ifdef __cplusplus
  }
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 3ca8f7b6adc7..07c722633998 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -229,6 +229,7 @@ Control="System\CurrentControlSet\Control"
+ HKCR,.chm,,2,"chm.file"
+ HKCR,.cpl,,2,"cplfile"
+ HKCR,.crt,,2,"CERFile"
++HKCR,.docx,,2,"Wine.OfficeDocument"
+ HKCR,.hlp,,2,"hlpfile"
+ HKCR,.inf,,2,"inffile"
+ HKCR,.ini,,2,"inifile"
+@@ -236,9 +237,11 @@ HKCR,.lnk,,2,"lnkfile"
+ HKCR,.msi,,2,"Msi.Package"
+ HKCR,.msp,,2,"Msi.Patch"
+ HKCR,.pdf,,2,"pdffile"
++HKCR,.pptx,,2,"Wine.OfficeDocument"
+ HKCR,.reg,,2,"regfile"
+ HKCR,.rtf,,2,"rtffile"
+ HKCR,.wri,,2,"wrifile"
++HKCR,.xlsx,,2,"Wine.OfficeDocument"
+ HKCR,*\shellex\ContextMenuHandlers,,16
+ HKCR,AppID\{B8C54A54-355E-11D3-83EB-00A0C92A2F2D},,2,"Windows Media Player"
+ HKCR,Applications\wmplayer.exe,,2,"Windows Media Player"
+@@ -296,6 +299,8 @@ HKCR,rtffile\shell\print\command,,2,"""%16422%\Windows NT\Accessories\wordpad.ex
+ HKCR,txtfile,,2,"Text Document"
+ HKCR,txtfile\shell\open\command,,2,"""%11%\notepad.exe"" ""%1"""
+ HKCR,txtfile\shell\print\command,,2,"""%11%\notepad.exe"" /p ""%1"""
++HKCR,Wine.OfficeDocument,,2,"Office Document"
++HKCR,Wine.OfficeDocument\shell\open\command,,2,"""%11%\winebrowser.exe"" ""%1"""
+ HKCR,wrifile\shell\open\command,,2,"""%16422%\Windows NT\Accessories\wordpad.exe"" ""%1"""
+ HKCR,wrifile\shell\print\command,,2,"""%16422%\Windows NT\Accessories\wordpad.exe"" /p ""%1"""
+ HKCR,xmlfile,,2,"XML Document"

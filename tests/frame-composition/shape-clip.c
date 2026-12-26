@@ -134,6 +134,8 @@ int main(int argc, char **argv)
     previous = SelectObject(dc, bitmap);
     if (caption)
     {
+        /* The title can extend into both holes of the body's rounded region. */
+        pixels[319] = pixels[320] = pixels[321] = 0x01010101;
         draw_buttons(pixels, size.cx);
         blend.SourceConstantAlpha = 128;
     }
@@ -173,6 +175,14 @@ int main(int argc, char **argv)
             POINT past_edge = {3, 0};
             BLENDFUNCTION faint = {AC_SRC_OVER, 0, 64, AC_SRC_ALPHA};
             if (UpdateLayeredWindow(overlay, NULL, NULL, &size, dc, &past_edge, 0, &faint, ULW_ALPHA)) return 20;
+        }
+        else if (!strcmp(command, "rounded") || !strcmp(command, "rectangular"))
+        {
+            HRGN region = NULL;
+            if (!strcmp(command, "rounded") && !(region = CreateRoundRectRgn(0, 0, 321, 241, 32, 32))) return 28;
+            if (!SetWindowRgn(body, region, TRUE)) return 29;
+            InvalidateRect(body, NULL, FALSE);
+            UpdateWindow(body);
         }
         else if (!strcmp(command, "dirty-edge"))
         {

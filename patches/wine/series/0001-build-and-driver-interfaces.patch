@@ -227,7 +227,7 @@ index b10be2c519b6..115cddb6f4b6 100644
  	window.c \
  	wintab.c \
 diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
-index b1d058f6c9c3..06cf52110e4e 100644
+index b1d058f6c9c3..9bf10d03682a 100644
 --- a/dlls/winex11.drv/x11drv.h
 +++ b/dlls/winex11.drv/x11drv.h
 @@ -170,6 +170,7 @@ extern BOOL X11DRV_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT botto
@@ -266,7 +266,15 @@ index b1d058f6c9c3..06cf52110e4e 100644
  extern const struct gdi_dc_funcs *X11DRV_XRender_Init(void);
  
  extern BOOL visual_from_pixel_format( int format, XVisualInfo *visual );
-@@ -371,6 +379,7 @@ struct x11drv_client_surface
+@@ -354,6 +362,7 @@ struct x11drv_escape_set_drawable
+     enum x11drv_escape_codes code;         /* escape code (X11DRV_SET_DRAWABLE) */
+     Drawable                 drawable;     /* X drawable */
+     int                      mode;         /* ClipByChildren or IncludeInferiors */
++    BOOL                     present;      /* destination of a non-layered client presentation */
+     RECT                     dc_rect;      /* DC rectangle relative to drawable */
+     XVisualInfo              visual;       /* X visual used by drawable, may be unspecified if no change is needed */
+ };
+@@ -371,14 +380,17 @@ struct x11drv_client_surface
      XWindowChanges changes;
      Colormap colormap;
      Window window;
@@ -274,17 +282,18 @@ index b1d058f6c9c3..06cf52110e4e 100644
  
      HDC hdc_src;
      HDC hdc_dst;
-@@ -378,7 +387,8 @@ struct x11drv_client_surface
++    BOOL notify_frame;
+ };
  
  extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
  
 -extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
 +extern BOOL get_window_visual( Window window, XVisualInfo *visual );
-+extern void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, int mode );
++extern void set_dc_drawable( HDC hdc, Drawable drawable, const XVisualInfo *visual, const RECT *rect, BOOL present );
  extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
  extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
  
-@@ -389,6 +399,7 @@ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
+@@ -389,6 +401,7 @@ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
  /* thread-local host-only window, for X11 relative position tracking */
  struct host_window
  {
@@ -292,7 +301,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
      LONG refcount;
      Window window;
      BOOL destroyed; /* host window has already been destroyed */
-@@ -416,6 +427,7 @@ struct x11drv_thread_data
+@@ -416,6 +429,7 @@ struct x11drv_thread_data
      HWND     last_focus;           /* last window that had focus */
      HWND     keymapnotify_hwnd;    /* window that should receive modifier release events */
      XIM      xim;                  /* input method */
@@ -300,7 +309,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
      HWND     last_xic_hwnd;        /* last xic window */
      XFontSet font_set;             /* international text drawing font set */
      Window   selection_wnd;        /* window used for selection interactions */
-@@ -527,12 +539,15 @@ enum x11drv_atoms
+@@ -527,12 +541,15 @@ enum x11drv_atoms
      XATOM__KDE_NET_WM_STATE_SKIP_SWITCHER,
      XATOM__MOTIF_WM_HINTS,
      XATOM__NET_ACTIVE_WINDOW,
@@ -316,7 +325,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
      XATOM__NET_WM_FULLSCREEN_MONITORS,
      XATOM__NET_WM_ICON,
      XATOM__NET_WM_MOVERESIZE,
-@@ -543,6 +558,7 @@ enum x11drv_atoms
+@@ -543,6 +560,7 @@ enum x11drv_atoms
      XATOM__NET_WM_STATE_ABOVE,
      XATOM__NET_WM_STATE_DEMANDS_ATTENTION,
      XATOM__NET_WM_STATE_FULLSCREEN,
@@ -324,7 +333,15 @@ index b1d058f6c9c3..06cf52110e4e 100644
      XATOM__NET_WM_STATE_MAXIMIZED_HORZ,
      XATOM__NET_WM_STATE_MAXIMIZED_VERT,
      XATOM__NET_WM_STATE_SKIP_PAGER,
-@@ -590,6 +606,8 @@ enum x11drv_atoms
+@@ -556,6 +574,7 @@ enum x11drv_atoms
+     XATOM__NET_WM_WINDOW_TYPE_UTILITY,
+     XATOM__NET_WORKAREA,
+     XATOM__GTK_WORKAREAS_D0,
++    XATOM__WINE_FRAME_PRESENT,
+     XATOM__XEMBED,
+     XATOM__XEMBED_INFO,
+     XATOM_XdndAware,
+@@ -590,6 +609,8 @@ enum x11drv_atoms
      XATOM_text_rtf,
      XATOM_text_richtext,
      XATOM_text_uri_list,
@@ -333,7 +350,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
      NB_XATOMS
  };
  
-@@ -635,7 +653,11 @@ enum x11drv_window_messages
+@@ -635,7 +656,11 @@ enum x11drv_window_messages
      WM_X11DRV_UPDATE_CLIPBOARD = WM_WINE_FIRST_DRIVER_MSG,
      WM_X11DRV_SET_WIN_REGION,
      WM_X11DRV_DELETE_TAB,
@@ -346,7 +363,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  };
  
  /* _NET_WM_STATE properties that we keep track of */
-@@ -669,32 +691,80 @@ struct window_state
+@@ -669,32 +694,81 @@ struct window_state
      struct monitor_indices monitors;
      RECT rect;
      BOOL above;
@@ -382,6 +399,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
 +    BOOL        frame_caption;    /* native title pinned to the body origin */
 +    BOOL        frame_decoration; /* owned decoration excluded from mapping and input */
 +    BOOL        caption_position_pending; /* update caption positions after owner callbacks */
++    BOOL        frame_redirected; /* ARGB body has separate storage for caption composition */
 +    BOOL        frame_configure_pending;
 +    BOOL        frame_configure_queued;
 +    BOOL        frame_raise_pending; /* explicit stack-only request pending the position commit */
@@ -428,7 +446,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
      Window      embedder;       /* window id of embedder */
      Pixmap         icon_pixmap;
      Pixmap         icon_mask;
-@@ -717,8 +787,23 @@ struct x11drv_win_data
+@@ -717,8 +791,23 @@ struct x11drv_win_data
  
  extern struct x11drv_win_data *get_win_data( HWND hwnd );
  extern void release_win_data( struct x11drv_win_data *data );
@@ -452,7 +470,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  extern Window get_dummy_parent(void);
  
  extern BOOL window_is_reparenting( HWND hwnd );
-@@ -738,10 +823,17 @@ extern void net_active_window_init( struct x11drv_thread_data *data );
+@@ -738,10 +827,17 @@ extern void net_active_window_init( struct x11drv_thread_data *data );
  extern void net_supported_init( struct x11drv_thread_data *data );
  extern BOOL is_net_supported( Atom atom );
  
@@ -472,7 +490,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  extern void make_window_embedded( struct x11drv_win_data *data );
  extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap );
  extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
-@@ -784,7 +876,7 @@ extern POINT virtual_screen_to_root( INT x, INT y );
+@@ -784,7 +880,7 @@ extern POINT virtual_screen_to_root( INT x, INT y );
  extern POINT root_to_virtual_screen( INT x, INT y );
  extern RECT get_host_primary_monitor_rect(void);
  extern RECT get_work_area( const RECT *monitor_rect );
@@ -481,7 +499,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  extern void xinerama_init( unsigned int width, unsigned int height );
  extern void init_recursive_mutex( pthread_mutex_t *mutex );
  extern void init_icm_profile(void);
-@@ -925,16 +1017,23 @@ struct x11drv_display_device_handler
+@@ -925,16 +1021,23 @@ struct x11drv_display_device_handler
  extern void X11DRV_DisplayDevices_SetHandler(const struct x11drv_display_device_handler *handler);
  extern void X11DRV_DisplayDevices_RegisterEventHandlers(void);
  extern BOOL X11DRV_DisplayDevices_SupportEventHandlers(void);
@@ -505,7 +523,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  
  #define XEMBED_MAPPED  (1 << 0)
  
-@@ -947,6 +1046,8 @@ static inline BOOL is_window_rect_mapped( const RECT *rect )
+@@ -947,6 +1050,8 @@ static inline BOOL is_window_rect_mapped( const RECT *rect )
              max( rect->bottom, rect->top + 1 ) > virtual_rect.top);
  }
  
@@ -515,7 +533,7 @@ index b1d058f6c9c3..06cf52110e4e 100644
  
  static inline BOOL lp_to_dp( HDC hdc, POINT *points, INT count )
 diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
-index 44fd8b6ebed0..f3a0c0328145 100644
+index 44fd8b6ebed0..200adcfc04ae 100644
 --- a/dlls/winex11.drv/x11drv_main.c
 +++ b/dlls/winex11.drv/x11drv_main.c
 @@ -44,6 +44,7 @@
@@ -558,7 +576,15 @@ index 44fd8b6ebed0..f3a0c0328145 100644
      "_NET_WM_STATE_MAXIMIZED_HORZ",
      "_NET_WM_STATE_MAXIMIZED_VERT",
      "_NET_WM_STATE_SKIP_PAGER",
-@@ -191,7 +197,9 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
+@@ -158,6 +164,7 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
+     "_NET_WM_WINDOW_TYPE_UTILITY",
+     "_NET_WORKAREA",
+     "_GTK_WORKAREAS_D0",
++    "_WINE_FRAME_PRESENT",
+     "_XEMBED",
+     "_XEMBED_INFO",
+     "XdndAware",
+@@ -191,7 +198,9 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
      "text/plain",
      "text/rtf",
      "text/richtext",
@@ -569,7 +595,7 @@ index 44fd8b6ebed0..f3a0c0328145 100644
  };
  
  /***********************************************************************
-@@ -417,12 +425,17 @@ static inline DWORD get_config_key( HKEY defkey, HKEY appkey, const char *name,
+@@ -417,12 +426,17 @@ static inline DWORD get_config_key( HKEY defkey, HKEY appkey, const char *name,
  static void setup_options(void)
  {
      static const WCHAR x11driverW[] = {'\\','X','1','1',' ','D','r','i','v','e','r',0};
@@ -587,7 +613,7 @@ index 44fd8b6ebed0..f3a0c0328145 100644
  
      /* open the app-specific key */
  
-@@ -689,6 +702,7 @@ void X11DRV_ThreadDetach(void)
+@@ -689,6 +703,7 @@ void X11DRV_ThreadDetach(void)
  
      if (data)
      {
@@ -595,7 +621,7 @@ index 44fd8b6ebed0..f3a0c0328145 100644
          if (data->xim) XCloseIM( data->xim );
          if (data->font_set) XFreeFontSet( data->display, data->font_set );
          if (data->net_supported) XFree( data->net_supported );
-@@ -757,6 +771,7 @@ struct x11drv_thread_data *x11drv_init_thread_data(void)
+@@ -757,6 +772,7 @@ struct x11drv_thread_data *x11drv_init_thread_data(void)
      pthread_setspecific( x11drv_thread_data_key, data );
  
      XSelectInput( data->display, DefaultRootWindow( data->display ), PropertyChangeMask );

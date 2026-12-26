@@ -1,5 +1,11 @@
 # 变更日志
 
+## 5.0.13.8035-13（预发布候选版）
+
+- 在聊天中右击图片并选择“保存至微盘”，存放位置、目录图标和按钮能完整显示。见 [#39](https://github.com/pujx233/wecom-linux/issues/39)。
+- 在 XFCE 下从面板恢复主窗口时，左右上角不再出现黑块。见 [#40](https://github.com/pujx233/wecom-linux/issues/40)。
+- 双击 DOCX、XLSX、PPTX 附件时，默认使用桌面上对应的应用打开，保留已有文件关联。见 [#37](https://github.com/pujx233/wecom-linux/issues/37)。
+
 ## [5.0.13.8035-12](https://github.com/pujx233/wecom-linux/releases/tag/v5.0.13.8035-12)（2026-12-20，预发布）
 
 - 修复 KDE Plasma 下反复最小化企业微信后，单击任务栏无法恢复主窗口或窗口随即又缩回去的问题。普通窗口和最大化窗口都可以单击恢复到原状态。见 [#36](https://github.com/pujx233/wecom-linux/issues/36)。
