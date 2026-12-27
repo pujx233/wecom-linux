@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check cross-process STA destruction and driver events behind a blocked input thread."""
+"""Check STA proxy release and driver events behind a blocked input thread."""
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -19,15 +20,17 @@ os.environ['WECOM_QA_ROOT'] = str(output)
 sys.path.insert(0, str(Path(__file__).with_name('frame-composition')))
 from isolated import desktop
 
+
 def check_release_queue(source):
     combase = source / 'dlls/combase'
     functions = []
-    for file, signature in [('marshal.c', 'static void proxy_manager_destroy(struct proxy_manager * This)'),
-                            ('marshal.c', 'void apartment_release_deferred_proxies(struct apartment *apt)'),
-                            ('apartment.c', 'static LRESULT CALLBACK apartment_wndproc(')]:
+    for file, name in [('marshal.c', 'proxy_manager_destroy'),
+                       ('marshal.c', 'apartment_release_deferred_proxies'),
+                       ('apartment.c', 'apartment_wndproc')]:
         code = (combase / file).read_text()
-        start = code.rindex(signature)
-        functions.append(code[start:code.index('\n}', start) + 2])
+        definition = re.search(r'^\w[^\n]*\b' + name + r'\s*\([^;{}]*\)\s*\{', code, re.MULTILINE)
+        assert definition, f'Missing definition of {name} in {file}'
+        functions.append(code[definition.start():code.index('\n}', definition.end()) + 2])
     (output / 'sta-release.inc').write_text('\n\n'.join(functions) + '\n')
     test = output / 'sta-release-queue'
     subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Werror', '-I', source / 'include', '-I', output,
@@ -41,7 +44,8 @@ with desktop(output, bare=True) as env:
     for compiler, bits in [('i686-w64-mingw32-gcc', '32'), ('x86_64-w64-mingw32-gcc', '64')]:
         for source, libs, modes in [
                 ('sta-window-release', ['-municode', '-lole32', '-lshlwapi', '-luuid'],
-                 ['posted', 'sync', 'nested', 'shutdown']),
+                 ['posted', 'sync', 'nested', 'shutdown', 'inline-shutdown', 'thread-inline-shutdown',
+                  'dispatch-failure']),
                 ('shared-input-wait', [], [None])]:
             executable = output / f'{source}-{bits}.exe'
             subprocess.run([compiler, '-O2', '-Wall', '-Wextra', '-Werror',

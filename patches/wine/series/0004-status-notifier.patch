@@ -1,9 +1,9 @@
 diff --git a/dlls/winex11.drv/sni_dbus.c b/dlls/winex11.drv/sni_dbus.c
 new file mode 100644
-index 000000000000..718d985f6d33
+index 000000000000..552a395b2953
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.c
-@@ -0,0 +1,1402 @@
+@@ -0,0 +1,1382 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -146,7 +146,6 @@ index 000000000000..718d985f6d33
 +static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_t worker;
 +static int wake_pipe[2] = {-1, -1}, worker_running, stopping;
-+static uint64_t gui_deadline;
 +static void *dbus_handle;
 +
 +enum { DIRTY_ICON = 1, DIRTY_TIP = 2, DIRTY_STATUS = 4, DIRTY_REGISTER = 8 };
@@ -630,20 +629,6 @@ index 000000000000..718d985f6d33
 +    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 +}
 +
-+/* Only the GUI thread owns pending tray clicks. The worker merely wakes it
-+ * at the earliest deadline, alongside the existing notification timeouts. */
-+void sni_schedule_wakeup( unsigned int delay )
-+{
-+    uint64_t deadline = monotonic_millis() + delay;
-+    pthread_mutex_lock( &mutex );
-+    if (!gui_deadline || deadline < gui_deadline)
-+    {
-+        gui_deadline = deadline;
-+        wake_worker();
-+    }
-+    pthread_mutex_unlock( &mutex );
-+}
-+
 +static struct balloon *find_balloon( uint64_t token )
 +{
 +    struct balloon *balloon;
@@ -919,8 +904,15 @@ index 000000000000..718d985f6d33
 +    int connected, timeout = -1;
 +
 +    if (!balloons) return timeout;
-+    connected = notification_connection ?
-+                p_dbus_connection_get_is_connected( notification_connection ) : connect_notifications();
++    if (notification_connection) connected = p_dbus_connection_get_is_connected( notification_connection );
++    else
++    {
++        /* Only this worker uses the connection until cleanup joins it. Let the
++         * GUI update icons and requests while the bus handshake is in progress. */
++        pthread_mutex_unlock( &mutex );
++        connected = connect_notifications();
++        pthread_mutex_lock( &mutex );
++    }
 +    for (link = &balloons; (balloon = *link);)
 +    {
 +        if (!connected || (balloon->serial && now >= balloon->deadline))
@@ -997,16 +989,6 @@ index 000000000000..718d985f6d33
 +            return NULL;
 +        }
 +        timeout = prepare_notifications();
-+        if (gui_deadline)
-+        {
-+            uint64_t now = monotonic_millis();
-+            if (now >= gui_deadline)
-+            {
-+                gui_deadline = 0;
-+                sni_wake_gui();
-+            }
-+            else if (timeout < 0 || gui_deadline - now < timeout) timeout = gui_deadline - now;
-+        }
 +        for (item = items; item; item = item->next)
 +            if (item->connection) count++;
 +        if (notification_connection) count++;
@@ -1358,7 +1340,6 @@ index 000000000000..718d985f6d33
 +    pthread_mutex_unlock( &mutex );
 +    if (join) pthread_join( worker, NULL );
 +    pthread_mutex_lock( &mutex );
-+    gui_deadline = 0;
 +    for (item = items; item; item = next)
 +    {
 +        next = item->next;
@@ -1396,7 +1377,6 @@ index 000000000000..718d985f6d33
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
 +                  unsigned int height, const unsigned char *argb, int hidden, int embedded ) { return 0; }
 +void sni_dbus_set_embedded( uint64_t token, int embedded ) {}
-+void sni_schedule_wakeup( unsigned int delay ) {}
 +int sni_dbus_update( uint64_t token, const char *title, unsigned int width, unsigned int height,
 +                     const unsigned char *argb, int hidden ) { return 0; }
 +int sni_dbus_notify( uint64_t token, const char *title, const char *body, unsigned int timeout,
@@ -1408,10 +1388,10 @@ index 000000000000..718d985f6d33
 +#endif
 diff --git a/dlls/winex11.drv/sni_dbus.h b/dlls/winex11.drv/sni_dbus.h
 new file mode 100644
-index 000000000000..07a1e0be886d
+index 000000000000..9478e59cc1bb
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_dbus.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,56 @@
 +/*
 + * Native StatusNotifierItem transport
 + *
@@ -1455,8 +1435,6 @@ index 000000000000..07a1e0be886d
 +
 +int sni_query_pointer( struct sni_point *point );
 +int sni_queue_event( uint64_t token, unsigned int action, const struct sni_point *point );
-+int sni_wake_gui(void);
-+void sni_schedule_wakeup( unsigned int delay );
 +
 +int sni_dbus_add( uint64_t token, const char *id, const char *title, unsigned int width,
 +                  unsigned int height, const unsigned char *argb, int hidden, int embedded );
@@ -1472,10 +1450,10 @@ index 000000000000..07a1e0be886d
 +#endif
 diff --git a/dlls/winex11.drv/sni_event.c b/dlls/winex11.drv/sni_event.c
 new file mode 100644
-index 000000000000..a525c07e6e0d
+index 000000000000..55bb320ced9e
 --- /dev/null
 +++ b/dlls/winex11.drv/sni_event.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,177 @@
 +/*
 + * StatusNotifierItem native-to-GUI event bridge
 + *
@@ -1588,8 +1566,7 @@ index 000000000000..a525c07e6e0d
 +                          &point->x, &point->y, &x, &y, &mask );
 +}
 +
-+/* Called on the worker. An already queued action will also run the GUI timers. */
-+int sni_wake_gui(void)
++static int sni_wake_gui(void)
 +{
 +    XEvent wake = {0};
 +    wake.xclient.type = ClientMessage;
@@ -1644,7 +1621,6 @@ index 000000000000..a525c07e6e0d
 +    event_head = event_tail = NULL;
 +    pthread_mutex_unlock( &event_mutex );
 +
-+    systray_process_timeouts();
 +    while (pending)
 +    {
 +        next = pending->next;
@@ -1697,10 +1673,10 @@ index 000000000000..4801d5fb5a3d
 +#endif
 diff --git a/dlls/winex11.drv/systray.c b/dlls/winex11.drv/systray.c
 new file mode 100644
-index 000000000000..dc987d8ba526
+index 000000000000..060069527758
 --- /dev/null
 +++ b/dlls/winex11.drv/systray.c
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,664 @@
 +/*
 + * X11 StatusNotifierItem integration
 + *
@@ -1730,12 +1706,11 @@ index 000000000000..dc987d8ba526
 +
 +#include "x11drv.h"
 +#include "sni_event.h"
-+#include "sni_dbus.h"
 +
 +WINE_DEFAULT_DEBUG_CHANNEL(systray);
 +
-+/* An unchanged panel allocation sends no ConfigureNotify. Keep the existing
-+ * fallback bound off the Explorer GUI thread. */
++/* An unchanged panel allocation sends no ConfigureNotify. The Explorer GUI
++ * thread owns both the click queue and its one-shot timer. */
 +#define TRAY_ORIGIN_TIMEOUT 180
 +
 +struct tray_click
@@ -2029,11 +2004,9 @@ index 000000000000..dc987d8ba526
 +        struct tray_icon *icon = LIST_ENTRY( list_head( &waiting_icons ), struct tray_icon, waiting );
 +        DWORD elapsed = NtGetTickCount() - icon->origin_requested;
 +
-+        if (elapsed < TRAY_ORIGIN_TIMEOUT)
-+        {
-+            sni_schedule_wakeup( TRAY_ORIGIN_TIMEOUT - elapsed );
++        if (elapsed < TRAY_ORIGIN_TIMEOUT &&
++            NtUserSetSystemTimer( systray_hwnd, SYSTEM_TIMER_TRAY_ORIGIN, TRAY_ORIGIN_TIMEOUT - elapsed ))
 +            break;
-+        }
 +        finish_clicks( icon, NULL );
 +    }
 +}
@@ -2045,6 +2018,7 @@ index 000000000000..dc987d8ba526
 +{
 +    uint64_t token = icon->token;
 +    struct tray_click click = {0}, *pending;
++    BOOL start_timer;
 +    XWindowAttributes attr;
 +
 +    switch (event->button)
@@ -2077,13 +2051,14 @@ index 000000000000..dc987d8ba526
 +    }
 +    if (!(pending = malloc( sizeof(*pending) ))) goto immediate;
 +    *pending = click;
++    start_timer = list_empty( &waiting_icons );
 +    if (list_empty( &icon->clicks ))
 +    {
 +        icon->origin_requested = NtGetTickCount();
-+        if (list_empty( &waiting_icons )) sni_schedule_wakeup( TRAY_ORIGIN_TIMEOUT );
 +        list_add_tail( &waiting_icons, &icon->waiting );
 +    }
 +    list_add_tail( &icon->clicks, &pending->entry );
++    if (start_timer) systray_process_timeouts();
 +    return;
 +
 +immediate:

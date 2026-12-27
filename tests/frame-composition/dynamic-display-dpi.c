@@ -166,7 +166,7 @@ static BOOL report_existing_window(void)
     HMONITOR monitor;
     RECT rect, client;
     POINT pointer;
-    UINT x, y;
+    UINT x, y, raw_x, raw_y;
     DPI_AWARENESS_CONTEXT context;
     BOOL ret;
     unsigned int i;
@@ -177,18 +177,22 @@ static BOOL report_existing_window(void)
     context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     monitor = MonitorFromWindow(initial, MONITOR_DEFAULTTONEAREST);
     ret = SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y));
+    ret &= SUCCEEDED(GetDpiForMonitor(monitor, MDT_RAW_DPI, &raw_x, &raw_y));
     ret &= GetPhysicalCursorPos(&pointer);
     SetThreadDpiAwarenessContext(context);
     if (!ret) return FALSE;
     GetWindowPlacement(initial, &placement);
     printf("{\"iconic\":%d,\"zoomed\":%d,\"normal\":[%ld,%ld,%ld,%ld],\"show\":%u,"
            "\"monitor_dpi\":%u,\"window_dpi\":%u,\"client\":[%ld,%ld],\"position\":[%ld,%ld],"
-           "\"pointer\":[%ld,%ld],\"xid\":%lu,\"frame\":%lu,\"caption\":%lu,\"initial_dpi_changes\":%u,"
+           "\"border\":[%d,%d],\"pointer\":[%ld,%ld],"
+           "\"xid\":%lu,\"frame\":%lu,\"caption\":%lu,\"initial_dpi_changes\":%u,"
            "\"hwnds\":[%llu,%llu,%llu],\"tree_dpi\":[%u,%u,%u],\"is_pm_v1\":%d,\"is_pm_v2\":%d,"
            "\"is_system_aware\":%d,\"restore_commands\":%u,\"application_restores\":%u,\"targets\":[",
            IsIconic(initial), IsZoomed(initial), placement.rcNormalPosition.left, placement.rcNormalPosition.top,
            placement.rcNormalPosition.right, placement.rcNormalPosition.bottom, placement.showCmd,
-           x, GetDpiForWindow(initial), client.right, client.bottom, rect.left, rect.top, pointer.x, pointer.y,
+           x, GetDpiForWindow(initial), client.right, client.bottom, rect.left, rect.top,
+           GetSystemMetricsForDpi(SM_CXSIZEFRAME, raw_x), GetSystemMetricsForDpi(SM_CYSIZEFRAME, raw_y),
+           pointer.x, pointer.y,
            (unsigned long)(ULONG_PTR)GetPropA(initial, "__wine_x11_whole_window"),
            (unsigned long)(ULONG_PTR)GetPropA(initial, "__wine_x11_wm_window"),
            (unsigned long)(ULONG_PTR)GetPropA(caption, "__wine_x11_whole_window"), initial_dpi_changes,

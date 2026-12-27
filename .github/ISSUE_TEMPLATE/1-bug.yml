@@ -6,22 +6,22 @@ body:
     attributes:
       value: |
         提交前可以先[搜索已有问题](https://github.com/pujx233/wecom-linux/issues)。
-        如果现象和触发条件相同，欢迎在原 issue 补充环境和复现步骤。
+        如果现象和触发条件相同，可以在原 Issue 下补充环境和复现步骤。
         截图和日志会公开显示，请先遮住姓名、企业名、聊天内容和登录二维码。
   - type: input
     id: version
     attributes:
       label: 安装包版本
-      description: DEB 用户可以运行 `dpkg-query -W com.qq.wecom.spark`。其他安装方式请注明来源和版本。
-      placeholder: 例如 5.0.13.8035-8~rc12
+      description: 用 DEB 安装时，可运行 `dpkg-query -W com.qq.wecom.spark` 查看完整版本号。其他安装方式请注明来源和版本。
+      placeholder: 例如 5.0.13.8035-13
     validations:
       required: true
   - type: input
     id: desktop
     attributes:
       label: 发行版和桌面环境
-      description: 窗口、截图或缩放异常时，请一并写明显示器数量和各屏缩放比例。
-      placeholder: 例如 Ubuntu 24.04，GNOME 46，双屏，100% 和 150%
+      description: 窗口、截图或缩放异常时，请写明主副屏布局和各屏缩放比例。
+      placeholder: 例如 Ubuntu 24.04，GNOME 46，左侧主屏 100%，右侧副屏 150%
     validations:
       required: true
   - type: dropdown
@@ -40,11 +40,11 @@ body:
     attributes:
       label: 怎么操作会出现问题
       description: 写清出现问题前做了什么、实际现象和预期结果。偶发的问题可以写最近一次的操作。
-      placeholder: 切换到其他应用后收到新消息，托盘图标会闪，但任务栏图标没有提醒。每次都能复现。
+      placeholder: 将主窗口最小化后收到新消息，只有托盘图标闪烁，任务栏没有提醒。每次都能复现。
     validations:
       required: true
   - type: textarea
     id: extra
     attributes:
       label: 补充信息
-      description: 可以提供上一个正常的版本、排查结果或脱敏后的报错片段。
+      description: 如果旧版正常，请注明版本号。也可以附上隐去个人信息的截图或报错日志。

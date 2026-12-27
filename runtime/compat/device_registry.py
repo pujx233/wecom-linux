@@ -18,7 +18,7 @@ STRING_LIST = re.compile(rb'\n(?:#time=[0-9a-f]+\r?\n)?@=hex\(ffff2012\):[0-9a-f
                          rb'(?:,(?:\\\r?\n[ \t]+)?[0-9a-f]{2})*(?:\r?\n)*', re.I)
 ADDRESS_PROPERTY = SEPARATOR.join((b'properties', b'{a92f26ca-eda7-4b1d-9db2-27b68aa5a2eb}', b'0001'))
 ADDRESS_VALUE = re.compile(rb'^@=hex\(ffff0009\):((?:[0-9a-f]{2},){7}[0-9a-f]{2})\r?$', re.I | re.M)
-PARENT_ID = rb'[0-9]+&[0-9a-f]+&[0-9]+'
+PARENT_ID = rb'[0-9a-f]+&[0-9a-f]+&[0-9a-f]+'
 PARENT_PREFIX = re.compile(rb'^"ParentIdPrefix"="(' + PARENT_ID + rb')"\r?$', re.I | re.M)
 REMOTE_DEVICE = re.compile(rb'(' + PARENT_ID + rb')&.+&([0-9a-f]{12})')
 

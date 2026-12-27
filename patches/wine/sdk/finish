@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd /sdk
+mkdir -p /usr/local/include /opt/wecom-sdk
+cp -a uapi/asm uapi/asm-generic uapi/linux /usr/local/include/
+cp uapi/version /opt/wecom-sdk/linux-uapi.version
+pkg-config --modversion xkbcommon wayland-client gstreamer-1.0
+dpkg-query -W > /opt/wecom-sdk/packages.tsv
+gcc -dM -E -include linux/memfd.h -include linux/ntsync.h - </dev/null | grep -E 'MFD_EXEC |NTSYNC_IOC_EVENT_READ '

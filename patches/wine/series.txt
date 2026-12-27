@@ -11,3 +11,5 @@
 0011-x11-host-events.patch
 0012-x11-window-management.patch
 0013-process-exit.patch
+0014-gstreamer-video-caps.patch
+0015-wayland-private-registry.patch

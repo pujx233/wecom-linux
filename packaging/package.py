@@ -27,6 +27,7 @@ def parse_args():
     parser.add_argument('--runtime', required=True, type=Path)
     parser.add_argument('--helpers', type=Path, help='Include optional standalone font tool')
     parser.add_argument('--wine-source', required=True, type=Path)
+    parser.add_argument('--private-source', required=True, type=Path, help='Private Wine dependency archives')
     parser.add_argument('--xlib-source', required=True, type=Path, help='Exact private libX11 source bundle')
     parser.add_argument('--installer', required=True, type=Path)
     parser.add_argument('--archiver', default='7zz', help='Modern 7-Zip executable used to extract the installer')
@@ -64,7 +65,9 @@ def digest_runtime(root):
 def source_tree(source, directory):
     # Hash the archive bytes, including the CRLF data files under ws2_32.
     index = directory / 'index.git'
-    subprocess.run(['git', 'init', '-q', '--bare', '--object-format=sha1', index], check=True)
+    # Git 2.25 only supports SHA-1 and predates --object-format.
+    subprocess.run(['git', 'init', '-q', '--bare', index], check=True,
+                   env={**os.environ, 'GIT_DEFAULT_HASH': 'sha1'})
     git = ['git', '-c', 'core.autocrlf=false', f'--git-dir={index}', f'--work-tree={source}']
     subprocess.run([*git, 'add', '--force', '--all', '--', '.'], cwd=source, check=True)
     return subprocess.check_output([*git, 'write-tree'], cwd=source, text=True).strip()
@@ -127,12 +130,9 @@ def verify_wine_series(archive, patch_path, bundle, work_dir):
     patch = patch_path.read_bytes()
     require(hashlib.sha256(patch).hexdigest() == bundle['patch_sha256'], f'Wrong Wine patch: {patch_path}')
     # A cached runtime can still match the release manifest after an edit to the ordered patches.
-    with tempfile.TemporaryDirectory(prefix='wine-series-', dir=work_dir) as tmp:
-        output = Path(tmp) / 'cumulative.patch'
-        replay = json.loads(subprocess.check_output([sys.executable, root / 'export-series.py',
-                            '--archive', archive, '--work-dir', tmp, '--output', output]))
-        require(replay['tree'] == bundle['patched_tree'] and output.read_bytes() == patch,
-                'Wine series differs from the release tree or cumulative patch. Run export-series.py.')
+    replay = json.loads(subprocess.check_output([sys.executable, root / 'export-series.py',
+                        '--archive', archive, '--work-dir', work_dir, '--check', patch_path]))
+    require(replay['tree'] == bundle['patched_tree'], 'Wine series differs from the release tree')
     return patch
 
 
@@ -351,10 +351,22 @@ def render_tray_icons(application, target, spec):
         (target / f'{frame}-{size}.argb').write_bytes(argb)
 
 
-def write_metadata(args, repo, spec, files, template, application, icon_source, wine_patch):
+def write_template_metadata(spec, files, template, application):
     # Wine, application and font digests include the installed file modes.
     render_tray_icons(application, template / 'wecom-compat/tray', spec)
     normalize_modes(files)
+    (template / '.wecom-application').write_text(spec['package_version'] + '\n')
+    # The launcher updates exactly these two directories together.
+    configs = template / 'wecom-compat/configs'
+    mail = template / 'drive_c/users/wecom/AppData/Roaming/Tencent/WeMail/WeMailBak/Base'
+    content = digest_runtime(application) + ' ' + digest_runtime(mail) + '\n'
+    (configs / 'application.sha256').write_text(content)
+    (template / '.wecom-application.sha256').write_text(spec['package_version'] + ' ' + content)
+    (configs / 'fonts.sha256').write_text(digest_runtime(template / 'drive_c/windows/Fonts') + '\n')
+
+
+def write_metadata(args, repo, spec, files, template, application, icon_source, wine_patch):
+    write_template_metadata(spec, files, template, application)
     packaged = {name: digest(files / relative) for name, relative in spec['wine_components'].items()}
     runtime_sha256 = digest_runtime(files / 'wine')
     print('Wine PE runtime sections preserved; identical files deduplicated', flush=True)
@@ -364,17 +376,16 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
     (files / 'application-version').write_text(spec['wecom_version'] + ' ' + spec['package_version'] + '\n')
     (files / 'wine-version').write_text(spec['wine_version'] + '\n')
     (files / 'wine-runtime-id').write_text(runtime_sha256 + '\n')
-    (template / '.wecom-application').write_text(spec['package_version'] + '\n')
-    # The launcher updates exactly these two directories together.
-    configs = template / 'wecom-compat/configs'
-    mail = template / 'drive_c/users/wecom/AppData/Roaming/Tencent/WeMail/WeMailBak/Base'
-    content = digest_runtime(application) + ' ' + digest_runtime(mail) + '\n'
-    (configs / 'application.sha256').write_text(content)
-    (template / '.wecom-application.sha256').write_text(spec['package_version'] + ' ' + content)
-    (configs / 'fonts.sha256').write_text(digest_runtime(template / 'drive_c/windows/Fonts') + '\n')
     doc = args.stage / 'usr/share/doc/com.qq.wecom.spark'
     doc.mkdir(parents=True)
     bundle = spec['source_bundle']
+    lock = repo / 'patches/wine/private.sha256'
+    verify_hash(lock, spec['wine_build']['private_sources_sha256'])
+    verify_hash(lock.with_name('xkbregistry-dtd.patch'), spec['wine_build']['xkbregistry_patch_sha256'])
+    for line in lock.read_text().splitlines():
+        sha256, name = line.split()
+        verify_hash(args.private_source / name, sha256)
+        overlay(args.private_source / name, doc / 'private' / name)
     overlay(args.wine_source, doc / bundle['filename'])
     overlay(args.xlib_source, doc / 'libX11-wecom-source.tar.zst')
     (doc / 'README.md').write_text('Wine 源码、架构与构建入口见 [Wine 补丁说明](adapter/patches/wine/README.md)。\n')
@@ -402,7 +413,7 @@ def write_metadata(args, repo, spec, files, template, application, icon_source, 
     overlay(repo / 'THIRD-PARTY.md', doc / 'copyright')
     overlay(repo / 'licenses/Wine-COPYING.LIB', doc / 'Wine-COPYING.LIB')
     overlay(repo / 'licenses/libX11-COPYING', doc / 'libX11-COPYING')
-    (doc / 'README.zh-CN.md').write_text('项目概述、安装与已知限制见 [项目说明](adapter/README.md)。\n')
+    (doc / 'README.zh-CN.md').write_text('安装、升级和已知问题见[项目说明](adapter/README.md)。\n')
     adapter = doc / 'adapter'
     for directory in ('runtime', 'helpers', 'patches', 'packaging', 'tests', 'docs', 'licenses'):
         shutil.copytree(repo / directory, adapter / directory, symlinks=True,
@@ -445,31 +456,29 @@ Maintainer: pujx233 <pujx0415@qq.com>
 Section: non-free/net
 Priority: optional
 Installed-Size: {installed}
-Depends: bash, coreutils, util-linux, python3, xdg-utils, file, libglib2.0-bin, xdg-desktop-portal,
+Depends: bash, coreutils, util-linux, python3 (>= 3.8), xdg-utils, file, libglib2.0-bin, xdg-desktop-portal,
  xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-lxqt,
  libc6 (>= {glibc_minimum}), libgcc-s1 (>= 3.0), libx11-6,
  libxext6, libfreetype6, libfontconfig1, libdbus-1-3, libxrandr2, libxrender1,
  libxcursor1, libxi6, libxfixes3, libxcomposite1, libxinerama1,
  libgnutls30t64 | libgnutls30, ca-certificates,
  libpulse0 (>= 0.99.1) | libasound2t64 (>= 1.0.16) | libasound2 (>= 1.0.16)
-Recommends: xwayland, python3-gi, fonts-noto-cjk, libgl1, libegl1, libvulkan1, libxkbregistry0,
+Recommends: xwayland, python3-gi, fonts-noto-cjk, libgl1, libegl1, libvulkan1,
  libudev1 (>= 183), libusb-1.0-0 (>= 2:1.0.21), libv4l-0, libcups2t64 | libcups2,
  libkrb5-3 (>= 1.8+dfsg), libgssapi-krb5-2 (>= 1.17),
- libglib2.0-0t64 (>= 2.80) | libglib2.0-0 (>= 2.80),
- libgstreamer1.0-0 (>= 1.14), libgstreamer-plugins-base1.0-0 (>= 1.18),
+ libglib2.0-0t64 (>= 2.80) | libglib2.0-0 (>= 2.64),
+ libgstreamer1.0-0 (>= 1.14), libgstreamer-plugins-base1.0-0 (>= 1.16),
  gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav,
- gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire,
- libavformat62, libavcodec62, libavutil60
+ gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire
 Suggests: libsane1, libgphoto2-6, libgphoto2-port12, libpcsclite1,
- libpcap0.8t64 | libpcap0.8, ocl-icd-libopencl1 | libopencl1,
- libnetapi1, libodbc2, libsdl2-2.0-0
+ ocl-icd-libopencl1 | libopencl1,
+ libnetapi1, libodbc2 | libodbc1, libsdl2-2.0-0
 Homepage: https://github.com/pujx233/wecom-linux
 Description: 企业微信
- 企业微信 {spec['wecom_version']}，内置私有 Wine {spec['wine_version']} 的 Linux amd64 适配版。
- 包含透明窗口合成、拖动、图片缩放、聊天记录绘制及邮件光标修订。
- 已知托盘“更多操作”定位仍有限制，完整功能及其他桌面尚未全面验收。
- 不需要额外桌面，不修改 GNOME、Mutter、系统 Wine 或桌面设置。
- 首次启动创建独立的未登录用户目录，不包含发布者的账号或聊天记录。
+ 企业微信 {spec['wecom_version']}，非官方 Linux 适配版，内置独立的 Wine {spec['wine_version']} 运行环境。
+ 支持 X11 和 Wayland（通过 XWayland），无需另装 Wine。
+ 可使用系统中文输入法、文件选择器和文件管理器，在企业微信和其他应用之间复制图片和文件。
+ 首次启动时为当前用户创建独立的数据目录，升级时保留原有账号和聊天记录。
 ''')
     subprocess.run(['desktop-file-validate', str(stage / 'usr/share/applications/com.qq.wecom.spark.desktop')],
                    check=True)

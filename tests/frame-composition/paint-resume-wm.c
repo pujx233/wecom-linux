@@ -21,6 +21,7 @@ static Window root, target;
 static Atom net_state, max_horz, max_vert, wm_state, active, protocols, take_focus, sync_counter, ping;
 static struct window windows[64];
 static int window_count, max_requests, state_requests, config_requests, max_geometry_pending, geometry_ping_ack;
+static int release_map;
 
 static int xerror(Display *connection, XErrorEvent *error)
 {
@@ -166,16 +167,39 @@ static void handle(XEvent *event)
     XFlush(display);
 }
 
+/* Keep MapRequest queued until Win32 has already requested maximization. */
+static Bool dispatchable(Display *connection, XEvent *event, XPointer arg)
+{
+    (void)connection;
+    (void)arg;
+    return event->type != MapRequest || release_map;
+}
+
 static void drain(void)
 {
     XEvent event;
     XSync(display, False);
-    while (XPending(display))
-    {
-        XNextEvent(display, &event);
-        handle(&event);
-    }
+    while (XCheckIfEvent(display, &event, dispatchable, NULL)) handle(&event);
     XSync(display, False);
+}
+
+static unsigned long frame_opacity(void)
+{
+    Atom type;
+    int format;
+    unsigned long count, remaining, opacity = 0xffffffff;
+    unsigned char *data = NULL;
+    Atom property = XInternAtom(display, "_NET_WM_WINDOW_OPACITY", False);
+
+    if (XGetWindowProperty(display, target, property, 0, 1, False, XA_CARDINAL,
+                           &type, &format, &count, &remaining, &data)) exit(28);
+    if (type != None)
+    {
+        if (type != XA_CARDINAL || format != 32 || count != 1) exit(29);
+        opacity = *(unsigned long *)data & 0xffffffff;
+    }
+    if (data) XFree(data);
+    return opacity;
 }
 
 static unsigned long long frame_counter(void)
@@ -213,6 +237,11 @@ static int command(char *line)
         max_requests = state_requests = config_requests = 0;
         geometry_ping_ack = 0;
     }
+    else if (!strcmp(line, "release-map"))
+    {
+        release_map = 1;
+        drain();
+    }
     else if (!strcmp(line, "intermediate-geometry"))
         XMoveResizeWindow(display, target, 0, 0, 1592, 952);
     else if (!strcmp(line, "max-geometry"))
@@ -238,9 +267,11 @@ static int command(char *line)
     if (!XGetWindowAttributes(display, target, &attrs)) exit(25);
     XTranslateCoordinates(display, target, root, 0, 0, &x, &y, &child);
     printf("{\"command\":\"%s\",\"rect\":[%d,%d,%d,%d],\"maximized\":%d,"
+           "\"mapped\":%d,\"opacity\":%lu,"
            "\"max_requests\":%d,\"state_requests\":%d,\"config_requests\":%d,"
            "\"max_geometry_pending\":%d,\"geometry_ping_ack\":%d,\"frame_counter\":%llu}\n",
            line, x, y, x + attrs.width, y + attrs.height, has_state(window, max_vert),
+           attrs.map_state == IsViewable, frame_opacity(),
            max_requests, state_requests, config_requests, max_geometry_pending, geometry_ping_ack, frame_counter());
     fflush(stdout);
     return 1;

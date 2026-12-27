@@ -13,7 +13,7 @@ import threading
 import time
 
 from isolated import desktop
-from native_input import Rectangle, input_region, shape, x
+from native_input import Rectangle, connection, damage_events, shape, window_region, x
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runtime', type=Path, required=True)
@@ -39,16 +39,8 @@ if not args.fixture:
 report = {'host_desktop_used': False, 'account_data_used': False, 'phases': [],
           'driver_sha256': hashlib.sha256((runtime / 'lib/wine/x86_64-unix/winex11.so').read_bytes()).hexdigest(),
           'fixture_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(), 'existing_niri': args.existing_niri}
-x.XSelectInput.argtypes = [C.c_void_p, C.c_ulong, C.c_long]
-x.XCheckTypedWindowEvent.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p]
-x.XSync.argtypes = [C.c_void_p, C.c_int]
 x.XGetGeometry.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_int),
                            C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint)]
-x.XGetImage.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_ulong, C.c_int]
-x.XGetImage.restype = C.c_void_p
-x.XGetPixel.argtypes = [C.c_void_p, C.c_int, C.c_int]
-x.XGetPixel.restype = C.c_ulong
-x.XDestroyImage.argtypes = [C.c_void_p]
 x.XTranslateCoordinates.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int,
                                     C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_ulong)]
 
@@ -85,25 +77,15 @@ class DamageNotify(C.Structure):
 @contextmanager
 def watch_damage(display, window, point=None):
     """Count raw drawing operations on the whole drawable or at one unchanged pixel."""
-    damage = C.CDLL('libXdamage.so.1')
-    damage.XDamageQueryExtension.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
-    damage.XDamageCreate.argtypes = [C.c_void_p, C.c_ulong, C.c_int]
-    damage.XDamageCreate.restype = C.c_ulong
-    damage.XDamageDestroy.argtypes = [C.c_void_p, C.c_ulong]
-    base, error = C.c_int(), C.c_int()
-    assert damage.XDamageQueryExtension(display, C.byref(base), C.byref(error))
-    handle = damage.XDamageCreate(display, window, 0)  # XDamageReportRawRectangles
 
     def covers_point(event):
         area = DamageNotify.from_buffer(event).area
         return area.x <= point[0] < area.x + area.width and area.y <= point[1] < area.y + area.height
 
-    count = event_counter(display, window, base.value, covers_point if point else None)
-    count()  # Discard the initial report for the existing drawable.
-    try:
+    with damage_events(display, window) as event_type:
+        count = event_counter(display, window, event_type, covers_point if point else None)
+        count()  # Discard the initial report for the existing drawable.
         yield count
-    finally:
-        damage.XDamageDestroy(display, handle)
 
 
 if args.existing_niri:
@@ -127,14 +109,6 @@ with context as env:
                         '/t', 'REG_DWORD', '/d', '120', '/f'], env=env, check=True, stdout=subprocess.DEVNULL)
         subprocess.run([env['WINESERVER'], '-k'], env=env, check=True, timeout=15)
         subprocess.run([env['WINESERVER'], '-w'], env=env, check=True, timeout=15)
-    saved = os.environ.get('XAUTHORITY')
-    os.environ['XAUTHORITY'] = env['XAUTHORITY']
-    display = x.XOpenDisplay(env['DISPLAY'].encode())
-    if saved is None:
-        os.environ.pop('XAUTHORITY')
-    else:
-        os.environ['XAUTHORITY'] = saved
-    assert display
 
     def pixel(drawable, left, top):
         image = x.XGetImage(display, drawable, left, top, 1, 1, C.c_ulong(-1).value, 2)
@@ -156,12 +130,13 @@ with context as env:
         return [left.value, top.value]
 
     def bounding_region(window):
-        count, ordering = C.c_int(), C.c_int()
-        rects = shape.XShapeGetRectangles(display, window, 0, C.byref(count), C.byref(ordering))
-        try:
-            return [[r.x, r.y, r.width, r.height] for r in rects[:count.value]] if count.value else []
-        finally:
-            x.XFree(rects)
+        return window_region(display, window, 0)  # ShapeBounding
+
+    def input_region(window):
+        return window_region(display, window, 2)  # ShapeInput
+
+    def contains(region, px, py):
+        return any(x <= px < x + w and y <= py < y + h for x, y, w, h in region)
 
     def child_at(frame, left, top):
         # Query the topmost mapped child at a frame-local point without moving the pointer.
@@ -169,7 +144,7 @@ with context as env:
         assert x.XTranslateCoordinates(display, frame, frame, left, top, C.byref(dx), C.byref(dy), C.byref(child))
         return child.value
 
-    with (qa / 'wine.log').open('w') as log:
+    with connection(env) as display, (qa / 'wine.log').open('w') as log:
         command = [str(runtime / 'bin/wine'), str(fixture), 'caption' if args.caption else 'shape']
         app = subprocess.Popen(command, env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
@@ -255,9 +230,24 @@ with context as env:
                                          sample['buttons'] == [color, 0xffff0000, 0xffff0000, color] * 3)
                 report['phases'].append(sample)
 
+        def check_popup():
+            for phase in ('popup-clipped', 'popup-empty', 'popup-restored'):
+                state = messages.get(timeout=20)
+                assert state.get('phase') == phase, state
+                if phase == 'popup-clipped':
+                    popup = state['body']
+                bounds = bounding_region(popup)
+                expected = [] if phase == 'popup-empty' else [[0, 0, 48, 64]]
+                passed = state['unchanged'] and state['frame'] == state['body'] == popup and bounds == expected
+                report['phases'].append(dict(state, bounding=bounds, passed=bool(passed)))
+                app.stdin.write('next\n')
+                app.stdin.flush()
+
         def check_body_border():
             for phase, border in [('body-initial', 4), ('body-remove', 0), ('body-shrink', 0), ('body-expand', 0),
-                                  ('body-restore', 4), ('body-unchanged', 4)]:
+                                  ('before-hide', 0), ('after-show', 0), ('body-restore', 4), ('body-unchanged', 4),
+                                  ('resize-strip', 4), ('resize-restore', 4),
+                                  ('disabled-clip', 4), ('reenabled-clip', 4)]:
                 state = messages.get(timeout=20)
                 assert state.get('phase') == phase and state['frame'] != state['body'], state
                 offset = origin(state['body'], state['frame'])
@@ -268,19 +258,30 @@ with context as env:
                 passed = (state['unchanged'] and offset == [border] * 2 and margins == [border] * 4 and
                           body_size == [320, 240] and frame_size == [length + 2 * border for length in body_size])
                 if phase == 'body-initial':
-                    frame_id = state['frame']
+                    frame_id, body_id = state['frame'], state['body']
                     count = watch_shape(display, frame_id)
                 else:
                     state['frame_updates'] = count()
-                    passed = passed and state['frame'] == frame_id and bool(state['frame_updates']) == (
-                        phase != 'body-unchanged')
-                if not border:
+                    passed = passed and state['frame'] == frame_id and state['body'] == body_id
+                    if phase == 'body-unchanged':
+                        passed = passed and not state['frame_updates']
+                if phase in ('resize-strip', 'disabled-clip', 'reenabled-clip'):
+                    # Four pixels on either side of the body edge form the resize band.
+                    region = input_region(frame_id)
+                    hits = [contains(region, px, 124) for px in (0, 163, 164, 319, 320, 327)]
+                    state.update(frame_input=region, hits=hits)
+                    enabled = phase != 'disabled-clip'
+                    passed = passed and hits == [enabled, True, False, False, enabled, enabled]
+                elif border:
+                    state['frame_input'] = input_region(frame_id)
+                    passed = passed and state['frame_input'] == [[0, 0, *frame_size]]
+                else:
                     position = origin(frame_id, x.XDefaultRootWindow(display))
                     if phase == 'body-remove':
                         initial_position = position
-                    expected = [[0, 0, 160 if phase == 'body-shrink' else 320, 240]]
+                    expected = [[0, 0, 160 if phase in ('body-shrink', 'before-hide') else 320, 240]]
                     state.update(position=position, bounding=bounding_region(state['body']),
-                                 frame_input=input_region(env, frame_id))
+                                 frame_input=input_region(frame_id))
                     passed = (passed and position == initial_position and
                               state['bounding'] == state['frame_input'] == expected)
                 report['phases'].append(dict(state, offset=offset, margins=margins, body_size=body_size,
@@ -297,7 +298,7 @@ with context as env:
                 if phase == 'borderless':
                     initial = position
                 bounds = bounding_region(state['body'])
-                region = input_region(env, frame)
+                region = input_region(frame)
                 # Left title strip and rightmost button both remain in the uploaded bitmap.
                 colors = [pixel(frame, px, 12) for px in (10, 315)]
                 hits = [child_at(frame, px, 12) == state['overlay'] for px in (10, 315)]
@@ -372,13 +373,63 @@ with context as env:
             advance('rounded', layout=True)
             detached = advance('detach', layout=True)
             raw = bounding_region(detached['overlay'])
-            corners = [any(y == 0 and left <= px < left + width for left, y, width, _ in raw) for px in (0, 319)]
+            corners = [contains(raw, px, 0) for px in (0, 319)]
             passed = detached['owner_frame'] != detached['frame'] and all(corners)
             report['phases'].append(dict(phase='detached-title', bounding=raw, passed=passed))
             advance('rectangular', layout=True)
-            advance('reattach', layout=True)
+            # Changing the detached window's opacity must survive the next attachment, before another upload.
+            advance('tint', layout=True)
+            state = advance('reattach', layout=True)
+            sample = pixel(state['frame'], 8, 12)
+            report['phases'].append(dict(phase='reattached-alpha', pixel=sample, passed=sample == 0xff80007f))
             state = advance('opaque', layout=True)
             check_owner_shape(state, 'reattached-title')
+
+            advance('detach', layout=True)
+            advance('clear-alpha', layout=True)
+            state = advance('reattach', layout=True)
+            sample = pixel(state['frame'], 8, 12)
+            report['phases'].append(dict(phase='reattached-clear', pixel=sample, passed=sample == 0xff0000ff))
+            advance('opaque', layout=True)
+
+            # Attach while the body is narrower than the title. Growing the body does not upload a new mask.
+            advance('detach', layout=True)
+            advance('narrow-body', layout=True)
+            state = advance('reattach', layout=True)
+            clipped = bounding_region(state['overlay'])
+            state = advance('wide-body', layout=True)
+            sample = pixel(state['frame'], 319, 12)
+            hit = child_at(state['frame'], 319, 12) == state['overlay']
+            passed = contains(clipped, 295, 8) and not contains(clipped, 315, 8) and hit and sample == 0xffff0000
+            report['phases'].append(dict(phase='expanded-body', clipped=clipped, pixel=sample, hit=hit, passed=passed))
+
+        def check_hidden_title():
+            # A second title attaches without uploading a bitmap. Only the body changes.
+            def sample(phase, command, color, clipped=False):
+                state = advance(command, layout=True)
+                current, title = state['frame'], state['overlay']
+                body = pixel(current, 80, 80)
+                mixed = pixel(current, 72, 12)
+                # The right button is inside the original title, outside the narrowed body.
+                button = pixel(current, 319, 12)
+                bounds = contains(bounding_region(title), 315, 8)
+                hit = child_at(current, 319, 12) == title
+                accepts = contains(input_region(current), 319, 12)
+                expected = 0xff807f00 if color == 0xff00ff00 else 0xff80007f
+                passed = (state['owner_frame'] == current and state['hit'] and body == color and mixed == expected and
+                          button == (0 if clipped else 0xffff0000) and bounds == hit == accepts == (not clipped))
+                report['phases'].append(dict(phase=phase, body=body, mixed=mixed, button=button,
+                                             bounds=bounds, hit=hit, accepts=accepts, passed=bool(passed)))
+
+            blue, green = 0xff0000ff, 0xff00ff00
+            sample('peer-created', 'hidden-title', blue)
+            sample('peer-repaint', 'body-only', green)
+            sample('peer-clip', 'shrink', green, clipped=True)
+            sample('peer-restore', 'rectangular', green)
+            advance('destroy-hidden', layout=True)
+            # A stale title can still match its original blue background.
+            sample('peer-removed-blue', 'body-only', blue)
+            sample('peer-removed-green', 'body-only', green)
 
         def check_caption():
             # Keep the title mapped and change only the body region in both directions.
@@ -393,19 +444,21 @@ with context as env:
                                              passed=bool(passed)))
 
             # The last source column (321) is outside the layout but maps to its last column (319).
-            shape_count = watch_shape(display, frame)
+            shape_count = watch_shape(display, ready['overlay'])
+            before = child_at(frame, 323, 12)
             # New shape pixels may generate exposures. The distant left pixel must stay untouched.
             with watch_damage(display, ready['overlay'], point=(4, 8)) as count:
                 advance('dirty-edge')
-                edge_updates = shape_count()
+                after = child_at(frame, 323, 12)
                 edge = [pixel(frame, x, 12) for x in (8, 319, 322, 323)]
                 below, distant = pixel(frame, 323, 13), count()
                 advance('opaque')
                 full = count()
             passed = edge == [0xffff0000, 0xffff0000, 0xff00ff00, 0xff0000ff] and below == 0xff00ff00
-            report['phases'].append(dict(phase='dirty-edge', edge=edge, below=below, frame_updates=edge_updates,
+            report['phases'].append(dict(phase='dirty-edge', edge=edge, below=below, hit=[before, after],
                                          distant=distant, full=full,
-                                         passed=passed and edge_updates > 0 and distant == 0 and full > 0))
+                                         passed=passed and before == ready['body'] and after == ready['overlay']
+                                         and distant == 0 and full > 0))
             # A one-pixel update changes the constant alpha even outside the dirty rectangle.
             advance('fade')
             solid, mixed = pixel(frame, 8, 12), pixel(frame, 72, 12)
@@ -422,7 +475,7 @@ with context as env:
                 opaque, combined = pixel(frame, 14, 12), count()
             passed = tinted == 0xff007f80 and opaque == 0xffff0000 and control == combined == 1
             report['phases'].append(dict(phase='combined', tinted=tinted, opaque=opaque, control=control,
-                                         combined=combined, frame_updates=tint_updates,
+                                         combined=combined, title_updates=tint_updates,
                                          passed=passed and not tint_updates))
             advance('failed')
             unchanged = pixel(frame, 8, 12)
@@ -461,9 +514,11 @@ with context as env:
             report['phases'].append(dict(phase='resize-callback', offset=state['offset'], hit=state['hit'],
                                          passed=bool(attached and state['offset'] == [0, 0] and state['hit'])))
             check_title_restore()
+            check_hidden_title()
 
         try:
             if not args.caption:
+                check_popup()
                 check_body_border()
             ready = messages.get(timeout=20)
             assert ready.get('phase') == 'ready', ready
@@ -485,16 +540,23 @@ with context as env:
                 check_repaints()
                 if args.caption:
                     check_caption()
+                else:
+                    state = advance('worker-flush', layout=True)
+                    region = input_region(state['frame'])
+                    # The resize strip remains active beside the new color-key hole in the body.
+                    hits = [contains(region, px, 84) for px in (0, 83, 84, 91, 92, 327)]
+                    report['phases'].append(dict(phase='worker-flush', hits=hits,
+                                                 passed=hits == [True, True, False, False, True, True]))
         finally:
             if app.poll() is None:
                 app.stdin.write('quit\n')
                 app.stdin.flush()
                 app.wait(timeout=10)
+            report['exit_code'] = app.returncode
             stopped = subprocess.run([env['WINESERVER'], '-k'], env=env)
             assert stopped.returncode in (0, 1), stopped
             subprocess.run([env['WINESERVER'], '-w'], env=env, check=True, timeout=10)
-            x.XCloseDisplay(display)
-report['passed'] = all(phase['passed'] for phase in report['phases'])
+report['passed'] = report['exit_code'] == 0 and all(phase['passed'] for phase in report['phases'])
 (qa / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
 print(json.dumps(report))
 raise SystemExit(0 if report['passed'] else 1)

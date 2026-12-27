@@ -18,8 +18,32 @@ x.XDefaultRootWindow.argtypes = [C.c_void_p]
 x.XDefaultRootWindow.restype = C.c_ulong
 x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
 x.XQueryTree.argtypes = [C.c_void_p, C.c_ulong, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p]
+x.XGetImage.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_ulong, C.c_int]
+x.XGetImage.restype = C.c_void_p
+x.XGetPixel.argtypes = [C.c_void_p, C.c_int, C.c_int]
+x.XGetPixel.restype = C.c_ulong
+x.XDestroyImage.argtypes = [C.c_void_p]
+x.XSelectInput.argtypes = [C.c_void_p, C.c_ulong, C.c_long]
+x.XConnectionNumber.argtypes = [C.c_void_p]
+x.XCheckTypedWindowEvent.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p]
 shape.XShapeGetRectangles.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p, C.c_void_p]
 shape.XShapeGetRectangles.restype = C.POINTER(Rectangle)
+
+
+@contextmanager
+def damage_events(display, window):
+    damage = C.CDLL('libXdamage.so.1')
+    damage.XDamageQueryExtension.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
+    damage.XDamageCreate.argtypes = [C.c_void_p, C.c_ulong, C.c_int]
+    damage.XDamageCreate.restype = C.c_ulong
+    damage.XDamageDestroy.argtypes = [C.c_void_p, C.c_ulong]
+    base, error = C.c_int(), C.c_int()
+    assert damage.XDamageQueryExtension(display, C.byref(base), C.byref(error))
+    handle = damage.XDamageCreate(display, window, 0)  # XDamageReportRawRectangles
+    try:
+        yield base.value
+    finally:
+        damage.XDamageDestroy(display, handle)
 
 
 @contextmanager
@@ -40,13 +64,18 @@ def connection(env):
         x.XCloseDisplay(display)
 
 
+def window_region(display, window, kind):
+    count, ordering = C.c_int(), C.c_int()
+    rects = shape.XShapeGetRectangles(display, window, kind, C.byref(count), C.byref(ordering))
+    try:
+        return [[r.x, r.y, r.width, r.height] for r in rects[:count.value]] if count.value else []
+    finally:
+        x.XFree(rects)
+
+
 def input_region(env, window):
     with connection(env) as display:
-        count, ordering = C.c_int(), C.c_int()
-        rectangles = shape.XShapeGetRectangles(display, window, 2, C.byref(count), C.byref(ordering))
-        result = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
-        x.XFree(rectangles)
-        return result
+        return window_region(display, window, 2)  # ShapeInput
 
 
 def child_windows(env, window):

@@ -155,13 +155,13 @@ def registry_dword(text, key, name):
 
 
 def configure(root, prefix, idle_checked=False, stage_settings=False):
-    from prefix_processes import State, prefix_state, wait_idle
+    from prefix_processes import State, prefix_state
     from prefix_settings import read_settings
 
     wine = root / 'wine/bin/wine'
     server = root / 'wine/bin/wineserver'
-    env = os.environ | {'WINEPREFIX': str(prefix), 'WINESERVER': str(server), 'WINEDEBUG': '-all',
-                        'WINEDLLOVERRIDES': 'mscoree,mshtml,winemenubuilder='}
+    env = dict(os.environ, WINEPREFIX=str(prefix), WINESERVER=str(server), WINEDEBUG='-all',
+               WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=')
     if not idle_checked:
         idle = subprocess.run(['timeout', '3', str(server), '-w'], env=env)
         if idle.returncode == 124:
@@ -173,9 +173,9 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
     system_reg = (prefix / 'system.reg').read_text(encoding='utf-8', errors='replace')
     current = registry_dword(user_reg, r'Control Panel\Desktop', 'LogPixels') or None
     override = os.environ.get('WECOM_DPI')
-    # A failed upgrade can leave the registry ahead of the committed application settings.
+    # Only a recorded automatic DPI or a pending import establishes ownership of LogPixels.
     managed = current == previous.get('pending_dpi') or (
-        not previous.get('manual') and current == previous.get('dpi', 192))
+        previous.get('manual') is False and current == previous.get('dpi'))
     manual = current is not None and not override and not managed
     if manual:
         dpi, dpi_mode = current, 'manual'
@@ -263,8 +263,12 @@ def configure(root, prefix, idle_checked=False, stage_settings=False):
                     registry.flush()
                     subprocess.run([str(wine), 'reg', 'import', registry.name], env=env, check=True)
         finally:
-            if wait_idle(prefix, server):
-                raise SystemExit('Wine prefix did not become idle after registry import.')
+            # Wine normally persists for three seconds. Let our import flush the registry
+            # and exit on its own, without treating its services as a stale desktop.
+            subprocess.run([server, '-w'], env=env, check=True, timeout=15)
+            state = prefix_state(prefix)
+            if state != State.IDLE:
+                raise SystemExit(f'Wine prefix after registry import: {state.name}')
     completed = {'dpi': dpi, 'manual': manual, 'fonts': font_revision, 'locale': locale_name,
                  'runtime': runtime_revision}
     if previous != completed:

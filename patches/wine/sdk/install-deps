@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
+cd /archives
+sha256sum --quiet -c /sdk/focal.sha256
+archives=()
+while read -r digest name; do
+    archives+=("/archives/$name")
+done < /sdk/focal.sha256
+export DEBIAN_FRONTEND=noninteractive
+apt-get "$@" -y --no-install-recommends install "${archives[@]}"
+if [[ $# == 0 ]]; then
+    apt-get clean
+    dpkg --audit
+    getconf GNU_LIBC_VERSION
+fi

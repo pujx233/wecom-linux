@@ -16,11 +16,13 @@ struct window
 
 static Display *display;
 static Window root, target;
+static const unsigned long area[] = {0, 0, 1600, 960};
 static Atom net_state, max_horz, max_vert, wm_state, active, protocols, take_focus;
 static Atom skip_taskbar, skip_pager, skip_switcher;
 static struct window windows[64];
 static int window_count, max_requests, state_requests, config_requests, hold_map_ack;
-static int dpi_old_ack, dpi_constraint, dpi_hold_neighbor, dpi_held, dpi_requests;
+static enum { DPI_OFF, DPI_MOVE, DPI_HOLD, DPI_EVEN, DPI_BOUNDS, DPI_DIRECT_BOUNDS, DPI_MOVE_RESIZE } dpi_constraint;
+static int dpi_held, dpi_requests;
 static int dpi_requested_width, dpi_requested_height;
 
 static int xerror(Display *connection, XErrorEvent *error)
@@ -100,6 +102,15 @@ static void configure_normal(struct window *window)
                       window->normal_width, window->normal_height);
 }
 
+static void report_geometry(const XWindowAttributes *attrs, int width, int height)
+{
+    XEvent reply = {0};
+    reply.xconfigure = (XConfigureEvent){.type = ConfigureNotify, .display = display,
+        .event = target, .window = target, .x = attrs->x, .y = attrs->y,
+        .width = width, .height = height, .border_width = attrs->border_width};
+    XSendEvent(display, target, False, StructureNotifyMask, &reply);
+}
+
 static void handle(XEvent *event)
 {
     if (event->type == DestroyNotify)
@@ -145,35 +156,39 @@ static void handle(XEvent *event)
 
         if (request->window == target && (request->value_mask & (CWX | CWY | CWWidth | CWHeight)))
             config_requests++;
-        if (request->window == target && (request->value_mask & (CWWidth | CWHeight)) &&
-            (dpi_old_ack || dpi_constraint || dpi_hold_neighbor))
+        if (request->window == target && (request->value_mask & (CWWidth | CWHeight)) && dpi_constraint != DPI_OFF)
         {
-            XWindowAttributes attrs;
-
             dpi_requests++;
             dpi_requested_width = changes.width;
             dpi_requested_height = changes.height;
-            if (!XGetWindowAttributes(display, target, &attrs)) exit(26);
-            fprintf(stderr, "DPI request %dx%d, allocated %dx%d, old-ack %d, constraint %d, hold %d\n",
-                    changes.width, changes.height, attrs.width, attrs.height,
-                    dpi_old_ack, dpi_constraint, dpi_hold_neighbor);
-            if (dpi_old_ack)
+            fprintf(stderr, "DPI request %d: %dx%d, allocated %dx%d, constraint %d\n",
+                    dpi_requests, changes.width, changes.height, before.width, before.height, dpi_constraint);
+            if (dpi_requests == 1 && dpi_constraint != DPI_DIRECT_BOUNDS)
             {
-                dpi_old_ack = 0;
-                /* A real ConfigureNotify at the old allocation precedes the DPI resize. */
-                XMoveWindow(display, target, attrs.x + 1, attrs.y);
+                if (dpi_constraint == DPI_MOVE_RESIZE)
+                {
+                    /* Both events arrive after the allocation has changed. */
+                    XGrabServer(display);
+                    XMoveWindow(display, target, before.x + 1, before.y);
+                    XResizeWindow(display, target, changes.width, changes.height);
+                    XUngrabServer(display);
+                }
+                else if (dpi_constraint == DPI_MOVE)
+                    XMoveWindow(display, target, before.x + 1, before.y);
+                else
+                    /* Mutter can report the target without changing the X drawable. */
+                    report_geometry(&before, changes.width, changes.height);
                 XFlush(display);
                 return;
             }
-            if (dpi_hold_neighbor)
+            if (dpi_constraint == DPI_HOLD && !dpi_held)
             {
-                dpi_hold_neighbor = 0;
                 dpi_held = 1;
                 XFlush(display);
                 return;
             }
-            if (dpi_constraint == 1 && (request->value_mask & CWWidth)) changes.width &= ~1;
-            if (dpi_constraint == 2)
+            if (dpi_constraint == DPI_EVEN && (request->value_mask & CWWidth)) changes.width &= ~1;
+            if (dpi_constraint == DPI_BOUNDS || dpi_constraint == DPI_DIRECT_BOUNDS)
             {
                 if ((request->value_mask & CWWidth) && changes.width < 260) changes.width = 260;
                 if ((request->value_mask & CWHeight) && changes.height < 190) changes.height = 190;
@@ -191,19 +206,8 @@ static void handle(XEvent *event)
               (!(request->value_mask & CWY) || changes.y == before.y))))
         {
             XWindowAttributes attrs;
-            XEvent reply = {0};
-
-            /* A resize request needs an acknowledgement even when the allocation is unchanged. */
             if (!XGetWindowAttributes(display, target, &attrs)) exit(26);
-            reply.xconfigure.type = ConfigureNotify;
-            reply.xconfigure.display = display;
-            reply.xconfigure.event = reply.xconfigure.window = target;
-            reply.xconfigure.x = attrs.x;
-            reply.xconfigure.y = attrs.y;
-            reply.xconfigure.width = attrs.width;
-            reply.xconfigure.height = attrs.height;
-            reply.xconfigure.border_width = attrs.border_width;
-            XSendEvent(display, target, False, StructureNotifyMask, &reply);
+            report_geometry(&attrs, attrs.width, attrs.height);
         }
         if (!has_state(window, max_vert)) save_normal(window);
     }
@@ -282,13 +286,35 @@ static int command(char *line)
         fflush(stdout);
         return 1;
     }
-    if (!strncmp(line, "target ", 7))
+    if (!strncmp(line, "stack ", 6))
+    {
+        Window peer = strtoul(line + 6, NULL, 0), root_return, parent, *children;
+        unsigned int target_pos, peer_pos, count;
+
+        if (!XQueryTree(display, root, &root_return, &parent, &children, &count)) exit(26);
+        for (target_pos = 0; target_pos < count; target_pos++) if (children[target_pos] == target) break;
+        for (peer_pos = 0; peer_pos < count; peer_pos++) if (children[peer_pos] == peer) break;
+        XFree(children);
+        if (target_pos == count || peer_pos == count) exit(26);
+        printf("{\"command\":\"%s\",\"below_peer\":%d}\n", line, target_pos < peer_pos);
+        fflush(stdout);
+        return 1;
+    }
+    if (!strncmp(line, "lower ", 6))
+    {
+        Window peer = strtoul(line + 6, NULL, 0);
+
+        if (!lookup(peer)->map_ack_pending) exit(27);
+        XLowerWindow(display, peer);
+    }
+    else if (!strncmp(line, "target ", 7))
     {
         target = strtoul(line + 7, NULL, 0);
         window = lookup(target);
         save_normal(window);
         max_requests = state_requests = config_requests = 0;
-        dpi_old_ack = dpi_constraint = dpi_hold_neighbor = dpi_held = dpi_requests = 0;
+        dpi_constraint = DPI_OFF;
+        dpi_held = dpi_requests = 0;
         dpi_requested_width = dpi_requested_height = 0;
     }
     else if (!strcmp(line, "host-max"))
@@ -300,12 +326,26 @@ static int command(char *line)
         publish(window);
         XMoveResizeWindow(display, target, 0, 0, 1600, 960);
     }
-    else if (!strcmp(line, "dpi-old") || !strcmp(line, "dpi-even") ||
-             !strcmp(line, "dpi-bounds") || !strcmp(line, "dpi-hold"))
+    else if (!strcmp(line, "first-resource"))
     {
-        dpi_old_ack = 1;
-        dpi_constraint = !strcmp(line, "dpi-even") ? 1 : !strcmp(line, "dpi-bounds") ? 2 : 0;
-        dpi_hold_neighbor = !strcmp(line, "dpi-hold");
+        /* Process the work area change with the first Xft.dpi already visible. */
+        Atom workarea = XInternAtom(display, "_GTK_WORKAREAS_D0", False);
+        const char resource[] = "Xft.dpi: 96\n";
+        XGrabServer(display);
+        XChangeProperty(display, root, workarea, XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)area, 4);
+        XChangeProperty(display, root, XA_RESOURCE_MANAGER, XA_STRING, 8, PropModeReplace,
+                        (const unsigned char *)resource, sizeof(resource) - 1);
+        XUngrabServer(display);
+    }
+    else if (!strncmp(line, "dpi-", 4))
+    {
+        if (!strcmp(line, "dpi-hold")) dpi_constraint = DPI_HOLD;
+        else if (!strcmp(line, "dpi-old")) dpi_constraint = DPI_MOVE;
+        else if (!strcmp(line, "dpi-even")) dpi_constraint = DPI_EVEN;
+        else if (!strcmp(line, "dpi-move-resize")) dpi_constraint = DPI_MOVE_RESIZE;
+        else if (!strcmp(line, "dpi-bounds")) dpi_constraint = DPI_BOUNDS;
+        else if (!strcmp(line, "dpi-direct-bounds")) dpi_constraint = DPI_DIRECT_BOUNDS;
+        else exit(23);
         dpi_held = dpi_requests = dpi_requested_width = dpi_requested_height = 0;
     }
     else if (!strcmp(line, "reset")) max_requests = state_requests = config_requests = 0;
@@ -344,7 +384,6 @@ int main(int argc, char **argv)
 {
     Atom supported, check, workarea, atoms[16];
     Window manager;
-    unsigned long area[] = {0, 0, 1600, 960};
     const char *names[] = {"_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
         "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR",
         "_NET_WM_STATE_SKIP_PAGER", "_KDE_NET_WM_STATE_SKIP_SWITCHER", "_NET_ACTIVE_WINDOW", "_NET_WM_FRAME_DRAWN"};
@@ -371,7 +410,7 @@ int main(int argc, char **argv)
                     (unsigned char *)atoms, supported_count);
     XChangeProperty(display, root, check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&manager, 1);
     XChangeProperty(display, manager, check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&manager, 1);
-    XChangeProperty(display, root, workarea, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)area, 4);
+    XChangeProperty(display, root, workarea, XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)area, 4);
     XSelectInput(display, root, SubstructureRedirectMask | SubstructureNotifyMask);
     XSync(display, False);
     setvbuf(stdin, NULL, _IONBF, 0);

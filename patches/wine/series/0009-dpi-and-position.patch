@@ -74,7 +74,7 @@ index a79d7adbaa2c..3b27d9926963 100644
      case NtUserCallTwoParam_AdjustWindowRect:
      {
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index b823cc23f564..d9c14d057432 100644
+index b823cc23f564..df531bff1a7c 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -823,7 +823,7 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
@@ -160,16 +160,17 @@ index b823cc23f564..d9c14d057432 100644
  }
  
  
-@@ -2233,7 +2243,7 @@ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
+@@ -2233,7 +2243,8 @@ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
      return TRUE;
  }
  
 -static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, struct window_surface **surface )
-+static BOOL get_default_window_surface( HWND hwnd, RECT *surface_rect, BOOL keep_layered, struct window_surface **surface )
++static BOOL get_default_window_surface( HWND hwnd, RECT *surface_rect, BOOL keep_layered,
++                                        struct window_surface **surface )
  {
      struct window_surface *previous;
      WND *win;
-@@ -2242,7 +2252,11 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
+@@ -2242,7 +2253,11 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
  
      if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
  
@@ -182,7 +183,7 @@ index b823cc23f564..d9c14d057432 100644
      {
          window_surface_add_ref( (*surface = previous) );
          TRACE( "trying to reuse previous surface %p\n", previous );
-@@ -2262,16 +2276,24 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
+@@ -2262,16 +2277,24 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
      return TRUE;
  }
  
@@ -211,7 +212,7 @@ index b823cc23f564..d9c14d057432 100644
      HRGN shape;
  
      style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
-@@ -2285,18 +2307,31 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+@@ -2285,18 +2308,31 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
      else if ((shaped = !!shape)) NtGdiDeleteObjectApp( shape );
  
      if (!get_present_rect( hwnd, &rects->visible, get_thread_dpi() )) rects->visible = rects->window;
@@ -247,7 +248,7 @@ index b823cc23f564..d9c14d057432 100644
  
      is_layered = new_surface && new_surface->alpha_mask;
      create_opaque = !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED);
-@@ -2328,7 +2363,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+@@ -2328,7 +2364,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
          if (!NtUserGetLayeredWindowAttributes( hwnd, &key, &alpha, &lwa_flags )) lwa_flags = 0;
          if (lwa_flags & LWA_ALPHA) alpha_bits = alpha << 24;
          if (!(lwa_flags & LWA_COLORKEY)) key = CLR_INVALID;
@@ -257,7 +258,7 @@ index b823cc23f564..d9c14d057432 100644
      }
  
      return new_surface;
-@@ -2373,8 +2410,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2373,8 +2411,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
      UINT dpi = get_thread_dpi();
      BOOL ret, is_layered, is_child, need_icons = FALSE;
      struct window_rects old_rects;
@@ -268,7 +269,7 @@ index b823cc23f564..d9c14d057432 100644
      HICON icon, icon_small;
      ICONINFO ii, ii_small;
  
-@@ -2389,6 +2426,32 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2389,6 +2427,32 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
      if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
  
      if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
@@ -301,7 +302,7 @@ index b823cc23f564..d9c14d057432 100644
      old_surface = win->surface;
      if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
  
-@@ -2446,7 +2509,6 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2446,7 +2510,6 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
  
      if (ret)
      {
@@ -309,7 +310,7 @@ index b823cc23f564..d9c14d057432 100644
          if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
              (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
              invalidate_dce( win, &old_rects.window );
-@@ -2481,6 +2543,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2481,6 +2544,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
  
      if (ret)
      {
@@ -317,7 +318,7 @@ index b823cc23f564..d9c14d057432 100644
          TRACE( "win %p surface %p -> %p\n", hwnd, old_surface, new_surface );
          register_window_surface( old_surface, new_surface );
          if (old_surface)
-@@ -2500,6 +2563,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2500,6 +2564,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
              }
              window_surface_release( old_surface );
          }
@@ -326,7 +327,7 @@ index b823cc23f564..d9c14d057432 100644
          else if (valid_rects)
          {
              RECT rects[2] = {valid_rects[0], valid_rects[1]};
-@@ -2545,6 +2610,11 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2545,6 +2611,11 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
          }
  
          owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
@@ -338,7 +339,7 @@ index b823cc23f564..d9c14d057432 100644
          /* fallback to any window that is right below our top left corner */
          if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
          if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
-@@ -2554,7 +2624,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2554,7 +2625,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
          invalidate_opengl_swapchains( toplevel, hwnd );
          update_client_surfaces( toplevel );
      }
@@ -348,7 +349,7 @@ index b823cc23f564..d9c14d057432 100644
      return ret;
  }
  
-@@ -2746,6 +2818,67 @@ BOOL WINAPI NtUserSetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alph
+@@ -2746,6 +2819,64 @@ BOOL WINAPI NtUserSetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alph
      return ret;
  }
  
@@ -376,12 +377,12 @@ index b823cc23f564..d9c14d057432 100644
 +static BOOL copy_caption_pixels( HDC dst, HDC src, const POINT *origin, RECT *update, const SIZE *size,
 +                                 int width, const RECT *dirty )
 +{
-+    int middle = width / 2, extra = 0;
++    const RECT bitmap = {0, 0, size->cx, size->cy};
++    int middle = width / 2, extra = size->cx - width;
 +    RECT target;
 +
-+    /* Only compensate the one- or two-column rounding difference of an attached caption. */
-+    if ((!origin || origin->x >= 0) && size->cx > width && size->cx - width <= 2)
-+        extra = size->cx - width;
++    /* Only the observed one- or two-column overhang is a rounding correction. */
++    if (extra < 0 || extra > 2 || (origin && origin->x < 0)) extra = 0;
 +    if (dirty)
 +    {
 +        RECT area = *dirty;
@@ -390,10 +391,7 @@ index b823cc23f564..d9c14d057432 100644
 +        intersect_rect( update, update, &area );
 +    }
 +
-+    target = *update;
-+    target.right = min( target.right, size->cx );
-+    target.bottom = min( target.bottom, size->cy );
-+    if (!IsRectEmpty( &target ))
++    if (intersect_rect( &target, update, &bitmap ))
 +    {
 +        RECT left = target;
 +
@@ -416,17 +414,18 @@ index b823cc23f564..d9c14d057432 100644
  /*****************************************************************************
   *           UpdateLayeredWindow (win32u.@)
   */
-@@ -2755,6 +2888,9 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -2755,6 +2886,10 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
  {
      DWORD swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
      BYTE source_alpha = blend ? blend->SourceConstantAlpha : 0xff;
 +    const SIZE *upload_size = NULL;
 +    UINT context = 0, alpha_bits = -1;
-+    BOOL caption, upload;
++    enum wine_caption_state caption;
++    BOOL attached, upload;
      struct window_rects new_rects;
      struct window_surface *surface;
      RECT surface_rect;
-@@ -2766,6 +2902,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -2766,6 +2901,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
             blend, flags, wine_dbgstr_rect( dirty ) );
  
      if (flags & ~(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE | ULW_EX_NORESIZE) ||
@@ -434,21 +433,19 @@ index b823cc23f564..d9c14d057432 100644
          !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) ||
          NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, NULL ))
      {
-@@ -2773,8 +2910,22 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -2773,8 +2909,20 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
          return FALSE;
      }
  
 +    /* The caption follows SetWindowPos. Refresh its surface in the HWND's DPI,
 +     * even when the caller prepared the bitmap in a different context. */
-+    caption = user_driver->pWindowMessage( hwnd, WM_WINE_IS_ATTACHED_CAPTION, 0, 0 );
-+    if (caption)
-+    {
-+        context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
-+        if (flags & ULW_ALPHA) alpha_bits = (UINT)source_alpha << 24;
-+    }
++    caption = user_driver->pWindowMessage( hwnd, WM_WINE_GET_CAPTION_STATE, 0, 0 );
++    attached = caption == WINE_CAPTION_ATTACHED;
++    if (attached) context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
++    if (caption && (flags & ULW_ALPHA)) alpha_bits = (UINT)source_alpha << 24;
      get_window_rects( hwnd, COORDS_PARENT, &new_rects, get_thread_dpi() );
  
-+    if (caption && !(flags & ULW_EX_NORESIZE) && !IsRectEmpty( &new_rects.window ))
++    if (attached && !(flags & ULW_EX_NORESIZE) && !IsRectEmpty( &new_rects.window ))
 +    {
 +        upload_size = size;
 +        pts_dst = NULL;
@@ -457,7 +454,7 @@ index b823cc23f564..d9c14d057432 100644
      if (pts_dst)
      {
          offset.cx = pts_dst->x - new_rects.window.left;
-@@ -2788,13 +2939,9 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -2788,13 +2936,9 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
      {
          offset.cx = size->cx - (new_rects.window.right - new_rects.window.left);
          offset.cy = size->cy - (new_rects.window.bottom - new_rects.window.top);
@@ -468,11 +465,11 @@ index b823cc23f564..d9c14d057432 100644
 -        }
          if ((flags & ULW_EX_NORESIZE) && (offset.cx || offset.cy))
          {
-+            if (caption) set_thread_dpi_awareness_context( context );
++            if (attached) set_thread_dpi_awareness_context( context );
              RtlSetLastWin32Error( ERROR_INCORRECT_SIZE );
              return FALSE;
          }
-@@ -2809,48 +2956,66 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -2809,48 +2953,66 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
  
      TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
  
@@ -480,7 +477,7 @@ index b823cc23f564..d9c14d057432 100644
 +    surface = get_window_surface( hwnd, &swp_flags, TRUE, &new_rects, &surface_rect,
 +                                  pts_dst || size ? WINDOW_POS_CHANGE : WINDOW_POS_REFRESH );
      apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
-+    if (caption) set_thread_dpi_awareness_context( context );
++    if (attached) set_thread_dpi_awareness_context( context );
      if (!surface) return FALSE;
  
 -    if (!hdc_src || surface == &dummy_surface || NtUserWindowFromDC( hdc_src ) == hwnd)
@@ -534,7 +531,7 @@ index b823cc23f564..d9c14d057432 100644
 +        else
 +        {
 +            if (dirty) intersect_rect( &update, &update, dirty );
-+            if (!caption && !IsRectEmpty( &update ))
++            if (!attached && !IsRectEmpty( &update ))
 +                NtGdiPatBlt( hdc, update.left, update.top, update.right - update.left, update.bottom - update.top,
 +                             BLACKNESS );
 +            ret = blit_layered_rect( hdc, hdc_src, pts_src, update, 0 );
@@ -571,7 +568,7 @@ index b823cc23f564..d9c14d057432 100644
      }
  
  done:
-@@ -2940,11 +3105,8 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
+@@ -2940,11 +3102,8 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
          }
          win_pt = map_dpi_point( pt, dpi, get_dpi_for_window( list[i] ) );
          res = send_message( list[i], WM_NCHITTEST, 0, MAKELPARAM( win_pt.x, win_pt.y ));
@@ -585,7 +582,7 @@ index b823cc23f564..d9c14d057432 100644
          /* continue search with next window in z-order */
      }
      ret = list[i];
-@@ -3290,8 +3452,12 @@ void set_window_normal_placement( HWND hwnd, RECT rect )
+@@ -3290,8 +3449,12 @@ void set_window_normal_placement( HWND hwnd, RECT rect )
  
      if (win && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
      {
@@ -600,7 +597,82 @@ index b823cc23f564..d9c14d057432 100644
          release_win_ptr( win );
      }
  }
-@@ -4098,6 +4264,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
+@@ -3981,11 +4144,13 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
+ }
+ 
+ /* fix redundant flags and values in the WINDOWPOS structure */
+-static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int parent_x, int parent_y )
++static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int parent_x, int parent_y,
++                             UINT *driver_flags )
+ {
+-    HWND parent;
+     WND *win = get_win_ptr( winpos->hwnd );
+-    BOOL ret = TRUE;
++    BOOL explicit_order = !(winpos->flags & SWP_NOZORDER);
++    BOOL redundant;
++    HWND parent, after;
+ 
+     if (!win || win == WND_OTHER_PROCESS)
+     {
+@@ -4036,37 +4201,33 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
+     /* Check hwndInsertAfter */
+     if (winpos->flags & SWP_NOZORDER) goto done;
+ 
+-    if (winpos->hwndInsertAfter == HWND_TOP)
++    after = winpos->hwndInsertAfter;
++    /* A no-op cannot change the order even if the WM and server disagree. */
++    if (after == HWND_NOTOPMOST && (win->dwExStyle & WS_EX_TOPMOST)) goto done;
++    if (after == HWND_NOTOPMOST || after == winpos->hwnd)
+     {
+-        if (get_window_relative( winpos->hwnd, GW_HWNDFIRST ) == winpos->hwnd)
+-            winpos->flags |= SWP_NOZORDER;
+-    }
+-    else if (winpos->hwndInsertAfter == HWND_BOTTOM)
+-    {
+-        if (!(win->dwExStyle & WS_EX_TOPMOST) &&
+-            get_window_relative( winpos->hwnd, GW_HWNDLAST ) == winpos->hwnd)
+-            winpos->flags |= SWP_NOZORDER;
+-    }
+-    else if (winpos->hwndInsertAfter == HWND_TOPMOST)
+-    {
+-        if ((win->dwExStyle & WS_EX_TOPMOST) &&
+-            get_window_relative( winpos->hwnd, GW_HWNDFIRST ) == winpos->hwnd)
+-            winpos->flags |= SWP_NOZORDER;
+-    }
+-    else if (winpos->hwndInsertAfter == HWND_NOTOPMOST)
+-    {
+-        if (!(win->dwExStyle & WS_EX_TOPMOST))
+-            winpos->flags |= SWP_NOZORDER;
++        winpos->flags |= SWP_NOZORDER;
++        goto done;
+     }
++
++    /* A valid insertion can already be satisfied on the server but not on the host. */
++    if (after == HWND_TOP || after == HWND_TOPMOST)
++        redundant = (after == HWND_TOP || (win->dwExStyle & WS_EX_TOPMOST)) &&
++                    get_window_relative( winpos->hwnd, GW_HWNDFIRST ) == winpos->hwnd;
++    else if (after == HWND_BOTTOM)
++        redundant = !(win->dwExStyle & WS_EX_TOPMOST) &&
++                    get_window_relative( winpos->hwnd, GW_HWNDLAST ) == winpos->hwnd;
+     else
++        redundant = get_window_relative( after, GW_HWNDNEXT ) == winpos->hwnd;
++
++    if (redundant)
+     {
+-        if ((winpos->hwnd == winpos->hwndInsertAfter) ||
+-            (winpos->hwnd == get_window_relative( winpos->hwndInsertAfter, GW_HWNDNEXT )))
+-            winpos->flags |= SWP_NOZORDER;
++        winpos->flags |= SWP_NOZORDER;
++        if (explicit_order) *driver_flags |= WINE_SWP_ZORDER;
+     }
+  done:
+     release_win_ptr( win );
+-    return ret;
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+@@ -4098,6 +4259,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
              {
                  BOOL topmost = (get_window_long( list[i], GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;
  
@@ -608,7 +680,7 @@ index b823cc23f564..d9c14d057432 100644
                  if (list[i] == owner)
                  {
                      if (i > 0) after = list[i-1];
-@@ -4105,11 +4272,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
+@@ -4105,11 +4267,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
                      break;
                  }
  
@@ -621,7 +693,7 @@ index b823cc23f564..d9c14d057432 100644
              }
          }
      }
-@@ -4152,14 +4315,24 @@ done:
+@@ -4152,14 +4310,24 @@ done:
      return after;
  }
  
@@ -648,7 +720,7 @@ index b823cc23f564..d9c14d057432 100644
  
      orig_flags = winpos->flags;
  
-@@ -4203,8 +4376,17 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+@@ -4203,25 +4371,34 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
      }
  
      context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( winpos->hwnd ));
@@ -664,9 +736,11 @@ index b823cc23f564..d9c14d057432 100644
 +        update = WINDOW_POS_COMMIT;
 +    }
  
-     /* Fix redundant flags */
-     if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y )) goto done;
-@@ -4213,15 +4395,16 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+-    /* Fix redundant flags */
+-    if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y )) goto done;
++    if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y, &driver_flags )) goto done;
+ 
+     if((winpos->flags & (SWP_NOZORDER | SWP_HIDEWINDOW | SWP_SHOWWINDOW)) != SWP_NOZORDER)
      {
          if (NtUserGetAncestor( winpos->hwnd, GA_PARENT ) == get_desktop_window())
              winpos->hwndInsertAfter = swp_owner_popups( winpos->hwnd, winpos->hwndInsertAfter );
@@ -686,7 +760,7 @@ index b823cc23f564..d9c14d057432 100644
      {
          if (surface) window_surface_release( surface );
          goto done;
-@@ -4293,10 +4476,36 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+@@ -4293,10 +4470,36 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
  
      ret = TRUE;
  done:
@@ -723,7 +797,7 @@ index b823cc23f564..d9c14d057432 100644
  /*******************************************************************
   *           NtUserSetWindowPos (win32u.@)
   */
-@@ -4324,7 +4533,7 @@ BOOL WINAPI NtUserSetWindowPos( HWND hwnd, HWND after, INT x, INT y, INT cx, INT
+@@ -4324,7 +4527,7 @@ BOOL WINAPI NtUserSetWindowPos( HWND hwnd, HWND after, INT x, INT y, INT cx, INT
      map_dpi_winpos( &winpos );
  
      if (is_current_thread_window( hwnd ))
@@ -732,7 +806,7 @@ index b823cc23f564..d9c14d057432 100644
  
      if (flags & SWP_ASYNCWINDOWPOS)
          return NtUserMessageCall( winpos.hwnd, WM_WINE_SETWINDOWPOS, 0, (LPARAM)&winpos,
-@@ -4485,7 +4694,7 @@ BOOL WINAPI NtUserEndDeferWindowPosEx( HDWP hdwp, BOOL async )
+@@ -4485,7 +4688,7 @@ BOOL WINAPI NtUserEndDeferWindowPosEx( HDWP hdwp, BOOL async )
                 winpos->cx, winpos->cy, winpos->flags );
  
          if (is_current_thread_window( winpos->hwnd ))
@@ -741,7 +815,7 @@ index b823cc23f564..d9c14d057432 100644
          else
              send_message( winpos->hwnd, WM_WINE_SETWINDOWPOS, 0, (LPARAM)winpos );
      }
-@@ -4551,6 +4760,7 @@ static BOOL can_activate_window( HWND hwnd )
+@@ -4551,6 +4754,7 @@ static BOOL can_activate_window( HWND hwnd )
      if (!(style & WS_VISIBLE)) return FALSE;
      if ((style & (WS_POPUP|WS_CHILD)) == WS_CHILD) return FALSE;
      if (style & WS_MINIMIZE) return FALSE;
@@ -749,7 +823,7 @@ index b823cc23f564..d9c14d057432 100644
      return !(style & WS_DISABLED);
  }
  
-@@ -4641,6 +4851,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+@@ -4641,6 +4845,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
  {
      DWORD style = get_window_long( hwnd, GWL_STYLE );
      DWORD exstyle = get_window_long( hwnd, GWL_EXSTYLE );
@@ -757,7 +831,7 @@ index b823cc23f564..d9c14d057432 100644
      UINT context;
      RECT rc_max, rc_primary;
      DWORD adjusted_style;
-@@ -4648,6 +4859,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+@@ -4648,6 +4853,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
      INT xinc, yinc;
      RECT rc;
      WND *win;
@@ -765,7 +839,7 @@ index b823cc23f564..d9c14d057432 100644
  
      context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
  
-@@ -4687,13 +4899,26 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+@@ -4687,13 +4893,26 @@ MINMAXINFO get_min_max_info( HWND hwnd )
  
      if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
      {
@@ -794,7 +868,7 @@ index b823cc23f564..d9c14d057432 100644
  
      if (get_maximized_rect( hwnd, &rc_max ))
      {
-@@ -4704,11 +4929,22 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+@@ -4704,11 +4923,22 @@ MINMAXINFO get_min_max_info( HWND hwnd )
              minmax.ptMaxSize.x = (rc_max.right - rc_max.left) + 2 * xinc;
              minmax.ptMaxSize.y = (rc_max.bottom - rc_max.top) + 2 * yinc;
          }
@@ -818,7 +892,7 @@ index b823cc23f564..d9c14d057432 100644
      }
  
      TRACE( "%d %d / %d %d / %d %d / %d %d\n",
-@@ -4941,22 +5177,20 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
+@@ -4941,22 +5171,20 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
      case SW_SHOWNORMAL:
      case SW_RESTORE:
      case SW_SHOWDEFAULT: /* FIXME: should have its own handler */
@@ -853,7 +927,7 @@ index b823cc23f564..d9c14d057432 100644
  
          swp_flags |= SWP_STATECHANGED;
  
-@@ -5016,8 +5250,8 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
+@@ -5016,8 +5244,8 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
   */
  void update_window_state( HWND hwnd )
  {
@@ -864,7 +938,7 @@ index b823cc23f564..d9c14d057432 100644
      UINT context;
      RECT valid_rects[2], surface_rect;
      struct window_surface *surface;
-@@ -5029,17 +5263,76 @@ void update_window_state( HWND hwnd )
+@@ -5029,17 +5257,76 @@ void update_window_state( HWND hwnd )
          return;
      }
  
@@ -942,7 +1016,7 @@ index b823cc23f564..d9c14d057432 100644
  /***********************************************************************
   *              show_window
   *
-@@ -5220,8 +5513,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
+@@ -5220,8 +5507,8 @@ static BOOL show_window( HWND hwnd, INT cmd )
      }
      else release_win_ptr( win );
  
@@ -953,7 +1027,7 @@ index b823cc23f564..d9c14d057432 100644
      {
          NtUserSetFocus( hwnd );
          /* Send a WM_ACTIVATE message for a top level window, even if the window is already active */
-@@ -5885,6 +6178,7 @@ static WND *create_window_handle( HWND parent, HWND owner, UNICODE_STRING *name,
+@@ -5885,6 +6172,7 @@ static WND *create_window_handle( HWND parent, HWND owner, UNICODE_STRING *name,
      win->owner      = full_owner;
      win->class      = class;
      list_init( &win->opengl_swapchains );
@@ -961,7 +1035,7 @@ index b823cc23f564..d9c14d057432 100644
      set_user_handle_ptr( handle, win );
      return win;
  }
-@@ -5989,7 +6283,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+@@ -5989,7 +6277,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
      CREATESTRUCTW cs;
      INT sw = SW_SHOW;
      RECT surface_rect;
@@ -970,7 +1044,7 @@ index b823cc23f564..d9c14d057432 100644
      WND *win;
  
      TRACE( "ex_style %#x, class_name %s, version %s, window_name %s, style %#x, x %u, y %u, cx %u, cy %u, "
-@@ -6169,8 +6463,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+@@ -6169,8 +6457,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
      if (cs.y > 0x7fffffff - cy) new_rects.window.bottom = 0x7fffffff;
      new_rects.client = new_rects.window;
  
@@ -982,7 +1056,7 @@ index b823cc23f564..d9c14d057432 100644
      {
          if (surface) window_surface_release( surface );
          goto failed;
-@@ -6208,8 +6503,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+@@ -6208,8 +6497,9 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
          send_message( hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&new_rects.client );
          map_window_points( 0, parent, (POINT *)&new_rects.client, 2, win_dpi );
  
@@ -994,7 +1068,7 @@ index b823cc23f564..d9c14d057432 100644
          if (surface) window_surface_release( surface );
      }
      else goto failed;
-@@ -6387,6 +6683,22 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+@@ -6387,6 +6677,22 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
      case NtUserCallHwnd_GetWindowInputContext:
          return HandleToUlong( get_window_input_context( hwnd ));
  
@@ -1017,7 +1091,7 @@ index b823cc23f564..d9c14d057432 100644
      case NtUserCallHwnd_GetWindowSysSubMenu:
          return HandleToUlong( get_window_sys_sub_menu( hwnd ));
  
-@@ -6475,6 +6787,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+@@ -6475,6 +6781,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
          struct get_window_rects_params *params = (void *)param;
          return get_window_rect( hwnd, params->rect, params->dpi );
      }
@@ -1028,7 +1102,7 @@ index b823cc23f564..d9c14d057432 100644
      {
          struct get_window_rects_params *params = (void *)param;
 diff --git a/dlls/winex11.drv/display.c b/dlls/winex11.drv/display.c
-index 5bd999a50b55..fafe0ca2ab60 100644
+index 5bd999a50b55..cd3faf8d0645 100644
 --- a/dlls/winex11.drv/display.c
 +++ b/dlls/winex11.drv/display.c
 @@ -32,6 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
@@ -1092,10 +1166,10 @@ index 5bd999a50b55..fafe0ca2ab60 100644
      INT gpu, adapter, monitor;
      struct x11drv_mode *modes;
 -    UINT mode_count;
-+    UINT mode_count, host_dpi = 0, dpi;
++    UINT mode_count, dpi = 0;
 +
-+    if (track_desktop_dpi && !is_virtual_desktop()) host_dpi = get_host_desktop_dpi( gdi_display );
-+    dpi = host_dpi ? host_dpi : NtUserGetSystemDpiForProcess( NULL );
++    if (track_desktop_dpi && !is_virtual_desktop()) dpi = get_host_desktop_dpi( gdi_display );
++    if (!dpi) dpi = NtUserGetSystemDpiForProcess( NULL );
  
      TRACE( "via %s\n", debugstr_a(host_handler.name) );
  
@@ -1107,11 +1181,13 @@ index 5bd999a50b55..fafe0ca2ab60 100644
  
              sprintf( buffer, "%04lx", adapters[adapter].id );
              device_manager->add_source( buffer, adapters[adapter].state_flags, dpi, param );
-@@ -448,5 +492,6 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
+@@ -448,5 +492,8 @@ UINT X11DRV_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
      }
  
      host_handler.free_gpus( gpus, gpu_count );
-+    if (host_dpi) InterlockedCompareExchange( &notified_host_dpi, host_dpi, 0 );
++    /* Seed the notification baseline with the DPI published to add_source,
++     * including the system DPI when the first Xft resource has not arrived. */
++    InterlockedCompareExchange( &notified_host_dpi, dpi, 0 );
      return STATUS_SUCCESS;
  }
 diff --git a/dlls/winex11.drv/xinerama.c b/dlls/winex11.drv/xinerama.c

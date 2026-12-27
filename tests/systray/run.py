@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -125,6 +126,26 @@ def menu_checks(bits, item, app, response):
     def event(id_, name):
         call('/Menu', 'com.canonical.dbusmenu', 'Event', '(isvu)', id_, name, GLib.Variant('i', 0), 0)
 
+    def check_menu_input(menu, minimized):
+        # Xfwm4 consults WM_HINTS.input again when a submenu disappears.
+        hints = subprocess.check_output(['xprop', '-id', str(menu['xid']), '-notype', '-f', 'WM_HINTS', '32c',
+                                         ' $0 $1', 'WM_HINTS'], env=env, text=True, timeout=3)
+        _, flags, accepts = hints.split()
+        check(f'{bits}/menu keyboard input (owner minimized={minimized})',
+              menu['minimized'] == minimized and menu['foreground'] and menu['focused']
+              and int(flags) & 1 and int(accepts) == minimized, dict(menu, hints=hints))
+
+    def check_minimized_menu():
+        menu, focus = await_focus(env, app, response, b'menu\n')
+        check(f'{bits}/menu receives native focus', menu['xid'] and menu['xid'] == focus, dict(menu, focus=focus))
+        check_menu_input(menu, True)
+        subprocess.run(['xdotool', 'key', 'Escape'], env=env, check=True)
+        state = response()
+        # The menu and owner share a Win32 queue. Check the actual key target.
+        check(f'{bits}/Escape reaches the foreground owner',
+              state['stage'] == 'escaped' and state['owner'] and state['focused'], state)
+        check(f'{bits}/Escape closes the menu', state.get('closed') and state['minimized'], state)
+
     if args.x11:
         def move(x, y):
             subprocess.run(['xdotool', 'mousemove', str(x), str(y)], env=env, check=True)
@@ -151,6 +172,17 @@ def menu_checks(bits, item, app, response):
         event(2, 'clicked')
         event(0, 'closed')
         callbacks('native cancel and reopen', (811, 48), True)
+
+        # Unlike the Wayland case below, foreground the owner only after
+        # ShowWindow so the callback order cannot leave an obsolete input hint.
+        app.stdin.write(b'minimize-alone\n')
+        assert response()['minimized']
+        move(220, 17)
+        call('/Menu', interface, 'AboutToShowGroup', '(ai)', [0])
+        move(268, 83)
+        event(2, 'clicked')
+        callbacks('native minimized menu', (220, 17), True)
+        check_minimized_menu()
         return
 
     def grouped_click():
@@ -197,16 +229,7 @@ def menu_checks(bits, item, app, response):
     assert response()['stage'] == 'arm'
     call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 317, 18)
     callbacks('menu with foreground owner', (317, 18), True)
-    menu, focus = await_focus(env, app, response, b'menu\n')
-    check(f'{bits}/menu receives native focus', menu['minimized'] and menu['foreground'] and menu['focused']
-          and menu['xid'] and menu['xid'] == focus, dict(menu, focus=focus))
-    subprocess.run(['xdotool', 'key', 'Escape'], env=env, check=True)
-    state = response()
-    # The menu holds X focus on behalf of the owner. Both windows and the
-    # foreground peer share a Win32 message queue, so check the actual target.
-    check(f'{bits}/Escape reaches the foreground owner',
-          state['stage'] == 'escaped' and state['owner'] and state['focused'], state)
-    check(f'{bits}/Escape closes the menu', state.get('closed') and state['minimized'], state)
+    check_minimized_menu()
 
     # Entering a chat associates a Chinese input context even without preedit.
     app.stdin.write(b'edit\n')
@@ -219,6 +242,8 @@ def menu_checks(bits, item, app, response):
     assert response()['stage'] == 'arm'
     call(item[1], 'org.kde.StatusNotifierItem', 'ContextMenu', '(ii)', 317, 18)
     callbacks('menu with input context', (317, 18), True)
+    app.stdin.write(b'menu\n')
+    check_menu_input(response(), False)
     check_editor_escape(bits, response, 'idle IME preserves Escape for the menu')
 
 
@@ -242,10 +267,13 @@ def standalone_menu(bits, app, response):
     assert icon['visible'], icon
     with recording(qa, env, 'tray-' + bits, interactive=True) as capture:
         end = time.monotonic() + 2
-        while pointer_target(env)['point'] != [icon['x'], icon['y']]:
-            assert time.monotonic() < end, (icon, pointer_target(env))
-            capture.pointer(icon['x'], icon['y'])
-            time.sleep(.03)
+        # A new RemoteDesktop session needs a motion event even if Xwayland
+        # still reports the icon center from a previous session.
+        for x in (icon['x'] + 1, icon['x']):
+            while pointer_target(env)['point'] != [x, icon['y']]:
+                assert time.monotonic() < end, (icon, pointer_target(env))
+                capture.pointer(x, icon['y'])
+                time.sleep(.03)
         capture.button(True, 273)
         time.sleep(.08)
         capture.button(False, 273)
@@ -256,7 +284,7 @@ def standalone_menu(bits, app, response):
     bus_name(bus, 'org.kde.StatusNotifierWatcher', acquire=True)
 
 
-def embedded_clicks(bits, app, response):
+def embedded_clicks(bits, app, response, daemon):
     def command(name):
         app.stdin.write((name + '\n').encode())
         event = response()
@@ -277,6 +305,17 @@ def embedded_clicks(bits, app, response):
         send(b'b')
         callbacks('independent icons and ordered clicks without reply',
                   [(72, 0x201, 208), (71, 0x204, 108), (71, 0x207, 108), (71, 0x204, 108)])
+        # The panel has acknowledged the layout request. The click and tip update
+        # must finish even while the private bus cannot answer Explorer's first Notify.
+        send(b'd')
+        daemon.send_signal(signal.SIGSTOP)
+        try:
+            assert os.WIFSTOPPED(os.waitpid(daemon.pid, os.WUNTRACED)[1])
+            command('notify')
+            callbacks('pending click during notification', [(71, 0x204, 108)])
+            command('tip')
+        finally:
+            daemon.send_signal(signal.SIGCONT)
         send(b'm')
         callbacks('new socket position', [(71, 0x204, 308)])
         send(b'd')
@@ -292,7 +331,12 @@ def embedded_clicks(bits, app, response):
 
 
 @contextmanager
-def native_desktop():
+def tray_desktop():
+    if not args.x11:
+        with desktop(qa) as env:
+            yield env, None
+        return
+
     env = {k: v for k, v in os.environ.items() if not k.startswith(('WINE', 'WAYLAND', 'XDG_'))}
     for key, name in [('HOME', 'home'), ('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'),
                       ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data')]:
@@ -300,7 +344,8 @@ def native_desktop():
         env[key] = str(qa / name)
     subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', Path(__file__).with_name('panel.c'),
                     '-lX11', '-o', qa / 'panel'], check=True)
-    env.update(XDG_SESSION_TYPE='x11', XMODIFIERS='@im=none', WINEPREFIX=str(qa / 'prefix'),
+    env.update(XDG_SESSION_TYPE='x11', XMODIFIERS='@im=none', XAUTHORITY=str(qa / 'home/.Xauthority'),
+               WINEPREFIX=str(qa / 'prefix'),
                WINE_X11_GNOME_TRAY_DPI='96',
                WINESERVER=str(qa / 'wine/bin/wineserver'), WINEDEBUG='-all',
                WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=')
@@ -310,17 +355,17 @@ def native_desktop():
             stack.callback(child.terminate)
             value = child.stdout.readline().strip()
             assert value, command
-            return value
+            return child, value
 
-        env['DBUS_SESSION_BUS_ADDRESS'] = start(['dbus-daemon', '--session', '--nofork', '--print-address=1'])
-        env['DISPLAY'] = ':' + start(['Xvfb', '-displayfd', '1', '-nolisten', 'tcp', '-noreset',
-                                      '-screen', '0', '1600x1000x24'])
+        daemon, env['DBUS_SESSION_BUS_ADDRESS'] = start(['dbus-daemon', '--session', '--nofork', '--print-address=1'])
+        _, number = start(['Xvfb', '-displayfd', '1', '-nolisten', 'tcp', '-noreset', '-screen', '0', '1600x1000x24'])
+        env['DISPLAY'] = ':' + number
         subprocess.run([qa / 'wine/bin/wine', 'wineboot.exe', '-u'], env=env, check=True, timeout=60)
-        yield env
+        yield env, daemon
 
 
 # The Shell overview can leave newly created, non-activating popups unmapped.
-with (native_desktop() if args.x11 else desktop(qa)) as env:
+with tray_desktop() as (env, daemon):
     env.update(LANG='zh_CN.UTF-8', LC_ALL='zh_CN.UTF-8', WINEPREFIX=str(qa / 'prefix'), WINESERVER=str(qa / 'wine/bin/wineserver'),
                WINEDEBUG='-all', WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=',
                WINE_X11_OWNED_FRAME='1', WINE_X11_FIXED_TRANSIENT_ARGB='1', WINE_X11_FIXED_TRANSIENT_UTILITY='1',
@@ -369,10 +414,15 @@ with (native_desktop() if args.x11 else desktop(qa)) as env:
 
                 assert response()['stage'] == 'ready'
                 try:
-                    stages = ['add', 'clear', 'normal', 'black', 'transparent', 'tip', 'small']
-                    stages += ['clear', 'normal'] * 6 + ['delete', 'readd', 'normal', 'delete']
-                    expected = None
-                    for index, stage in enumerate(stages):
+                    solid = bytes.fromhex('ff336699')
+                    normal = (64, 64, solid * 4096)
+                    blank = (1, 1, bytes(4))
+                    stages = [('add', normal), ('clear', blank), ('normal', normal), ('tip', normal),
+                              ('black', (1, 1, bytes.fromhex('ff000000'))), ('transparent', blank),
+                              ('small', (32, 32, solid * 1024))]
+                    stages += [('clear', blank), ('normal', normal)] * 6
+                    stages += [('delete', None), ('readd', blank), ('normal', normal), ('delete', None)]
+                    for index, (stage, expected) in enumerate(stages):
                         before = len(items)
                         app.stdin.write((stage + '\n').encode())
                         value = response()
@@ -399,10 +449,9 @@ with (native_desktop() if args.x11 else desktop(qa)) as env:
                         if stage == 'add':
                             check_menu_host(bits, item, panel)
                             menu_checks(bits, item, app, response)
-                        if stage in ('add', 'normal'): expected = (64, 64, bytes.fromhex('ff336699') * 4096)
-                        elif stage == 'small': expected = (32, 32, bytes.fromhex('ff336699') * 1024)
-                        elif stage == 'black': expected = (1, 1, bytes.fromhex('ff000000'))
-                        elif stage in ('clear', 'readd', 'transparent'): expected = (1, 1, bytes(4))
+                        if stage == 'tip':
+                            title = item_property(item, 'ToolTip')[2]
+                            check(f'{bits}/{index}/tip: SNI tooltip title', title == 'Tray updated', title)
                         end = time.monotonic() + 2
                         actual = None
                         while time.monotonic() < end:
@@ -420,7 +469,7 @@ with (native_desktop() if args.x11 else desktop(qa)) as env:
                             actual[2].hex() if len(actual[2]) <= 4 else hashlib.sha256(actual[2]).hexdigest()]
                         check(f'{bits}/{index}/{stage}: exact SNI pixels', actual == expected, summary)
                     if args.x11:
-                        embedded_clicks(bits, app, response)
+                        embedded_clicks(bits, app, response, daemon)
                     else:
                         standalone_menu(bits, app, response)
                 finally:

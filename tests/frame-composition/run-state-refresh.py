@@ -70,7 +70,7 @@ parser.add_argument('--operation', choices=('layered', 'layered-same', 'taskbar-
                     action='append')
 parser.add_argument('--order', choices=('geometry-first', 'state-first'), action='append')
 parser.add_argument('--initial-map-only', action='store_true',
-                    help='Only test MAX before the first map acknowledgement')
+                    help='Only test maximize and stacking while waiting for map acknowledgement')
 parser.add_argument('--deferred-max-only', action='store_true',
                     help='Only test style, position, drawing and attribute commits after accepting deferred MAX')
 args = parser.parse_args()
@@ -267,6 +267,23 @@ try:
                             restored = request('dispatch')
                             after_restore = host('stats')
                         case['normal_restore'] = True
+                        if frame == '1':
+                            # Put the peer below us on X11 while Wine waits for its WM_STATE.
+                            host('hold-map')
+                            peer = str(request('peer')['peer'])
+                            host('lower ' + peer)
+                            lowered = request('below-peer')
+                            before = case['stack_before_ack'] = host('stack ' + peer)
+                            assert lowered['below_peer'] and not before['below_peer'], before
+                            host('map-ack')
+                            deadline = time.monotonic() + 5
+                            while True:
+                                dispatched = request('dispatch')
+                                after = case['stack_after_ack'] = host('stack ' + peer)
+                                if after['below_peer']:
+                                    break
+                                assert time.monotonic() < deadline, ('Peer still below target after map-ack', after)
+                            assert dispatched['below_peer'], dispatched
                         send(app, 'quit')
                         case['exit_code'] = app.wait(timeout=5)
                         case['passed'] = case['exit_code'] == 0 and all(case[key] for key in

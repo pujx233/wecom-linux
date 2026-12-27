@@ -21,12 +21,16 @@ mkdir -p "$output/source" "$output/build"
 mkdir -p "$output/tmp"
 export TMPDIR="$output/tmp"
 tar -xf "$archive" --strip-components=1 -C "$output/source"
+# MinGW writes the link time into PE headers. Use the pinned git archive's commit time.
+SOURCE_DATE_EPOCH=$(stat -c %Y "$output/source/VERSION")
+export SOURCE_DATE_EPOCH
 while IFS= read -r patch_name; do
   patch --fuzz=0 -d "$output/source" -p1 < "$root/series/$patch_name"
 done < "$root/series.txt"
+private=${WECOM_PRIVATE_SOURCES:-$(dirname "$archive")/private}
+bash "$root/build-private.sh" "$private" "$output/deps"
 cd "$output/build"
-CFLAGS="-O2 -g0" CROSSCFLAGS="-O2 -g0" ../source/configure --prefix=/opt/apps/com.qq.wecom.spark/files/wine \
-  --enable-archs=i386,x86_64 --disable-tests --with-x --with-wayland --with-opencl
+bash "$root/configure-private.sh"
 for feature in SONAME_LIBDBUS_1 SONAME_LIBXCOMPOSITE SONAME_LIBXRENDER HAVE_LIBXSHAPE \
                HAVE_X11_EXTENSIONS_SYNC_H \
                SONAME_LIBXRANDR SONAME_LIBXINERAMA HAVE_LINUX_VIDEODEV2_H SONAME_LIBV4L2; do
@@ -35,4 +39,4 @@ done
 make -j "${WECOM_BUILD_JOBS:-4}"
 python3 "$root/../xlib/build.py" --archives "$xlib_archives" --output "$output/xlib"
 python3 "$root/../../packaging/assemble-wine.py" --build "$output/build" \
-  --xlib "$output/xlib/libX11.so.6" --output "$output/wine"
+  --xlib "$output/xlib/libX11.so.6" --registry "$output/deps/registry/lib/libxkbregistry.so.0" --output "$output/wine"

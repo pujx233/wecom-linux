@@ -93,7 +93,7 @@ def apply(root, directory):
     files = ((directory / 'WeMail.exe', patch_app), (directory / 'platforms/qwindows.dll', patch_qwindows))
     pending = []
     for path, patch in files:
-        if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
+        if path.resolve() != path or root not in path.parents or not path.is_file():
             raise ValueError(f'missing or invalid {path.relative_to(directory)}')
         original = path.read_bytes()
         changed = patch(original)

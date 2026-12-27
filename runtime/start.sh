@@ -19,8 +19,6 @@ flock 9
 # Wine can start a long-lived Explorer during setup, so close fd 9 on direct Wine calls.
 restored_registry=0
 if [[ ! -f "$state/prefix/system.reg" ]]; then
-  restore=()
-  staging_parent="$state"
   if [[ -e "$state/prefix" || -L "$state/prefix" ]]; then
     target="$(realpath -e -- "$state/prefix")"
     if [[ ! -d "$target" ]]; then
@@ -28,20 +26,18 @@ if [[ ! -f "$state/prefix/system.reg" ]]; then
       exit 1
     fi
     python3 "$root/prefix-state.py" "$target" "$root/wine/bin/wineserver"
-    restore=(--restore-to "$target")
-    staging_parent="$target"
-  fi
-  temporary="$(mktemp -d "$staging_parent/setup.XXXXXXXX")"
-  trap 'rm -rf -- "$temporary"' EXIT
-  cp -a --reflink=auto --no-preserve=links -- "$root/template/." "$temporary/prefix"
-  # Adapter resources are loaded from the installed package.
-  rm -rf -- "$temporary/prefix/wecom-compat"
-  python3 "$root/relocate-prefix.py" "$temporary/prefix" "$(id -un)" "${restore[@]}"
-  if (( ! ${#restore[@]} )); then
+    python3 "$root/relocate-prefix.py" "$root/template" "$(id -un)" --restore-to "$target"
+  else
+    temporary="$(mktemp -d "$state/setup.XXXXXXXX")"
+    trap 'rm -rf -- "$temporary"' EXIT
+    cp -a --reflink=auto --no-preserve=links -- "$root/template/." "$temporary/prefix"
+    # Adapter resources are loaded from the installed package.
+    rm -rf -- "$temporary/prefix/wecom-compat"
+    python3 "$root/relocate-prefix.py" "$temporary/prefix" "$(id -un)"
     mv -T -- "$temporary/prefix" "$state/prefix"
+    rmdir -- "$temporary"
+    trap - EXIT
   fi
-  rm -rf -- "$temporary"
-  trap - EXIT
   # Let Wine initialize the restored registry even when wine.inf has not changed.
   rm -f -- "$state/prefix/.update-timestamp"
   restored_registry=1
@@ -55,19 +51,19 @@ if [[ "$client" == IDLE ]]; then
   if (( restored_registry )); then
     WINEPREFIX="$state/prefix" WINESERVER="$root/wine/bin/wineserver" WINEDEBUG=-all \
       WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=' "$root/wine/bin/wine" wineboot --init 9>&-
-    python3 "$root/prefix-state.py" "$state/prefix" "$root/wine/bin/wineserver"
+    WINEPREFIX="$state/prefix" timeout 15 "$root/wine/bin/wineserver" -w 9>&-
   fi
   python3 "$root/configure-prefix.py" "$root" "$state/prefix" --idle-checked --stage-settings
   marker="$state/prefix/.wecom-application"
   content="$(cat "$root/template/wecom-compat/configs/application.sha256")"
   installed="$state/prefix/.wecom-application.sha256"
   current="$(cat "$marker" 2>/dev/null || true)"
+  app='drive_c/Program Files (x86)/WXWork'
   # An older launcher can replace the files and release marker without updating the digest.
-  if [[ -z "$current" ]] || { [[ "$current" != "$revision" || -f "$installed" ]] &&
-                               [[ "$(cat "$installed" 2>/dev/null || true)" != "$current $content" ]]; }; then
+  if [[ -z "$current" || ! -f "$state/prefix/$app/WXWork.exe" ||
+        "$(cat "$installed" 2>/dev/null || true)" != "$current $content" ]]; then
     # An existing prefix owns account data; update only the packaged application files.
     rm -f -- "$marker"
-    app='drive_c/Program Files (x86)/WXWork'
     backup='AppData/Roaming/Tencent/WeMail/WeMailBak/Base'
     mail_target="$state/prefix/drive_c/users/$(id -un)/$backup"
     mkdir -p -- "$state/prefix/$app" "$mail_target"

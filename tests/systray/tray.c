@@ -11,7 +11,7 @@ BOOL WINAPI ImmProcessKey(HWND, HKL, UINT, LPARAM, DWORD);
 static HWND window;
 static NOTIFYICONDATAW data;
 static BOOL poll_cursor;
-static BOOL open_menu;
+static enum { MENU_NONE, MENU_NORMAL, MENU_BEFORE_FOREGROUND } open_menu;
 static HWND menu, peer;
 
 static unsigned long whole_window(HWND hwnd)
@@ -72,6 +72,16 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         HICON icon = NULL;
         BOOL ok;
 
+        if (!strcmp(stage, "minimize-alone"))
+        {
+            /* Bare Xvfb has no WM to deactivate the only task on minimization. */
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            SetActiveWindow(NULL);
+            open_menu = MENU_BEFORE_FOREGROUND;
+            printf("{\"stage\":\"minimize-alone\",\"minimized\":%d}\n", !!IsIconic(hwnd));
+            fflush(stdout);
+            return 0;
+        }
         if (!strcmp(stage, "minimize") || !strcmp(stage, "state"))
         {
             if (!strcmp(stage, "minimize"))
@@ -122,7 +132,7 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
             RECT rc = {0};
             BOOL visible = tray && IsWindowVisible(child) && GetWindowRect(child, &rc);
 
-            open_menu = TRUE;
+            open_menu = MENU_NORMAL;
             printf("{\"stage\":\"standalone\",\"visible\":%d,\"x\":%ld,\"y\":%ld}\n",
                    visible, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
             fflush(stdout);
@@ -130,7 +140,7 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         }
         if (!strcmp(stage, "arm"))
         {
-            open_menu = TRUE;
+            open_menu = MENU_NORMAL;
             puts("{\"stage\":\"arm\"}");
             fflush(stdout);
             return 0;
@@ -194,7 +204,12 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         else if (!strcmp(stage, "transparent")) icon = make_icon(1, ICON_TRANSPARENT);
         else if (!strcmp(stage, "stripes16")) icon = make_icon(16, ICON_STRIPES);
         else if (!strcmp(stage, "stripes32")) icon = make_icon(32, ICON_STRIPES);
-        else if (!strcmp(stage, "tip")) data.uFlags = NIF_TIP;
+        else if (!strcmp(stage, "tip"))
+        {
+            data.uFlags = NIF_TIP;
+            lstrcpyW(data.szTip, L"Tray updated");
+        }
+        if (operation == NIM_ADD) lstrcpyW(data.szTip, L"Tray regression");
         if (data.uFlags & NIF_ICON) data.hIcon = icon;
         if (!strcmp(stage, "add-peer") || !strcmp(stage, "delete-peer"))
         {
@@ -219,11 +234,14 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         if (!GetCursorPos(&point)) return 0;
         if (open_menu && LOWORD(lparam) == WM_RBUTTONDOWN)
         {
-            open_menu = FALSE;
+            BOOL late = open_menu == MENU_BEFORE_FOREGROUND;
+
+            open_menu = MENU_NONE;
             menu = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"STATIC", L"Tray menu",
                                    WS_POPUP, point.x, point.y, 120, 110, hwnd, NULL, GetModuleHandleW(NULL), NULL);
-            SetForegroundWindow(hwnd);
+            if (!late) SetForegroundWindow(hwnd);
             ShowWindow(menu, SW_SHOWNOACTIVATE);
+            if (late) SetForegroundWindow(hwnd);
         }
         printf("{\"stage\":\"callback\",\"wparam\":%lu,\"lparam\":%lu,\"x\":%ld,\"y\":%ld}\n",
                (unsigned long)wparam, (unsigned long)lparam, point.x, point.y);
@@ -294,7 +312,6 @@ int main(void)
     data.hWnd = window;
     data.uID = 71;
     data.uCallbackMessage = WM_APP + 2;
-    lstrcpyW(data.szTip, L"Tray regression");
     printf("{\"stage\":\"ready\",\"bits\":%u}\n", (unsigned)sizeof(void *) * 8);
     fflush(stdout);
     worker = CreateThread(NULL, 0, commands, NULL, 0, NULL);

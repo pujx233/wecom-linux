@@ -3,12 +3,13 @@
 #include <stdio.h>
 #include <string.h>
 
-static HWND owner, title;
-static HANDLE resume_owner;
+static const char title_class[] = "MoveRaceTitle";
+static HWND owner, title, peer;
+static HANDLE resume_event;
 static POINT initial = {200, 200}, target = {500, 300};
 static BOOL drag_style;
 
-enum { PAUSE_OWNER = WM_APP, MOVE_TITLE, QUERY_STATE };
+enum { PAUSE_OWNER = WM_APP, MOVE_TITLE, LOWER_TITLE, QUERY_STATE };
 
 static void start_thread(LPTHREAD_START_ROUTINE run, void *arg)
 {
@@ -22,13 +23,31 @@ static void state(const char *event)
     RECT parent = {0}, child = {0};
     if (!GetWindowRect(owner, &parent) || (title && !GetWindowRect(title, &child))) ExitProcess(6);
     printf("{\"event\":\"%s\",\"owner\":[%ld,%ld,%ld,%ld],\"title_rect\":[%ld,%ld,%ld,%ld],"
-           "\"style\":%lu,\"body\":%lu,\"title\":%lu,\"frame\":%lu,\"title_frame\":%lu}\n", event,
+           "\"style\":%lu,\"body\":%lu,\"title\":%lu,\"peer\":%lu,\"frame\":%lu,\"title_frame\":%lu}\n", event,
            parent.left, parent.top, parent.right, parent.bottom, child.left, child.top, child.right, child.bottom,
            (DWORD)GetWindowLongA(owner, GWL_STYLE),
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_whole_window"),
            title ? (unsigned long)(ULONG_PTR)GetPropA(title, "__wine_x11_whole_window") : 0,
+           peer ? (unsigned long)(ULONG_PTR)GetPropA(peer, "__wine_x11_whole_window") : 0,
            (unsigned long)(ULONG_PTR)GetPropA(owner, "__wine_x11_wm_window"),
            title ? (unsigned long)(ULONG_PTR)GetPropA(title, "__wine_x11_wm_window") : 0);
+}
+
+static void pause_at(const char *event)
+{
+    state(event);
+    if (WaitForSingleObject(resume_event, 10000) != WAIT_OBJECT_0) ExitProcess(4);
+}
+
+static HWND create_title(const POINT *pos, int width)
+{
+    HWND hwnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                title_class, "synthetic title", WS_POPUP,
+                                pos->x, pos->y, width, 32, owner, NULL, GetModuleHandleA(NULL), NULL);
+    if (!hwnd || !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) ExitProcess(3);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(hwnd);
+    return hwnd;
 }
 
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -64,17 +83,31 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (wp && !SetWindowPos(owner, NULL, target.x, target.y, 600, 400,
                                 (UINT)wp | SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(5);
-        state("paused");
         /* Do not pump ConfigureNotify or pending caption layout while the second thread reacts. */
-        if (WaitForSingleObject(resume_owner, 10000) != WAIT_OBJECT_0) ExitProcess(4);
+        pause_at("paused");
         state("resumed");
         return 0;
     }
     if (msg == MOVE_TITLE)
     {
-        if (!SetWindowPos(title, NULL, target.x, target.y, (int)wp, 32, SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(5);
+        if (!SetWindowPos(title, HWND_TOP, target.x, target.y, (int)wp, 32, (UINT)lp | SWP_NOACTIVATE)) ExitProcess(5);
         state("moved");
         return 0;
+    }
+    if (msg == LOWER_TITLE)
+    {
+        if (!peer) peer = create_title(&target, 100);
+        if (!SetWindowPos(title, peer, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) ExitProcess(5);
+        state("lowered");
+        return 0;
+    }
+    if (msg == WM_WINDOWPOSCHANGED && hwnd == title && peer &&
+        !(((WINDOWPOS *)lp)->flags & (SWP_NOSIZE | SWP_NOZORDER)))
+    {
+        /* A sibling can request layout before this transaction finishes. */
+        if (!SetWindowPos(peer, NULL, 0, 0, 102, 32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(5);
+        pause_at("resizing");
+        if (!SetWindowPos(title, NULL, 0, 0, 460, 32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) ExitProcess(5);
     }
     if (msg == QUERY_STATE)
     {
@@ -96,14 +129,9 @@ static DWORD WINAPI title_thread(void *arg)
     MSG msg;
     wc.lpfnWndProc = proc;
     wc.hInstance = GetModuleHandleA(NULL);
-    wc.lpszClassName = "MoveRaceTitle";
+    wc.lpszClassName = title_class;
     if (!RegisterClassA(&wc)) ExitProcess(2);
-    title = CreateWindowExA(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                            wc.lpszClassName, "synthetic title", WS_POPUP,
-                            pos->x, pos->y, 500, 32, owner, NULL, wc.hInstance, NULL);
-    if (!title || !SetLayeredWindowAttributes(title, 0, 255, LWA_ALPHA)) ExitProcess(3);
-    ShowWindow(title, SW_SHOWNOACTIVATE);
-    UpdateWindow(title);
+    title = create_title(pos, 500);
     state("ready");
     while (GetMessageA(&msg, NULL, 0, 0) > 0)
     {
@@ -123,15 +151,17 @@ static DWORD WINAPI commands(void *unused)
         if (!strcmp(line, "pause")) PostMessageA(owner, PAUSE_OWNER, 0, 0);
         else if (!strcmp(line, "move-owner")) PostMessageA(owner, PAUSE_OWNER, SWP_NOSIZE, 0);
         else if (!strcmp(line, "resize-owner")) PostMessageA(owner, PAUSE_OWNER, SWP_NOMOVE, 0);
-        else if (!strcmp(line, "resume")) SetEvent(resume_owner);
+        else if (!strcmp(line, "resume")) SetEvent(resume_event);
         else if (!strcmp(line, "create")) start_thread(title_thread, &target);
-        else if (!strcmp(line, "move")) PostMessageA(title, MOVE_TITLE, 500, 0);
-        else if (!strcmp(line, "resize")) PostMessageA(title, MOVE_TITLE, 600, 0);
+        else if (!strcmp(line, "move")) PostMessageA(title, MOVE_TITLE, 500, SWP_NOZORDER);
+        else if (!strcmp(line, "resize")) PostMessageA(title, MOVE_TITLE, 600, SWP_NOZORDER);
+        else if (!strcmp(line, "lower")) PostMessageA(title, LOWER_TITLE, 0, 0);
+        else if (!strcmp(line, "raise")) PostMessageA(title, MOVE_TITLE, 420, 0);
         else if (!strcmp(line, "owner-state")) PostMessageA(owner, QUERY_STATE, 0, 0);
         else if (!strcmp(line, "title-state")) PostMessageA(title, QUERY_STATE, 0, 0);
         else if (!strcmp(line, "quit"))
         {
-            SetEvent(resume_owner);
+            SetEvent(resume_event);
             if (title) PostMessageA(title, WM_CLOSE, 0, 0);
             PostMessageA(owner, WM_CLOSE, 0, 0);
             break;
@@ -148,11 +178,11 @@ int main(int argc, char **argv)
     if (argc > 2 || (argc == 2 && !drag_style && strcmp(argv[1], "defer-title"))) return 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    resume_owner = CreateEventA(NULL, FALSE, FALSE, NULL);
+    resume_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     wc.lpfnWndProc = proc;
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "MoveRaceOwner";
-    if (!resume_owner || !RegisterClassA(&wc)) return 2;
+    if (!resume_event || !RegisterClassA(&wc)) return 2;
     owner = CreateWindowExA(0, wc.lpszClassName, "synthetic owner", WS_POPUP | WS_THICKFRAME,
                             initial.x, initial.y, 500, 400, NULL, NULL, wc.hInstance, NULL);
     if (!owner) return 3;

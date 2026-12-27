@@ -208,12 +208,15 @@ try:
                             '/t', 'REG_DWORD', '/d', value, '/f'], env=env | {'WINEDEBUG': '-all'},
                            stdout=log, stderr=log, check=True, timeout=60)
     stop_server()
-    modes = ('old', 'even', 'bounds', 'hold', 'fixed-caption', 'move-before-paint')
+    modes = ('first-resource', 'old', 'even', 'bounds', 'direct-bounds', 'move-resize', 'late', 'hold',
+             'fixed-caption', 'move-before-paint')
     for mode in modes:
         case = {'name': mode, 'passed': False, 'snapshots': []}
         report['cases'].append(case)
+        bounded = mode in ('bounds', 'direct-bounds')
         try:
-            resource(192)
+            if mode != 'first-resource':
+                resource(192)
             fixture = {'fixed-caption': 'system-fixed-caption', 'move-before-paint': 'system'}.get(mode, 'pm-plain')
             app = subprocess.Popen([str(runtime / 'bin/wine'), str(qa / 'fixture.exe'), fixture],
                                    env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -227,21 +230,28 @@ try:
             assert initial['initial_dpi_changes'] == 0, initial
             case['snapshots'].append(dict(phase='ready', **initial))
             if fixture == 'pm-plain':
-                command(wm, wm_replies, 'dpi-' + mode)
-                resource(96)
+                if mode == 'first-resource':
+                    command(wm, wm_replies, mode)
+                else:
+                    command(wm, wm_replies, 'dpi-hold' if mode == 'late' else 'dpi-' + mode)
+                    resource(96)
                 changed = wait_for(replies, lambda row: row['window_dpi'] == 96 and
                                    row['initial_dpi_changes'] == 1)
                 case['snapshots'].append(dict(phase='changed-96', **changed))
-                if mode == 'hold':
+                expected_dpi, notifications = 96, 1
+                expected_size = [260, 190] if bounded else [220, 170]
+                if mode in ('late', 'hold'):
                     held = wait_for(replies, lambda row: row['host']['dpi_held'] == 1)
                     assert held['host']['dpi_requested'] == [221, 170], held
                     assert held['native']['sync_values'][1] % 2 == 1, held
                     case['snapshots'].append(dict(phase='held-neighbor', **held))
-                    resource(192)
-                    expected_dpi, expected_size, notifications = 192, [440, 340], 2
-                else:
-                    expected_dpi, notifications = 96, 1
-                    expected_size = [260, 190] if mode == 'bounds' else [220, 170]
+                    if mode == 'late':
+                        # The WM completes the original request while the neighbouring resize is pending.
+                        x_pos, y_pos = held['native']['rect'][:2]
+                        command(wm, wm_replies, f'geometry {x_pos} {y_pos} 220 170')
+                    else:
+                        resource(192)
+                        expected_dpi, expected_size, notifications = 192, [440, 340], 2
             else:
                 cycle_system_window(replies, case)
                 expected_dpi, expected_size, notifications = 192, [440, 340], 0
@@ -255,11 +265,17 @@ try:
                 assert quiet['host']['config_requests'] == settled['host']['config_requests'], quiet
                 assert quiet['initial_dpi_changes'] == notifications, quiet
                 time.sleep(.03)
-            if fixture != 'pm-plain':
-                assert quiet['unexpected_client_size'] == [0, 0], quiet
-                if mode == 'move-before-paint':
-                    assert quiet['native']['rect'][:2] == quiet['position'] == [450, 270], quiet
             case['snapshots'].append(dict(phase='quiet', **quiet))
+            assert quiet['native']['sync_values'][1] > initial['native']['sync_values'][1], quiet
+            # WM_SIZE must not expose the neighbouring resize to the app.
+            assert quiet['unexpected_client_size'] == (expected_size if bounded else [0, 0]), quiet
+            if mode in ('direct-bounds', 'move-resize', 'old'):
+                assert quiet['host']['dpi_requests'] == (2 if mode == 'old' else 1), quiet
+                assert quiet['host']['dpi_requested'] == [220, 170], quiet
+            elif mode == 'late':
+                assert quiet['host']['dpi_requests'] == 2, quiet
+            elif mode == 'move-before-paint':
+                assert quiet['native']['rect'][:2] == quiet['position'] == [450, 270], quiet
             case['passed'] = True
         except Exception as error:
             case['error'] = repr(error)

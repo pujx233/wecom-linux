@@ -54,18 +54,18 @@ int main(void)
     ShowWindow(window, SW_SHOW);
     decoration = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, cls.lpszClassName, L"Frame decoration",
                                   WS_POPUP, 200, 160, 320, 20, window, NULL, NULL, NULL);
-    if (!decoration) return 6;
-    SetLayeredWindowAttributes(decoration, 0, 255, LWA_ALPHA);
+    if (!decoration || !SetLayeredWindowAttributes(decoration, 0, 255, LWA_ALPHA)) return 6;
     ShowWindow(decoration, SW_SHOWNOACTIVATE);
     pump();
     paint(RGB(48, 176, 96));
     pump();
     ClientToScreen(window, &point);
     ClientToScreen(window, &edge);
-    printf("{\"phase\":\"ready\",\"frame\":%llu,\"decoration_frame\":%llu,"
+    printf("{\"phase\":\"ready\",\"frame\":%llu,\"decoration_frame\":%llu,\"decoration\":%llu,"
            "\"point\":[%ld,%ld],\"edge\":[%ld,%ld]}\n",
            (unsigned long long)(UINT_PTR)GetPropW(window, L"__wine_x11_wm_window"),
            (unsigned long long)(UINT_PTR)GetPropW(decoration, L"__wine_x11_wm_window"),
+           (unsigned long long)(UINT_PTR)GetPropW(decoration, L"__wine_x11_whole_window"),
            point.x, point.y, edge.x, edge.y);
     fflush(stdout);
     while (fgets(command, sizeof(command), stdin))
@@ -78,7 +78,8 @@ int main(void)
             fputs("FRAME_SYNC_RESIZE_BEGIN\n", stderr);
             fflush(stderr);
             InvalidateRect(window, NULL, FALSE);
-            SetWindowPos(window, NULL, 0, 0, 328, 240, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (!SetWindowPos(window, NULL, 0, 0, 328, 240, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+                return 7;
             paint(RGB(64, 96, 192));
             fputs("FRAME_SYNC_RESIZE_END\n", stderr);
             fflush(stderr);
@@ -86,14 +87,16 @@ int main(void)
         }
         else if (!strcmp(command, "layout"))
         {
-            MSG message;
-            RECT rect;
-            GetWindowRect(window, &rect);
-            SetWindowPos(decoration, NULL, rect.left - 48, rect.top - 48,
-                         rect.right - rect.left + 96, rect.bottom - rect.top + 96,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            /* Service WM_X11DRV_CONFIGURE_OWNED_FRAME without consuming its later native acknowledgement. */
-            PeekMessageW(&message, window, 0x80001008, 0x80001008, PM_REMOVE);
+            RECT before, target, after;
+
+            /* The decoration stays unmapped on X11 but must resize in Win32. */
+            if (!GetWindowRect(window, &target) || !GetWindowRect(decoration, &before)) return 8;
+            InflateRect(&target, 48, 48);
+            if (!SetWindowPos(decoration, NULL, target.left, target.top,
+                              target.right - target.left, target.bottom - target.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE) ||
+                !GetWindowRect(decoration, &after) || !EqualRect(&after, &target) ||
+                after.right - after.left == before.right - before.left) return 8;
         }
         else if (!strcmp(command, "dispatch") || !strcmp(command, "layout-dispatch")) pump();
         else return 5;

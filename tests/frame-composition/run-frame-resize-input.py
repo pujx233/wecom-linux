@@ -15,6 +15,7 @@ from gi.repository import Gio, GLib
 from PIL import Image
 from fixture_maps import window_runtime
 from isolated import desktop
+from native_input import window_region
 from screencast import recording
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -57,13 +58,12 @@ x.XQueryTree.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 4
 x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
 
 
-class Rectangle(C.Structure):
-    _fields_ = [('x', C.c_short), ('y', C.c_short), ('width', C.c_ushort), ('height', C.c_ushort)]
+def mask(rectangles, size):
+    image = Image.new('1', size)
+    for left, top, width, height in rectangles:
+        image.paste(1, (left, top, left + width, top + height))
+    return image
 
-
-shape = C.CDLL('libXext.so.6')
-shape.XShapeGetRectangles.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_void_p, C.c_void_p]
-shape.XShapeGetRectangles.restype = C.POINTER(Rectangle)
 
 try:
     with desktop(qa, '3200x2000', fractional=args.scale != int(args.scale)) as env:
@@ -126,6 +126,7 @@ try:
             def read():
                 for line in app.stdout:
                     lines.put(json.loads(line))
+                lines.put({'exit': app.wait()})
 
             reader = threading.Thread(target=read, daemon=True)
             reader.start()
@@ -134,6 +135,7 @@ try:
                 app.stdin.write(command + '\n')
                 app.stdin.flush()
                 event = lines.get(timeout=8)
+                assert event.get('event') == 'state', event
                 report['styles_preserved'] &= event['shadow_exstyle'] == event['expected_shadow_exstyle']
                 report['decoration_unhit'] &= event['shadow_presses'] == 0
                 return event
@@ -155,7 +157,7 @@ try:
 
             try:
                 ready = lines.get(timeout=15)
-                assert ready['event'] == 'ready', ready
+                assert ready.get('event') == 'ready', ready
                 modules = window_runtime(ready['frame'], env, qa / 'wine', exe.name)
                 report['loaded_modules'] = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
                                             for path in modules if path.endswith(('/win32u.so', '/winex11.so'))}
@@ -209,16 +211,9 @@ try:
                 report['cases'].append({'name': 'caption-button', 'after': after_caption,
                                         'expected_pointer': caption_point, 'pointer': pointer_position(),
                                         'passed': after_caption['caption_presses'] == after['caption_presses'] + 1})
-                count, ordering = C.c_int(), C.c_int()
-                rectangles = shape.XShapeGetRectangles(display, before['frame'], 2,
-                                                       C.byref(count), C.byref(ordering))
-                region = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
-                x.XFree(rectangles)
                 outer = geometry(before['frame'])
-                rectangles = shape.XShapeGetRectangles(display, before['shadow'], 2,
-                                                       C.byref(count), C.byref(ordering))
-                shadow_region = [[r.x, r.y, r.width, r.height] for r in rectangles[:count.value]]
-                x.XFree(rectangles)
+                region = window_region(display, before['frame'], 2)  # ShapeInput
+                shadow_region = window_region(display, before['shadow'], 2)
                 shadow_parent = parent_window(before['shadow'])
                 caption_parent = parent_window(before['caption'])
                 caption = geometry(before['caption'])
@@ -235,12 +230,24 @@ try:
                 border_x, border_y = before['border'][0] * sx, before['border'][1] * sy
                 expected_region = [bx - outer[0] - border_x, by - outer[1] - border_y,
                                    bw + 2 * border_x, bh + 2 * border_y]
-                rectangular = len(region) == 1
+                # The resize band is continuous around all four edges. A rounded corner
+                # outside this band must still follow the body's exact native shape.
+                left, top, width, height = map(round, expected_region)
+                expected = mask([(left, top, width, height)], outer[2:])
+                body = mask(window_region(display, before['body'], 0), (bw, bh))  # ShapeBounding
+                # An inset rectangle also misses the window corners. Check the mask's own bounds.
+                bounds = body.getbbox()
+                assert bounds, 'empty body region'
+                x0, y0, x1, y1 = bounds
+                rounded = not any(body.getpixel((x, y)) for x in (x0, x1 - 1) for y in (y0, y1 - 1))
+                dx, dy = round(border_x), round(border_y)
+                interior = body.crop((dx, dy, bw - dx, bh - dy))
+                expected.paste(interior, (bx - outer[0] + dx, by - outer[1] + dy))
+                continuous = mask(region, outer[2:]) == expected
                 report['cases'].append({'name': 'frame-input-region', 'rectangles': region,
-                                        'expected': expected_region,
-                                        'passed': rectangular and all(abs(a - b) <= 2
-                                                                     for a, b in zip(region[0], expected_region))})
-                if rectangular:
+                                        'expected': expected_region, 'body_bounds': bounds, 'rounded': rounded,
+                                        'continuous': continuous, 'passed': rounded and continuous})
+                if continuous:
                     pointer(bx - border_x / 2, by - border_y / 2)
                     time.sleep(.08)
                     grabbed = x.XGrabPointer(display, before['frame'], False, 0, 1, 1,
@@ -351,7 +358,8 @@ try:
                                                   after['enters'] == before['enters']})
                 capture(qa / 'after.png')
             finally:
-                subprocess.run([server, '-k'], env=env, check=True, timeout=10)
+                if app.poll() is None:
+                    subprocess.run([server, '-k'], env=env, check=True, timeout=10)
                 app.wait(timeout=10)
                 reader.join(timeout=5)
                 x.XCloseDisplay(display)

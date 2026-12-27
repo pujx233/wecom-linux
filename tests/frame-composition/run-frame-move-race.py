@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from fixture_maps import window_runtime
 from isolated import desktop, processes
+from native_input import child_windows
 from screencast import recording
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -144,6 +145,10 @@ with desktop(qa) as env:
             assert event and event['event'] == stage, (stage, event)
             return event
 
+        def owner_state():
+            command('owner-state')
+            return wait('owner-state')
+
         def drag_style(state):
             frame = state['frame']
             with recording(qa, env, 'drag', interactive=True) as capture:
@@ -165,8 +170,7 @@ with desktop(qa) as env:
                 finally:
                     capture.button(False)
                 wait('exited')
-                command('owner-state')
-                after = wait('owner-state')
+                after = owner_state()
                 assert after['style'] == entered['style'] and after['owner'] == state['owner'], after
                 assert after['frame'] == frame and after['title'] == state['title'], after
                 assert after['title_rect'] == state['title_rect'], after
@@ -210,8 +214,7 @@ with desktop(qa) as env:
             assert resumed['owner'] == paused['owner'], resumed
             deadline = time.monotonic() + 3
             while True:
-                command('owner-state')
-                state = wait('owner-state')
+                state = owner_state()
                 if state['owner'] == [500, 300, 500 + width, 700]:
                     command('title-state')
                     state = wait('title-state')
@@ -222,6 +225,32 @@ with desktop(qa) as env:
             assert state['owner'] == [500, 300, 500 + width, 700], state
             assert state['frame'] == frame and state['title'] == moved['title'], state
             check_layout('settled', state, 500, 300, width, width)
+
+        def resize_and_raise():
+            report['stack'] = {}
+
+            def check_stack(stage, width, raised):
+                # The posted query follows any layout already queued on the owner thread.
+                state = owner_state()
+                stack = report['stack'][stage] = child_windows(env, state['frame'])
+                check_layout(stage, state, 500, 300, 600, width)
+                assert geometry(state['peer'])['rect'][2] == (100 if stage == 'before_raise' else 102)
+                assert (stack.index(state['title']) > stack.index(state['peer'])) == raised, stack
+
+            command('lower')
+            wait('lowered')
+            check_stack('before_raise', 600, raised=False)
+            command('raise')
+            resizing = wait('resizing')
+            assert resizing['title_rect'] == [500, 300, 920, 332], resizing
+            check_stack('during_raise', 600, raised=False)
+            command('resume')
+            moved = wait('moved')
+            assert moved['title_rect'] == [500, 300, 960, 332], moved
+            check_stack('after_raise', 460, raised=True)
+            command('lower')
+            wait('lowered')
+            check_stack('stack_only', 460, raised=False)
 
         try:
             state = wait('owner-ready' if args.create_after_move else 'ready')
@@ -235,6 +264,8 @@ with desktop(qa) as env:
                 drag_style(state)
             else:
                 move_race(state)
+                if args.mode == 'pending-resize':
+                    resize_and_raise()
             report['extents'] = frame_extents(frame)
             assert report['extents'] == [0 if args.mode == 'drag-style' else 4] * 4, report['extents']
             report['passed'] = True

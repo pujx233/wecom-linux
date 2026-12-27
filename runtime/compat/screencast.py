@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Serve XWayland desktop reads over a private socket, using one user-selected monitor."""
+"""Serve XWayland desktop reads over a private socket, using only user-selected monitors."""
 import os
 from pathlib import Path
 import secrets
@@ -32,9 +32,14 @@ REQUEST = 'org.freedesktop.portal.Request'
 SESSION = 'org.freedesktop.portal.Session'
 GEOMETRY = struct.Struct('=iiii')
 IDLE_SECONDS = 2
+FIRST_FRAME_TIMEOUT_MS = 5000
 # Start can succeed while GNOME still composites the closing chooser. Count stream
 # setup against this observed interval, as the portal has no animation-done signal.
 CHOOSER_FADE_MS = 350
+
+
+class PortalCancelled(PermissionError):
+    """The user dismissed the portal prompt."""
 
 
 def monitor_rect(monitors, properties):
@@ -56,6 +61,21 @@ def monitor_rect(monitors, properties):
     if len(matches) != 1:
         raise ValueError('No unique XRandR output for the portal selection')
     return matches[0]
+
+
+def video_info_from_caps(caps):
+    if hasattr(GstVideo.VideoInfo, 'new_from_caps'):
+        try:
+            info = GstVideo.VideoInfo.new_from_caps(caps)
+        except TypeError as exc:  # PyGObject reports a NULL constructor result as TypeError.
+            raise ValueError('Invalid screen frame caps') from exc
+        if info is not None:
+            return info
+    else:  # GStreamer 1.16 fills the instance and returns a boolean.
+        info = GstVideo.VideoInfo()
+        if info.from_caps(caps):
+            return info
+    raise ValueError('Invalid screen frame caps')
 
 
 def frame_bytes(data, offset, stride, output, request):
@@ -87,6 +107,7 @@ class Capture:
         self.sample = self.sink = self.output = None
         self.revoked = False
         self.present_after = 0
+        self.streams = {}
 
     def close_object(self, path, interface):
         try:
@@ -96,8 +117,7 @@ class Capture:
                 print(f'{interface}.Close: {error}', file=sys.stderr)
 
     def wait(self, ready):
-        # Wine owns the deadline for the whole read. Closing its socket cancels
-        # whichever portal or stream operation is currently waiting.
+        # Wine owns the deadline for the whole read. Closing its socket cancels any phase.
         context = GLib.MainContext.default()
         peer = None
         if self.client:
@@ -138,26 +158,44 @@ class Capture:
                 self.close_object(handle, REQUEST)
                 raise
             code, fields = result[0]
-            if code == 2:
-                raise RuntimeError(f'{method} failed')
+            if code == 1:
+                raise PortalCancelled(f'{method} cancelled')
             if code:
-                raise PermissionError(f'{method} cancelled')
+                raise RuntimeError(f'{method} failed')
             return fields
         finally:
             self.bus.signal_unsubscribe(subscription)
 
-    def open(self):
+    def open(self, request):
         token = GLib.Variant('s', 'wecom_' + secrets.token_hex(12))
         result = self.request('CreateSession', '(a{sv})', session_handle_token=token)
         self.session = result['session_handle']
         self.subscription = self.bus.signal_subscribe(PORTAL, SESSION, 'Closed', self.session, None, 0, self.on_closed)
-        self.request('SelectSources', '(oa{sv})', self.session, types=GLib.Variant('u', 1))
+        # The meeting picker reads each monitor exactly once, before a thumbnail can be clicked.
+        # Only offer multiple selection for those individual reads. The full-desktop screenshot
+        # still uses one source, with black outside the area the user chose.
+        monitors = x11_monitors()
+        individual = len(monitors) > 1 and any(monitor_rect([m], {}) == request for m in monitors)
+        self.request('SelectSources', '(oa{sv})', self.session, types=GLib.Variant('u', 1),
+                     multiple=GLib.Variant('b', individual))
         streams = self.request('Start', '(osa{sv})', self.session, '')['streams']
         if 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'):
             self.present_after = GLib.get_monotonic_time() + CHOOSER_FADE_MS * 1000
-        (node, properties), = streams
-        self.output = monitor_rect(x11_monitors(), properties)
-        _, _, width, height = self.output
+        if not streams or (not individual and len(streams) != 1):
+            raise ValueError('Invalid portal selection')
+        for node, properties in streams:
+            output = monitor_rect(monitors, properties)
+            if output in self.streams:
+                raise ValueError('Duplicate portal output')
+            self.streams[output] = (node, properties)
+        if not individual:
+            self.start_stream(next(iter(self.streams)))
+
+    def start_stream(self, output):
+        self.stop_stream()
+        self.output = output
+        node, properties = self.streams[output]
+        _, _, width, height = output
         if min(width, height) <= 0 or width * height > 64 * 1024 * 1024:
             raise ValueError('Invalid XRandR output')
         reply, fds = self.bus.call_with_unix_fd_list_sync(
@@ -186,7 +224,9 @@ class Capture:
         failure = self.pipeline.get_bus().pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR)
         if failure and failure.type == Gst.MessageType.ERROR:
             raise RuntimeError(str(failure.parse_error()[0]))
-        if failure or self.revoked or self.sink.is_eos():
+        if self.revoked:
+            raise RuntimeError('Screen stream revoked')
+        if failure or self.sink.is_eos():
             raise RuntimeError('No active screen stream')
         latest = self.sink.try_pull_sample(0)
         if latest is not None:
@@ -218,16 +258,30 @@ class Capture:
         messages.attach(context)
         handler = self.sink.connect('new-sample', new_sample)
         self.sink.set_property('emit-signals', True)
+        # A stalled stream need not emit an error. Do not spend the rest of the consent budget on it.
+        timeout = GLib.timeout_source_new(FIRST_FRAME_TIMEOUT_MS)
+        timeout.set_callback(lambda *_: GLib.SOURCE_REMOVE)
+        timeout.attach(context)
         try:
-            self.wait(self.frame_ready)
+            self.wait(lambda: self.frame_ready() or timeout.is_destroyed())
+            if self.sample is None:
+                raise TimeoutError('Timed out waiting for the first screen frame')
         finally:
+            timeout.destroy()
             self.sink.set_property('emit-signals', False)
             self.sink.disconnect(handler)
             messages.destroy()
 
     def send(self, client, request):
         if self.session is None:
-            self.open()
+            self.open(request)
+        if request != self.output and self.streams:
+            if request in self.streams:
+                # The socket serializes reads. Never reuse a buffer from the previous monitor.
+                self.start_stream(request)
+            elif self.output is None or len(self.streams) > 1:
+                client.sendall(b'\x00')
+                return
         if self.sample is None:
             self.first_frame()
         context = GLib.MainContext.default()
@@ -235,7 +289,7 @@ class Capture:
             context.iteration(False)
         self.frame_ready()
         buf = self.sample.get_buffer()
-        plane = GstVideo.buffer_get_video_meta(buf) or GstVideo.VideoInfo.new_from_caps(self.sample.get_caps())
+        plane = GstVideo.buffer_get_video_meta(buf) or video_info_from_caps(self.sample.get_caps())
         ok, mapping = buf.map(Gst.MapFlags.READ)
         if not ok:
             raise RuntimeError('Cannot read screen frame')
@@ -252,12 +306,16 @@ class Capture:
         finally:
             buf.unmap(mapping)
 
-    def close(self):
+    def stop_stream(self):
         self.sample = None
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
         if self.fd is not None:
             os.close(self.fd)
+        self.pipeline = self.sink = self.fd = self.output = None
+
+    def close(self):
+        self.stop_stream()
         if self.subscription:
             self.bus.signal_unsubscribe(self.subscription)
         if self.session and not self.revoked:
@@ -292,9 +350,19 @@ def serve(client):
                     continue
                 except (GLib.Error, RuntimeError, ValueError, KeyError, PermissionError, TimeoutError) as error:
                     print(f'XWayland desktop capture: {error}', file=sys.stderr, flush=True)
+                    # Report a portal decision only to the read that encountered it.
+                    # An unavailable preview, EOS or a pipeline error is not a revocation.
+                    status = b'\x00'
+                    if isinstance(error, PortalCancelled):
+                        status = b'\x02'
+                    elif capture and capture.revoked and capture.output in (None, request):
+                        # A portal can close the session before Start replies to a dismissed chooser.
+                        status = b'\x03'
                     if capture:
                         capture.close()
                     capture, suspended = None, True
+                    client.sendall(status)
+                    continue
             client.sendall(b'\x00')
     finally:
         if capture:

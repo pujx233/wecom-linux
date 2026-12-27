@@ -5,7 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-LOADERS = {'wine', 'wine64', 'wine-preloader', 'wine64-preloader', 'wineserver'}
+CLIENT_LOADERS = {'wine', 'wine64', 'wine-preloader', 'wine64-preloader'}
+LOADERS = CLIENT_LOADERS | {'wineserver'}
 SERVICES = {'explorer.exe', 'services.exe', 'winedevice.exe', 'plugplay.exe',
             'svchost.exe', 'rpcss.exe', 'lsass.exe', 'conhost.exe', 'titlebar-managed.exe'}
 LOADER_NAMES = {name[:15] for name in LOADERS}  # Linux comm is limited to 15 bytes.
@@ -20,11 +21,17 @@ class State(IntEnum):
     UNKNOWN = auto()
 
 
+def loader_name(process):
+    name = Path(os.readlink(process / 'exe')).name
+    suffix = ' (deleted)'
+    return name[:-len(suffix)] if name.endswith(suffix) else name
+
+
 def process_state(process, prefix):
     if process.stat().st_uid != os.getuid():
         return State.IDLE
     try:
-        loader = Path(os.readlink(process / 'exe').removesuffix(' (deleted)')).name
+        loader = loader_name(process)
     except PermissionError:
         # Unrelated non-dumpable processes (e.g. ssh-agent) can deny readlink too.
         name = (process / 'comm').read_text(errors='replace').strip().lower()
@@ -70,7 +77,7 @@ def wait_idle(prefix, server, proc=Path('/proc')):
     # Only an existing client can take the fast path. Never infer idleness here.
     if prefix_state(prefix, proc) == State.WECOM:
         return 124
-    env = os.environ | {'WINEPREFIX': str(prefix)}
+    env = dict(os.environ, WINEPREFIX=str(prefix))
     wait = ['timeout', '3', str(server), '-w']
     result = subprocess.run(wait, env=env)
     if result.returncode not in (0, 124):

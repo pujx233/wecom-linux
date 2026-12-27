@@ -36,6 +36,15 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 
+static DWORD WINAPI flush_worker(void *arg)
+{
+    MSG message;
+
+    /* A thread without windows can flush another thread's dirty surface. */
+    (void)arg;
+    return PeekMessageW(&message, NULL, WM_APP, WM_APP, PM_NOREMOVE);
+}
+
 static void pump(void)
 {
     DWORD start = GetTickCount();
@@ -111,6 +120,26 @@ static BOOL shrink_body_region(void)
     return region && set_region(body, region);
 }
 
+/* An independent popup has no frame or caption to restore its bounding mask. */
+static BOOL check_popup(void)
+{
+    const UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    RECT initial, empty;
+    HRGN region;
+
+    body = CreateWindowExW(WS_EX_NOACTIVATE, L"ShapeClipBody", L"Clipped popup", WS_POPUP,
+                           80, 80, 96, 64, NULL, NULL, NULL, NULL);
+    if (!body) return FALSE;
+    ShowWindow(body, SW_SHOWNOACTIVATE);
+    GetWindowRect(body, &initial);
+    empty = (RECT){initial.left, initial.top, initial.left, initial.top};
+    if (!(region = CreateRectRgn(0, 0, 48, 64)) || !set_region(body, region) ||
+        !body_step("popup-clipped", &initial)) return FALSE;
+    if (!SetWindowPos(body, NULL, 0, 0, 0, 0, flags) || !body_step("popup-empty", &empty)) return FALSE;
+    if (!SetWindowPos(body, NULL, 0, 0, 96, 64, flags) || !body_step("popup-restored", &initial)) return FALSE;
+    return DestroyWindow(body);
+}
+
 static BOOL set_title_owner(HWND previous, HWND owner)
 {
     return (HWND)SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, (LONG_PTR)owner) == previous &&
@@ -134,9 +163,25 @@ static BOOL check_body_border(void)
     if (!shrink_body_region() || !body_step("body-shrink", &initial) || !set_region(body, NULL) ||
         !body_step("body-expand", &initial)) return FALSE;
 
+    /* Drop the GDI surface, but keep the native window. No new mask is uploaded on show. */
+    if (!shrink_body_region() || !body_step("before-hide", &initial)) return FALSE;
+    ShowWindow(body, SW_HIDE);
+    if (!set_region(body, NULL)) return FALSE;
+    ShowWindow(body, SW_SHOW);
+    UpdateWindow(body);
+    if (!body_step("after-show", &initial)) return FALSE;
+
     SetWindowLongW(body, GWL_STYLE, style);
     if (!SetWindowPos(body, NULL, 0, 0, 0, 0, flags) || !body_step("body-restore", &initial)) return FALSE;
-    return SetWindowPos(body, NULL, 0, 0, 0, 0, flags) && body_step("body-unchanged", &initial);
+    if (!SetWindowPos(body, NULL, 0, 0, 0, 0, flags) || !body_step("body-unchanged", &initial)) return FALSE;
+    if (!shrink_body_region() || !body_step("resize-strip", &initial) ||
+        !set_region(body, NULL) || !body_step("resize-restore", &initial)) return FALSE;
+
+    /* SetWindowRgn rebuilds the input while disabled. Enabling alone must restore the resize band. */
+    EnableWindow(body, FALSE);
+    if (IsWindowEnabled(body) || !shrink_body_region() || !body_step("disabled-clip", &initial)) return FALSE;
+    EnableWindow(body, TRUE);
+    return IsWindowEnabled(body) && body_step("reenabled-clip", &initial) && set_region(body, NULL);
 }
 
 int main(int argc, char **argv)
@@ -149,8 +194,8 @@ int main(int argc, char **argv)
     DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     SIZE size = {320, 32};
     POINT position, origin = {0};
-    HDC dc;
-    HWND original;
+    HDC dc, worker_dc = NULL;
+    HWND original, hidden = NULL;
     HBITMAP bitmap, previous;
     DWORD *pixels;
     int x, y;
@@ -163,6 +208,7 @@ int main(int argc, char **argv)
     if (!RegisterClassW(&cls)) return 2;
     cls.lpszClassName = L"PerryShadowWnd";
     if (!RegisterClassW(&cls)) return 2;
+    if (!caption && !check_popup()) return 36;
     body = CreateWindowExW(0, L"ShapeClipBody", L"Window shape composition", WS_POPUP | WS_THICKFRAME,
                            400, 300, 320, 240, NULL, NULL, NULL, NULL);
     if (!body) return 3;
@@ -209,6 +255,24 @@ int main(int argc, char **argv)
                                           .pptSrc = &origin, .pblend = &blend, .dwFlags = ULW_ALPHA};
         command[strcspn(command, "\r\n")] = 0;
         if (!strcmp(command, "quit")) break;
+        if (!strcmp(command, "worker-flush"))
+        {
+            HANDLE worker;
+            DWORD result;
+
+            SetWindowLongW(body, GWL_EXSTYLE, GetWindowLongW(body, GWL_EXSTYLE) | WS_EX_LAYERED);
+            if (!SetLayeredWindowAttributes(body, RGB(0, 0, 0), 255, LWA_COLORKEY)) return 39;
+            pump();
+            worker_dc = GetDC(body);
+            if (!worker_dc || !PatBlt(worker_dc, 80, 80, 8, 32, BLACKNESS)) return 39;
+            worker = CreateThread(NULL, 0, flush_worker, NULL, 0, NULL);
+            if (!worker || WaitForSingleObject(worker, 2000) != WAIT_OBJECT_0 ||
+                !GetExitCodeThread(worker, &result) || result) return 40;
+            CloseHandle(worker);
+            /* Check the new mask before ReleaseDC or the main message loop can flush it. */
+            state(command, 0);
+            continue;
+        }
         if (!strcmp(command, "move"))
         {
             POINT dest = {position.x + 1, position.y + 1};
@@ -235,6 +299,19 @@ int main(int argc, char **argv)
             BLENDFUNCTION faint = {AC_SRC_OVER, 0, 64, AC_SRC_ALPHA};
             if (UpdateLayeredWindow(overlay, NULL, NULL, &size, dc, &past_edge, 0, &faint, ULW_ALPHA)) return 20;
         }
+        else if (!strcmp(command, "hidden-title"))
+        {
+            RECT title;
+            if (!GetWindowRect(overlay, &title)) return 37;
+            hidden = CreateWindowExW(ex, L"TitleBarWindow", L"", WS_POPUP, title.left, title.top,
+                                     size.cx, size.cy, body, NULL, NULL, NULL);
+            if (!hidden || IsWindowVisible(hidden) ||
+                GetPropW(hidden, L"__wine_x11_wm_window") != GetPropW(body, L"__wine_x11_wm_window")) return 37;
+        }
+        else if (!strcmp(command, "destroy-hidden"))
+        {
+            if (!DestroyWindow(hidden)) return 38;
+        }
         else if (!strcmp(command, "shrink"))
         {
             if (!shrink_body_region()) return 29;
@@ -249,6 +326,12 @@ int main(int argc, char **argv)
             }
             InvalidateRect(body, NULL, FALSE);
             UpdateWindow(body);
+        }
+        else if (!strcmp(command, "narrow-body") || !strcmp(command, "wide-body"))
+        {
+            int width = !strcmp(command, "narrow-body") ? 300 : 320;
+            if (!SetWindowPos(body, NULL, 0, 0, width, 240,
+                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return 35;
         }
         else if (!strcmp(command, "empty-title") || !strcmp(command, "flat-title") ||
                  !strcmp(command, "restore-title"))
@@ -388,6 +471,7 @@ int main(int argc, char **argv)
         pump();
         state(command, error);
     }
+    if (worker_dc) ReleaseDC(body, worker_dc);
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);

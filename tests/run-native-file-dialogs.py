@@ -12,10 +12,13 @@ import time
 from gi.repository import Gio, GLib
 
 DOCUMENTS = ("docx", "xlsx", "pptx", "pdf")
+TO_PARENT = ("selection-redirect-parent", "selection-redirect-same")
+SELECTION_REDIRECT = ("selection-redirect", *TO_PARENT)
 MODES = (
-    "open", "initial-folder", "view-required", "view-late", "view-ok", "view-ok-veto",
+    "open", "view-required", "view-late", "view-ok", "view-ok-veto",
     "view-close", "view-close-notimpl", "view-reuse", "cancel", "folder", "veto",
-    "folder-veto", "folder-redirect", "save", "save-filter", "save-filter-no-default",
+    "multi-veto", "multi-close", "ok-close", *SELECTION_REDIRECT, "overwrite-veto",
+    "folder-veto", "folder-redirect", "initial-redirect", "save", "save-filter", "save-filter-no-default",
     "save-veto", "save-readonly", "save-unsupported", "save-shell-navigation", "close",
     "slow-close", "type-close", "folder-changing-close", "overwrite-close", "custom",
     "reuse", "reuse-custom", "reuse-setfolder", "early-response",
@@ -165,6 +168,141 @@ def close(conn, sender, path, iface, method, args, invocation):
     invocation.return_value(GLib.Variant("()", ()))
 
 
+def check_folder(call, folder):
+    assert bytes(call["options"]["current_folder"]) == os.fsencode(folder) + b"\0", call
+
+
+def check_paths(result, *paths):
+    expected = ["Z:" + str(path).replace("/", "\\") for path in paths]
+    assert result["hr"] == 0 and result["paths"] == expected, (result, expected)
+
+
+def check_selection(mode, result, requests):
+    attempts = 2 if mode in ("veto", "save-veto") else 1
+    assert len(requests) == attempts, requests
+    check_folder(requests[0], files)
+    assert mode == "early-response" or result["ticks"] > 0, result
+    assert result["accepted"] == result["selection_changed"] == attempts, result
+    assert result["folder_changed"] == attempts + 1, result
+    assert result["type_changed"] == (1 if mode == "invalid-filter" else 2), result
+    if mode.startswith("save"):
+        assert requests[0]["method"] == "SaveFile", requests
+        check_paths(result, files / ("新报告.log" if mode.startswith("save-filter") else "新报告.txt"))
+        if mode == "save-veto":
+            assert requests[-1]["options"]["current_name"] == "新报告.txt", requests[-1]
+    else:
+        assert requests[0]["method"] == "OpenFile", requests
+        assert requests[0]["options"]["directory"] == (mode == "folder"), requests
+        expected = {"folder": [files], "veto": [a]}.get(mode, [a, b])
+        check_paths(result, *expected)
+
+
+def check_dialog(mode, result, requests, closed):
+    assert result["owner_enabled"] and result["callbacks_valid"], result
+    assert not result["stale_result"] and result["count"] == len(result["paths"]), result
+    if mode in ("close", "quit", "cancel"):
+        assert len(requests) == 1 and requests[0]["method"] == "OpenFile", requests
+        expected = [] if mode == "cancel" else [requests[0]["path"]]
+        assert [call["path"] for call in closed] == expected, (mode, closed)
+        assert not result["paths"] and not result["selection_changed"] and not result["accepted"], result
+        assert result["hr"] == (0x80004004 if mode == "close" else 0x800704C7), result
+        if mode == "quit":
+            assert result["quit_code"] == 37, result
+        if mode == "close":
+            assert result["ticks"] >= 10, result
+        return
+    if mode in ("view-required", "view-late"):
+        assert result["hr"] == 0x80004004 and result["ticks"] >= 10, result
+        assert result["view_acquired"] and not result["accepted"], result
+        assert len(requests) == (1 if mode == "view-late" else 0), requests
+        if mode == "view-late":
+            assert result["view_directory"].endswith("\\子目录"), result
+    elif mode in ("view-ok", "view-ok-veto"):
+        assert result["hr"] == 0x80004004 and result["view_acquired"], result
+        assert result["accepted"] == 1 and len(requests) == 1, result
+    elif mode in ("view-close", "view-close-notimpl"):
+        expected = 0x80004001 if mode == "view-close-notimpl" else 0x80004004
+        assert result["hr"] == expected and result["ticks"] == 0, result
+        assert result["folder_changed"] == 1, result
+        assert not result["view_acquired"] and not requests, result
+    elif mode == "view-reuse":
+        check_paths(result, a, b)
+        assert result["view_acquired"], result
+        assert result["accepted"] == 1 and len(requests) == 1, result
+    elif mode in ("type-close", "folder-changing-close", "overwrite-close"):
+        assert result["hr"] == 0x80004004 and len(requests) == 1, result
+        assert result["type_changed"] == 2 and result["folder_changed"] == 1, result
+        assert not result["selection_changed"] and not result["accepted"], result
+    elif mode in ("multi-close", "ok-close"):
+        assert result["hr"] == (0 if mode == "ok-close" else 0x80004004), result
+        assert result["accepted"] == 1 and not result["observer_accepted"], result
+        assert len(requests) == 1 and not result["paths"], result
+    elif mode in ("multi-veto", "overwrite-veto"):
+        selected = late_file if mode == "multi-veto" else a
+        check_paths(result, selected)
+        assert len(requests) == 2 and result["observer_accepted"] == 1, result
+        assert result["accepted"] == (2 if mode == "multi-veto" else 1), result
+        if mode == "overwrite-veto":
+            assert result["overwrite_attempts"] == 2, result
+    elif mode in ("slow-close", "custom", "reuse-custom", "unavailable", "save-unsupported"):
+        assert result["hr"] == 0x80004004 and result["ticks"] >= 10, result
+        assert len(requests) == (0 if mode in ("custom", "save-unsupported") else 1), requests
+    elif mode in ("reuse", "reuse-setfolder"):
+        assert result["hr"] == 0x800704C7 and not result["paths"], result
+        assert result["accepted"] == 1 and len(requests) == 2, result
+        if mode == "reuse-setfolder":
+            check_folder(requests[-1], late_files)
+    elif mode == "save-shell-navigation":
+        check_paths(result, late_files / "中文报告.txt")
+        assert result["accepted"] == 1 and not requests, result
+    elif mode == "save-readonly":
+        assert result["hr"] == 0x80070005 and not result["paths"], result
+    elif mode == "initial-redirect":
+        check_paths(result, late_file)
+        assert len(requests) == 1 and result["accepted"] == 1, result
+        check_folder(requests[0], late_files)
+        assert result["type_changed"] == result["observer_types"] == 1, result
+    elif mode in ("folder-veto", "folder-redirect", *SELECTION_REDIRECT):
+        selected = late_file if mode in ("folder-redirect", "selection-redirect") else a
+        check_paths(result, selected)
+        assert len(requests) == 2 and result["accepted"] == 1, result
+        selections = 2 if mode in SELECTION_REDIRECT else 1
+        assert result["selection_changed"] == selections and result["folder_changed"] == selections + 1, result
+        check_folder(requests[0], files)
+        check_folder(requests[-1], selected.parent)
+    elif mode in (
+        "invalid-uri",
+        "invalid-response",
+        "missing-file",
+        "provider-exit",
+        "provider-exit-before-reply",
+    ):
+        assert result["hr"] != 0 and not result["paths"] and len(requests) == 1, result
+    else:
+        check_selection(mode, result, requests)
+    if mode in ("slow-close", "provider-exit-before-reply"):
+        assert not requests[0]["replied"], requests
+
+
+def portal_selection(mode, request):
+    if mode in ("folder-veto", *TO_PARENT):
+        return [late_file if request == 1 else a]
+    if mode in ("folder-redirect", "selection-redirect", "multi-veto"):
+        return [a if request == 1 else late_file]
+    if mode in ("view-late", "folder-changing-close", "initial-redirect"):
+        return [late_file]
+    if mode == "folder":
+        return [files]
+    if mode == "save-readonly":
+        return [files / "readonly.txt"]
+    if mode in ("save", "save-filter", "save-filter-no-default", "save-veto"):
+        return [files / "新报告"]
+    if mode in ("veto", "reuse", "reuse-custom", "reuse-setfolder", "overwrite-close", "overwrite-veto",
+                "multi-close", "ok-close"):
+        return [a]
+    return [a, b]
+
+
 def method(conn, sender, path, iface, method, args, invocation):
     parent, title, options = args.unpack()
     state["requests"] += 1
@@ -189,6 +327,7 @@ def method(conn, sender, path, iface, method, args, invocation):
         invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", "No file chooser")
         return
     path = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/wine"
+    calls[-1]["path"] = path
     objects.append(bus.register_object(path, request_node.interfaces[0], close, None, None))
     if mode != "early-response":
         invocation.return_value(GLib.Variant("(o)", (path,)))
@@ -202,22 +341,7 @@ def method(conn, sender, path, iface, method, args, invocation):
         result = {}
     else:
         code = 0
-        selected = (
-            [late_file]
-            if (mode in ("view-late", "folder-changing-close") or mode == "folder-veto" and state["requests"] == 1
-                or mode == "folder-redirect" and state["requests"] == 2)
-            else [files]
-            if mode == "folder"
-            else [files / "readonly.txt"]
-            if mode == "save-readonly"
-            else [files / "新报告"]
-            if mode in ("save", "save-filter", "save-filter-no-default", "save-veto")
-            else [a]
-            if mode in ("veto", "reuse", "reuse-custom", "reuse-setfolder", "folder-veto", "folder-redirect",
-                        "overwrite-close")
-            else [a, b]
-        )
-        uris = [p.as_uri() for p in selected]
+        uris = [p.as_uri() for p in portal_selection(mode, state["requests"])]
         if mode == "invalid-uri":
             uris = ["file://untrusted.invalid/test.txt"]
         if mode == "missing-file":
@@ -280,6 +404,7 @@ for bits in (32, 64):
         name_call("RequestName", portal)
         state.update(bits=bits, case=mode, requests=0)
         before = len(calls)
+        close_before = len(close_calls)
         manager_before = len(manager_calls)
         open_before = len(open_log.read_text().splitlines())
         r = subprocess.run(
@@ -312,73 +437,7 @@ for bits in (32, 64):
                 if mode in documents:
                     assert len(manager_calls) == manager_before and len(calls) == before, (bits, mode)
         else:
-            assert result["owner_enabled"] and result["callbacks_valid"], result
-            assert not result["stale_result"], result
-            if mode in ("view-required", "view-late"):
-                assert result["hr"] == 0x80004004 and result["ticks"] >= 10, result
-                assert result["view_acquired"] and not result["accepted"], result
-                assert len(calls) - before == (1 if mode == "view-late" else 0), calls[before:]
-                if mode == "view-late":
-                    assert result["view_directory"].endswith("\\子目录"), result
-            elif mode in ("view-ok", "view-ok-veto"):
-                assert result["hr"] == 0x80004004 and result["view_acquired"], result
-                assert result["accepted"] == 1 and len(calls) - before == 1, result
-            elif mode in ("view-close", "view-close-notimpl"):
-                expected = 0x80004001 if mode == "view-close-notimpl" else 0x80004004
-                assert result["hr"] == expected and result["ticks"] == 0, result
-                assert result["folder_changed"] == 1, result
-                assert not result["view_acquired"] and len(calls) == before, result
-            elif mode == "view-reuse":
-                assert result["hr"] == 0 and result["paths"] and result["view_acquired"], result
-                assert result["accepted"] == 1 and len(calls) - before == 1, result
-            elif mode in ("type-close", "folder-changing-close", "overwrite-close"):
-                assert result["hr"] == 0x80004004 and len(calls) - before == 1, result
-                assert result["type_changed"] == 2 and result["folder_changed"] == 1, result
-                assert not result["selection_changed"] and not result["accepted"], result
-            elif mode in ("close", "slow-close", "custom", "reuse-custom", "unavailable", "save-unsupported"):
-                assert result["hr"] == 0x80004004 and result["ticks"] >= 10, result
-            elif mode in ("cancel", "reuse", "reuse-setfolder", "quit"):
-                assert result["hr"] == 0x800704C7 and not result["paths"], result
-                if mode in ("reuse", "reuse-setfolder"):
-                    assert result["accepted"] == 1 and len(calls) - before == 2, result
-                if mode == "quit":
-                    assert result["quit_code"] == 37, result
-            elif mode == "save-shell-navigation":
-                destination = "Z:" + str(late_files / "中文报告.txt").replace("/", "\\")
-                assert result["hr"] == 0 and result["accepted"] == 1 and result["paths"] == [destination], result
-                assert result["callbacks_valid"] and len(calls) == before, result
-            elif mode == "save-readonly":
-                assert result["hr"] == 0x80070005 and not result["paths"], result
-            elif mode in ("folder-veto", "folder-redirect"):
-                selected = a if mode == "folder-veto" else late_file
-                assert result["hr"] == 0 and result["paths"] == ["Z:" + str(selected).replace("/", "\\")], result
-                assert result["accepted"] == 1 and result["folder_changed"] == 2, result
-                assert len(calls) - before == 2, result
-            elif mode in (
-                "invalid-uri",
-                "invalid-response",
-                "missing-file",
-                "provider-exit",
-                "provider-exit-before-reply",
-            ):
-                assert result["hr"] != 0 and not result["paths"] and len(calls) - before == 1, result
-            else:
-                assert result["hr"] == 0 and result["paths"] and (mode == "early-response" or result["ticks"] > 0), (
-                    result
-                )
-                assert result["accepted"] == (2 if mode in ("veto", "save-veto") else 1), result
-                assert result["type_changed"] == (1 if mode == "invalid-filter" else 2), result
-                if mode.startswith("save-filter"):
-                    assert result["paths"][0].endswith("新报告.log"), result
-                if mode == "save-veto":
-                    assert calls[-1]["options"]["current_name"] == "新报告.txt", calls[-1]
-            if mode in ("custom", "save-unsupported"):
-                assert len(calls) == before
-            if mode in ("slow-close", "provider-exit-before-reply"):
-                assert not calls[-1]["replied"], calls[-1]
-            if mode in ("folder-veto", "folder-redirect", "reuse-setfolder"):
-                next_folder = files if mode == "folder-veto" else late_files
-                assert bytes(calls[-1]["options"]["current_folder"]) == os.fsencode(next_folder) + b"\0", calls[-1]
+            check_dialog(mode, result, calls[before:], close_calls[close_before:])
         results.append({"bits": bits, "mode": mode, **result, "portal_calls": len(calls) - before})
         print(bits, mode, "passed", flush=True)
 (root / "review-result.json").write_text(

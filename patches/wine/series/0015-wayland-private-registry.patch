@@ -1,0 +1,11 @@
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index 411d045f5570..7b00be55d390 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE = winewayland.drv
+ UNIXLIB = winewayland.so
++UNIXLDFLAGS = -shared -Wl,-Bsymbolic -Wl,-soname,winewayland.so -Wl,-z,defs -Wl,-rpath,'$$ORIGIN/../..'
+ UNIX_CFLAGS = $(EGL_CFLAGS) $(WAYLAND_CLIENT_CFLAGS) $(WAYLAND_EGL_CFLAGS) $(XKBCOMMON_CFLAGS) $(XKBREGISTRY_CFLAGS)
+ UNIX_LIBS = -lwin32u $(WAYLAND_CLIENT_LIBS) $(WAYLAND_EGL_LIBS) $(XKBCOMMON_LIBS) $(XKBREGISTRY_LIBS) $(PTHREAD_LIBS) -lm
+ IMPORTS = user32 win32u

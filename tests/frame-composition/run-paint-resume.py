@@ -143,20 +143,30 @@ try:
             ready['client'] == [0, 0, 320, 240] and
             not normal['frame_counter'] & 1 and not ready['maximized'] and not normal['maximized'])
 
-    maximum = request('maximize')
-    unpainted = request('dispatch')
-    before_paint = host('stats')
-    snapshot('maximum_waiting_for_paint', unpainted, before_paint)
-    require('maximum_waits_for_paint', maximum['rect'] == unpainted['rect'] == maximum_rect and
-            unpainted['maximized'] and before_paint['rect'] == normal['rect'] and
-            before_paint['frame_counter'] & 1 and unpainted['paints'] == ready['paints'] and
-            [before_paint[key] for key in request_keys] in ([0, 0, 0], [1, 1, 0]))
+    def maximize_before_paint(application, native, pending_map):
+        maximum = request('maximize')
+        if pending_map:
+            require('map_after_maximize', not native['mapped'] and host('release-map')['mapped'])
+        unpainted = request('dispatch')
+        before_paint = host('stats')
+        prefix = '' if pending_map else 'mapped_'
+        snapshot(prefix + 'maximum_waiting_for_paint', unpainted, before_paint)
+        require(prefix + 'maximum_waits_for_paint', maximum['rect'] == unpainted['rect'] == maximum_rect and
+                unpainted['maximized'] and before_paint['rect'] == native['rect'] and
+                before_paint['frame_counter'] & 1 and unpainted['paints'] == application['paints'] and
+                [before_paint[key] for key in request_keys] in ([0, 0, 0], [1, 1, 0]))
+        require(prefix + 'opacity_before_paint', before_paint['mapped'] and
+                before_paint['opacity'] == (0 if pending_map else 0xffffffff))
+        return unpainted
 
+    unpainted = maximize_before_paint(ready, normal, pending_map=True)
     painted = request('paint')
     accepted, property_ack = wait_for(
-        lambda application, native: native['maximized'] and native['max_geometry_pending'],
+        lambda application, native: native['maximized'] and native['max_geometry_pending'] and
+                                    native['opacity'] == 0xffffffff and not native['frame_counter'] & 1,
         request('dispatch'), host('stats'))
     snapshot('property_before_geometry', accepted, property_ack)
+    require('visible_after_paint', property_ack['opacity'] == 0xffffffff)
     # The property alone is not a request to resize back to the last normal allocation.
     require('property_ack_preserves_maximum', accepted['rect'] == accepted['client'] == maximum_rect and
             accepted['maximized'] and accepted['paints'] == painted['paints'] and
@@ -222,6 +232,9 @@ try:
           all(application[key] == restored_app[key] for key in callback_keys) and
           all(native[key] == restored_native[key] for key in request_keys)
           for application, native in quiet_restore))
+    # The same resize after the first presentation must leave the old image visible.
+    maximize_before_paint(restored_app, host('target ' + str(ready['native'])), pending_map=False)
+    request('paint-dispatch')
     send(app, 'quit')
     report['exit_code'] = app.wait(timeout=5)
     report['passed'] = report['exit_code'] == 0 and all(report['checks'].values())

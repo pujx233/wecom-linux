@@ -1,4 +1,4 @@
-/* Render into another process's GL child across a resize or a change in frame ownership. */
+/* Render into another process's child across a resize or a change in frame ownership. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
@@ -8,9 +8,22 @@
 
 static HWND caption, initial_paint;
 enum { SAMPLE_RED, SAMPLE_GREEN, SAMPLE_BLUE, SAMPLE_YELLOW, SAMPLE_ATTACHED, SAMPLE_READY,
-       SAMPLE_HIDDEN, SAMPLE_RESTORED };
-static const char *const phases[] = {"red", "green", "blue", "yellow", "attached", "ready", "hidden", "restored"};
+       SAMPLE_HIDDEN, SAMPLE_RESTORED, SAMPLE_EXPANDED, SAMPLE_READ, SAMPLE_BLACK,
+       SAMPLE_PARTIAL, SAMPLE_MASKED, SAMPLE_INTERMEDIATE, SAMPLE_MARKED, SAMPLE_REVEALED };
+static const char *const phases[] = {
+    "red", "green", "blue", "yellow", "attached", "ready", "hidden", "restored", "expanded", "read", "black",
+    "partial", "masked", "intermediate", "marked", "revealed"
+};
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static BOOL round_body(HWND hwnd, int width, int height)
+{
+    HRGN mask = CreateRoundRectRgn(0, 0, width + 1, height + 1, 24, 24);
+    if (!mask) return FALSE;
+    if (SetWindowRgn(hwnd, mask, TRUE)) return TRUE;
+    DeleteObject(mask);
+    return FALSE;
+}
 
 /* The title is still translucent when the GPU process presents a new frame below it. */
 static HWND create_title(HWND owner)
@@ -78,6 +91,12 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)) return FALSE;
             if (!(caption = create_title(hwnd))) return FALSE;
         }
+        if (lp == SAMPLE_PARTIAL &&
+            !SetWindowPos(hwnd, NULL, 0, 0, 400, 260, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)) return FALSE;
+        if ((lp == SAMPLE_EXPANDED || lp == SAMPLE_MASKED) &&
+            !SetWindowPos(hwnd, NULL, 0, 0, 540, 400, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)) return FALSE;
+        if (lp == SAMPLE_INTERMEDIATE && !round_body(hwnd, 400, 260)) return FALSE;
+        if (lp == SAMPLE_REVEALED && !round_body(hwnd, 540, 400)) return FALSE;
         if (lp == SAMPLE_HIDDEN) ShowWindow(hwnd, SW_HIDE);
         if (lp == SAMPLE_RESTORED) ShowWindow(hwnd, SW_SHOW);
         printf("sample %s %lu %lu %lu\n", phases[lp],
@@ -94,6 +113,82 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static BOOL sample(HWND child, int phase)
 {
     return SendMessageA(GetParent(child), WM_APP + 1, (WPARAM)child, phase) && getchar() != EOF;
+}
+
+static BOOL paint_gdi(HWND child, const RECT *rect, COLORREF color, BOOL attach)
+{
+    HDC dc = GetDC(child);
+    BOOL ready, painted;
+    if (!dc) return FALSE;
+    ready = !attach || sample(child, SAMPLE_ATTACHED);
+    SetDCBrushColor(dc, color);
+    painted = ready && FillRect(dc, rect, GetStockObject(DC_BRUSH));
+    return ReleaseDC(child, dc) && painted;
+}
+
+/* The cross-process renderer waits at each stage, including after the owner expands.
+ * The two stripes overlap in the corner. Whichever is painted last must win. */
+static int render_stripes(HWND child, BOOL bottom_first, BOOL masked, BOOL stepped)
+{
+    const RECT old = {0, 0, 260, 180}, full = {0, 0, 540, 400};
+    const RECT right = {260, 0, 540, 400}, bottom = {0, 180, 540, 400};
+    const RECT marker = {96, 72, 144, 126}, new_marker = {315, 96, 325, 105};
+    const RECT edge = {254, 86, 260, 95};
+    BOOL dark_edge = !masked && !bottom_first;
+    COLORREF background = dark_edge ? GetSysColor(COLOR_WINDOW) : RGB(255, 0, 0);
+
+    if (dark_edge)
+    {
+        printf("background %u %u %u\n", GetRValue(background), GetGValue(background), GetBValue(background));
+        fflush(stdout);
+    }
+
+    if (!sample(child, SAMPLE_READY)) return 14;
+    if (!paint_gdi(child, &old, background, FALSE)) return 20;
+    /* A dark detail on an otherwise light window must never fill the new area. */
+    if (dark_edge && !paint_gdi(child, &edge, RGB(32, 32, 32), FALSE)) return 26;
+    /* Changing the mask must not clear content inside the old shape. */
+    if (masked && !paint_gdi(child, &marker, RGB(255, 255, 0), FALSE)) return 25;
+    if (!sample(child, SAMPLE_RED)) return 20;
+    /* The old rounded mask can survive two native resizes before the application replaces it. */
+    if (masked)
+    {
+        if (!sample(child, SAMPLE_PARTIAL) || !sample(child, SAMPLE_MASKED)) return 21;
+        if (stepped)
+        {
+            if (!sample(child, SAMPLE_INTERMEDIATE)) return 21;
+            /* This write is inside the first reveal but outside the original shape. */
+            if (!paint_gdi(child, &new_marker, RGB(0, 255, 255), FALSE)) return 27;
+            if (!sample(child, SAMPLE_MARKED)) return 21;
+        }
+        if (!sample(child, SAMPLE_REVEALED)) return 21;
+    }
+    else if (!sample(child, SAMPLE_EXPANDED)) return 21;
+    if (!paint_gdi(child, bottom_first ? &bottom : &right, RGB(0, 0, 0), FALSE) ||
+        !sample(child, SAMPLE_BLACK)) return 22;
+    if (!paint_gdi(child, bottom_first ? &right : &bottom, RGB(0, 255, 0), FALSE) ||
+        !sample(child, SAMPLE_GREEN)) return 23;
+    if (!paint_gdi(child, &full, RGB(0, 0, 255), FALSE) || !sample(child, SAMPLE_BLUE)) return 24;
+    return 0;
+}
+
+/* The owner expands before the renderer paints. No swap or title upload follows the GDI write. */
+static int render_gdi(HWND child, BOOL late)
+{
+    static const COLORREF colors[] = {RGB(255, 0, 0), RGB(0, 255, 0), RGB(0, 0, 255)};
+    /* Narrower than the child's offset, so damage in child coordinates would miss the sample. */
+    RECT rect = {298, 8, 304, 102};
+    HDC dc;
+
+    if (!sample(child, SAMPLE_READY) || !sample(child, SAMPLE_EXPANDED)) return 14;
+    for (int i = SAMPLE_RED; i <= SAMPLE_BLUE; i++)
+    {
+        if (!paint_gdi(child, &rect, colors[i], late && i == SAMPLE_RED)) return 16;
+        if (!sample(child, i)) return 17;
+    }
+    if (!(dc = GetDC(child)) || GetPixel(dc, 300, 100) != colors[SAMPLE_BLUE] || !ReleaseDC(child, dc)) return 18;
+    if (!sample(child, SAMPLE_READ)) return 19;
+    return 0;
 }
 
 static int render(HWND child, BOOL popup, BOOL late, BOOL move_child)
@@ -154,24 +249,39 @@ int main(int argc, char **argv)
     DWORD result;
     const char *mode = argc > 1 ? argv[1] : "resize";
     BOOL popup = strcmp(mode, "resize") != 0;
-    BOOL late = popup && strcmp(mode, "active") != 0;
+    BOOL stepped = !strcmp(mode, "gdi-mask-steps");
+    BOOL masked = stepped || !strcmp(mode, "gdi-mask");
+    BOOL stripes = masked || !strcmp(mode, "gdi-right") || !strcmp(mode, "gdi-bottom");
+    BOOL rgb = stripes || !strcmp(mode, "gdi") || !strcmp(mode, "rgb");
+    BOOL gdi = stripes || !strcmp(mode, "gdi") || !strcmp(mode, "gdi-late");
+    BOOL late = popup && !rgb && strcmp(mode, "active") != 0;
     SetProcessDPIAware();
-    if (argc == 3) return render((HWND)(UINT_PTR)strtoul(argv[2], NULL, 16), popup, late, !strcmp(mode, "move"));
+    if (argc == 3)
+    {
+        child = (HWND)(UINT_PTR)strtoul(argv[2], NULL, 16);
+        if (stripes) return render_stripes(child, !strcmp(mode, "gdi-bottom"), masked, stepped);
+        return gdi ? render_gdi(child, late) : render(child, popup, late, !strcmp(mode, "move"));
+    }
+    /* The stripe fixtures draw their own contents. Only the red variants declare a class brush. */
+    if (stripes && strcmp(mode, "gdi-right") && !(wc.hbrBackground = CreateSolidBrush(RGB(255, 0, 0)))) return 5;
     if (!RegisterClassA(&wc)) return 5;
     window = CreateWindowA(wc.lpszClassName, "Foreign GL", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
                            100, 100, 600, 440, NULL, NULL, NULL, NULL);
     if (popup && window)
         window = CreateWindowA(wc.lpszClassName, "Fixed popup", WS_POPUP | WS_CLIPCHILDREN,
-                               120, 120, 540, 400, window, NULL, NULL, NULL);
+                               120, 120, gdi ? 260 : 540, stripes ? 180 : 400,
+                               rgb ? NULL : window, NULL, NULL, NULL);
     /* A fixed ARGB popup is not mapped until its first real paint. */
     if (popup && window)
     {
+        if (masked && !round_body(window, 260, 180)) return 6;
         initial_paint = window;
         ShowWindow(window, late ? SW_SHOWNOACTIVATE : SW_SHOW);
         if (!RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW)) return 6;
         initial_paint = NULL;
     }
-    child = CreateWindowA(wc.lpszClassName, "", WS_CHILD | WS_VISIBLE, 10, 10, 320, 220, window, NULL, NULL, NULL);
+    child = CreateWindowA(wc.lpszClassName, "", WS_CHILD | WS_VISIBLE, stripes ? 0 : 10, stripes ? 0 : 10,
+                          stripes ? 540 : 320, stripes ? 400 : 220, window, NULL, NULL, NULL);
     if (!window || !child || (popup && !late && !(caption = create_title(window)))) return 6;
     GetModuleFileNameA(NULL, path, sizeof(path));
     snprintf(cmd, sizeof(cmd), "\"%s\" %s %lx", path, mode, (unsigned long)(UINT_PTR)child);

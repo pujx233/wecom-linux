@@ -1,75 +1,79 @@
 # 问题处理进度
 
-本页按使用场景整理用户反馈、问题原因和待确认的操作。可按 Issue 编号在[实机清单](../tests/REAL-CLIENT.md)中查找复现步骤。打包与回归情况见[验证记录](wine-validation.md)。
+[常见问题与处理办法](../UBUNTU.md#桌面常见问题) · [版本变化](../CHANGELOG.md) · [验证结果](wine-validation.md) · [实机复现步骤](../tests/REAL-CLIENT.md)
+
+## Ubuntu 安装与显示
+
+| 现象 | 处理进度 |
+| --- | --- |
+| [#38](https://github.com/pujx233/wecom-linux/issues/38) Ubuntu 20.04、22.04 无法安装或启动 | 旧包要求 `GLIBC_2.38`。降低依赖后，20.04、22.04、24.04 的 Xorg + Openbox 虚拟机均能[安装并扫码登录](wine-validation.md#ubuntu-登录态专项) |
+| Openbox 搜索面板全黑 | 未启用桌面合成时出现。开启合成后，无需重启企业微信，已打开的搜索面板就能显示结果 |
+| 微盘中文显示为方框 | 仅安装文泉驿微米黑时，聊天中文正常，微盘缺字。24.04 补装[中文字体](../UBUNTU.md#中文字体)并重启企业微信后恢复。20.04 还出现过空白窗口，原因未明 |
+| [#22](https://github.com/pujx233/wecom-linux/issues/22) 微盘闪烁、打不开 | Ubuntu 26.04.1 上多次打开、切换目录、最小化和恢复均正常。报告环境尚未复现，无法确定与 20.04 的空白窗口是否同因 |
 
 ## 窗口与多屏
 
-| 问题 | 已有证据或改动 | 待确认 |
-| --- | --- | --- |
-| [#3 界面缩放](https://github.com/pujx233/wecom-linux/issues/3) | 从两个旧版升级及同版启动通过。自动、临时指定与保留手工 DPI 的路径有单独用例。模拟 GNOME 物理布局且 X11 未提供 DPI 时，200% 主屏取 192 DPI | 双屏会议中缩放回切可将普通主窗放大到跨屏，见会议-3 |
-| [#5 拖动黑边、最大化闪黑](https://github.com/pujx233/wecom-linux/issues/5) | 修订版在 GNOME Wayland 下最大化文档和微盘时仍有[短暂局部黑条](wine-validation.md#六项失败)，未见整窗黑屏 | 定位最大化过渡时露出黑色的绘制区域，在 KDE 两屏分别设为 130% 和 200% 时复核 |
-| [#12 拖动时标题栏抖动](https://github.com/pujx233/wecom-linux/issues/12) | GNOME 46 X11、120 DPI 下，[修订前首次慢拖](wine-validation.md#120-dpi-标题栏专项)松手后按钮偏移 1 像素。修订版相同起点与大小下首轮及追加 27 轮均未见相对偏移，宽度 1350、1351 时各项按钮操作通过 | 首次偏移的触发条件和报告者的 Intel 显卡环境待复核。鼠标从关闭按钮横移到标题栏空白处时可能保留高亮，移入正文后恢复 |
-| [#15 切换工作区后最小化](https://github.com/pujx233/wecom-linux/issues/15) | 本机切换工作区并返回后可恢复，32 位和 64 位隔离组通过 | 报告者的工作区布局 |
-| [#16 还原后弹回最大化](https://github.com/pujx233/wecom-linux/issues/16) | 本机应用按钮和系统快捷键可还原。隔离副屏工作区等于整屏时，连续 56 个稳定样点未弹回 | 在报告者桌面复核 |
-| [#17 边角无法缩放](https://github.com/pujx233/wecom-linux/issues/17) | 修订版在 GNOME Wayland 200% 下将图片预览和文档窗分别[缩到下限三次](wine-validation.md#50138035-11-窗口尺寸修订)，均可继续操作。133.33% 下主窗和预览的四边四角共 16 次内侧命中，外侧均未误触 | 在报告者的桌面和缩放设置下复核角区命中 |
-| [#19 XFCE 缩放异常](https://github.com/pujx233/wecom-linux/issues/19) | XFCE 的 Xft/DPI 为 96，GDK 缩放为 1，自动启动为 96 DPI。临时指定 120 后生效，外框底部超出 1600×1000 桌面 | 复核不同工作区下超出底边的情况 |
-| [#20 GNOME Shell 退出](https://github.com/pujx233/wecom-linux/issues/20) | 已移除会触发 Mutter 指针约束断言的孤立角区 | 分别检查隔离会话的输入形状、指针约束和报告环境中的窗口操作 |
-| [#21 锁屏后任务栏出现重复窗口](https://github.com/pujx233/wecom-linux/issues/21) | 已纳入窗口生命周期检查，旧窗口无法唤回的原因仍未确定 | 在 KDE 锁屏恢复时跟踪新旧窗口和任务栏条目 |
-| [#22 微盘闪烁或打不开](https://github.com/pujx233/wecom-linux/issues/22) | 本机三次打开、进目录、返回和最小化恢复正常，未见持续黑区 | 偶发打不开仍需在报告者环境复现 |
-| [#25 XFCE 任务栏唤回失败](https://github.com/pujx233/wecom-linux/issues/25) | XFCE Panel 4.20.7 下普通和最大化主窗各 3 轮单击恢复成功，搜索输入读回一致 | 在报告者的面板配置核对 |
-| [#26 XFCE 前台窗口被遮挡](https://github.com/pujx233/wecom-linux/issues/26) | 隔离 XFCE 连续面板切换、调整大小后立即切换均通过，企微和对照程序可分别输入 | 复核报告环境的多窗口遮挡 |
-| [#27 资料卡闪烁](https://github.com/pujx233/wecom-linux/issues/27) | 本机及隔离 XFCE 均可移入成员卡，群图片各开关 3 次，未见持续闪烁 | 保留首次映射与持续重绘的区别，复核报告者环境 |
-| [#30 XFCE 托盘菜单位置](https://github.com/pujx233/wecom-linux/issues/30) | 修订版在 XFCE 4.20 X11 展开面板菜单后能记住图标位置。GNOME 50.1 Wayland 使用 XEmbed，换边和增减相邻图标后 5 次菜单均与图标对齐。Plasma Wayland 首次进聊天后两次右击未见菜单，稍后[原位复测正常](wine-validation.md#六项失败) | 追踪 Plasma 发出 `ContextMenu` 后首次未显示的原因，补测混合缩放。GNOME 仅提供 SNI 时，点击“更多操作…”仍没有位置 |
-| [#36 KDE 单击任务栏无法恢复](https://github.com/pujx233/wecom-linux/issues/36) | KWin 清除隐藏标记后，驱动用旧的最小化样式再次发出请求，导致恢复回执被忽略。开发包在隔离 Plasma Wayland 下交替使用标题栏和任务栏最小化，普通和最大化主窗共 [22 轮单击恢复](wine-validation.md#50138035-12-kde-任务栏恢复)成功 | 在报告者的 Manjaro KDE 环境复核 |
-| [#39 保存图片至微盘时弹窗发白](https://github.com/pujx233/wecom-linux/issues/39) | RGB 图像写入 ARGB 窗口时透明度被清零。跨进程呈现还需在激活和重挂后同步标题栏 | 在 Debian sid XFCE X11 复核聊天图片的微盘保存窗口 |
-| [#40 主窗口上圆角发黑](https://github.com/pujx233/wecom-linux/issues/40) | 标题栏合成时需保留原始遮罩，并按当前正文裁剪。切换正文、解除挂接和还原窗口都要重新计算 | 在报告者的 XFCE 环境核对两个上圆角及标题栏按钮 |
+### 缩放和绘制
 
-窗口状态、层级与绘制的技术依据见[共享外框设计](window-management-refactor.md)。GNOME Wayland 下的结果只覆盖相应的 XWayland 路径，GNOME 原生 X11、KDE 和 XFCE 的报告需分别核对。
+| 反馈 | 处理进度 |
+| --- | --- |
+| [#3](https://github.com/pujx233/wecom-linux/issues/3) 缩放异常 | GNOME 双屏下按 200% 启动时使用 192 DPI。会议中切换分辨率或缩放后，窗口仍可能[移位](wine-validation.md#实机结果) |
+| [#5](https://github.com/pujx233/wecom-linux/issues/5) 拖动时有黑边、最大化闪黑 | KDE 混合缩放双屏下，文档最大化后顶栏持续发黑的问题已修复。铺满前仍可能短暂露出桌面。[拖动时窗口四周出现黑边](https://github.com/pujx233/wecom-linux/issues/5#issuecomment-7759492941)是另一个现象，仍待复核 |
+| [#12](https://github.com/pujx233/wecom-linux/issues/12#issuecomment-7899212514) 拖动标题栏时抖动 | 调整标题栏与正文的相对位置后，GNOME 46 X11 下松手时未再回跳，报告者也已确认改善 |
+| [#17](https://github.com/pujx233/wecom-linux/issues/17) 窗口四角无法缩放 | GNOME Wayland 下以 133.33% 和 200% 缩放测试，主窗口四边和四角均能调整大小 |
+| [#19](https://github.com/pujx233/wecom-linux/issues/19) XFCE 缩放异常 | 自动模式可读取 Xft 的 96 或 120 DPI。手动指定 144 DPI 时，主窗口可能超出 1600×1000 的工作区 |
+| [#39](https://github.com/pujx233/wecom-linux/issues/39) 保存图片至微盘时弹窗发白 | 修正图像写入时的透明度。隔离 XFCE 下能看清目录、图标和按钮，取消后可回到聊天 |
+| [#40](https://github.com/pujx233/wecom-linux/issues/40) 主窗口上方圆角发黑 | 标题栏按当前正文轮廓裁剪。隔离 XFCE 下，最大化还原及最小化恢复后，圆角外均显示桌面背景 |
+
+[#39](https://github.com/pujx233/wecom-linux/issues/39) 和 [#40](https://github.com/pujx233/wecom-linux/issues/40) 的报告环境均为 Debian sid、XFCE X11，仍需在该环境复核。绘制与点击区域的关系见[共享外框设计](window-management-refactor.md)。
+
+### 任务栏、托盘与焦点
+
+| 反馈 | 处理进度 |
+| --- | --- |
+| [#15](https://github.com/pujx233/wecom-linux/issues/15) 切换工作区后最小化、[#16](https://github.com/pujx233/wecom-linux/issues/16#issuecomment-7692805793) 还原后弹回最大化 | 已区分工作区隐藏和主动最小化。GNOME 下切回原工作区后窗口可用，报告者确认还原后不再弹回 |
+| [#20](https://github.com/pujx233/wecom-linux/issues/20) 切换企业时 GNOME Shell 退出 | 已移除触发 Mutter 指针约束断言的孤立输入区域。缺少第二个企业账号，本轮未复测切换企业 |
+| [#21](https://github.com/pujx233/wecom-linux/issues/21#issuecomment-7796700742) 解锁后出现两个任务栏窗口 | 报告者反馈已无法复现。GNOME 实体双屏解锁后原窗口正常，KDE 实际锁屏仍未复测 |
+| [#25](https://github.com/pujx233/wecom-linux/issues/25) XFCE 单击任务栏无法恢复 | 普通窗口和最大化窗口均能单击恢复。从面板移到搜索框后立即点击有时无响应，未最小化也能复现 |
+| [#26](https://github.com/pujx233/wecom-linux/issues/26#issuecomment-7883501046) XFCE 主窗口遮挡邮件或微盘 | 切换后焦点和窗口顺序一致，报告者反馈未再遇到遮挡 |
+| [#27](https://github.com/pujx233/wecom-linux/issues/27#issuecomment-7664567350) 资料卡和群图片闪烁 | 本机和隔离 XFCE 下未见持续闪烁。报告者近期也未复现，触发条件未确定 |
+| [#30](https://github.com/pujx233/wecom-linux/issues/30#issuecomment-7883482772) XFCE 托盘菜单出现在主窗口中央 | 选择“更多操作…”后，菜单在托盘图标旁打开。报告者已确认。其他面板的差异见[托盘菜单](../UBUNTU.md#托盘菜单) |
+| [#34](https://github.com/pujx233/wecom-linux/issues/34)、[#36](https://github.com/pujx233/wecom-linux/issues/36#issuecomment-7887178085) KDE 最小化后单击任务栏无法恢复 | Manjaro KDE Wayland 的报告者确认 `5.0.13.8035-12` 可恢复。Ubuntu 26.04 KDE X11 的反馈仍需单独复核 |
 
 ## 文件与剪贴板
 
-- [#37 双击 DOCX 无响应](https://github.com/pujx233/wecom-linux/issues/37)。旧版缺少 Office 文件关联，打开请求在进入桌面前失败。私有 Wine 为 DOCX、XLSX、PPTX 补充[默认打开方式](design-notes.md#附件打开方式)，保留用户已设置的关联。
-- [#32 聊天附件无法粘贴](https://github.com/pujx233/wecom-linux/issues/32)。旧版提供的 URI 列表在 Dolphin 可用，Thunar 提示剪贴板为空。补充复制格式后，两者都能粘贴英文名和含空格的中文名附件，落盘内容与原件一致。
-- [#33 另存为的文档目录](https://github.com/pujx233/wecom-linux/issues/33)。旧版的“文档”打开 Wine 用户目录。实测文档、桌面、下载、图片都能保存到指定的 XDG 目录，原账号目录 `Documents/WXWork` 保持不变。
+- [#37](https://github.com/pujx233/wecom-linux/issues/37) **双击 DOCX 无响应**。已为 DOCX、XLSX、PPTX 补充[默认打开方式](design-notes.md#附件打开方式)，保留用户已有设置。实机双击聊天附件时，WPS 能打开 DOCX，Papers 能打开 PDF。
+- [#32](https://github.com/pujx233/wecom-linux/issues/32) **复制附件后无法粘贴**。补充文件剪贴板格式后，Thunar 和 Dolphin 均可粘贴带中文和空格的文件，内容与原件一致。
+- [#33](https://github.com/pujx233/wecom-linux/issues/33) **另存为打开了 Wine 目录**。文档、桌面、下载和图片使用当前 Linux 用户的 XDG 目录，账号数据仍留在原目录。
+- [#7](https://github.com/pujx233/wecom-linux/issues/7) **niri 图片预览**。早期问题与阴影拦截点击有关。当前在 niri 26.04 上，从图片直接移到关闭按钮时仍可能无法关闭或选字。绕经主窗口再移回后正常，尚未确定两次问题是否同因。
+
+## 中文输入
+
+[#35](https://github.com/pujx233/wecom-linux/issues/35) **鼠标移出企业微信后无法输入中文**。报告环境为 Arch Linux、niri Wayland 和 fcitx5-rime。[隔离实验](https://github.com/pujx233/wecom-linux/issues/35#issuecomment-7886536939)中，键盘焦点在外框、输入法上下文绑定在正文时，按键可能绕过输入法。GNOME Wayland 搭配 IBus 和 Rime 未复现，仍需在原环境确认。
 
 ## 消息提醒与邮件
 
-| 问题 | 已有证据或改动 | 待确认 |
-| --- | --- | --- |
-| [#13 托盘图标变黑](https://github.com/pujx233/wecom-linux/issues/13) | 闪烁时用透明像素显示空帧。32 位和 64 位探针在 Plasma 6.6.7 面板上均验证了纯黑图标、透明空帧和恢复后的彩色图标 | 在 KDE 上接收真实新消息，观察闪烁和已读后的图标 |
-| [#14 收不到系统通知](https://github.com/pujx233/wecom-linux/issues/14) | 通知接口可以单独调用。普通来信时仍未观察到应用发出 `NIF_INFO`，问题未解决 | 找到真实消息触发的通知路径 |
-| [#24 XFCE 任务栏无提醒](https://github.com/pujx233/wecom-linux/issues/24) | Xfce Panel 4.20.7 在 Adwaita 下可以看到闪烁。Yaru 下能读到提醒标志，按钮画面未变化 | 核对报告者的主题、面板配置及真实来信时的请求 |
-| [#28 GNOME 任务栏无提醒](https://github.com/pujx233/wecom-linux/issues/28) | 后台窗口完全可见时，GNOME 可能忽略 EWMH 提醒。现同时设置 ICCCM 紧急标志。另在 Openbox 隔离环境观察到激活后紧急标志偶发残留，已发布的 `-10` 和 `-11` 候选包均能复现，见[验证记录](wine-validation.md) | 在可见、被遮挡和最小化三种状态下，分别记录来信请求及扩展显示效果。另查激活后紧急标志残留的触发时序 |
-| [#29 添加附件后关闭邮件卡住](https://github.com/pujx233/wecom-linux/issues/29) | 本机添加中文附件后关窗保存，草稿正文、格式和附件哈希匹配。点击关闭和 Alt+F4 放弃均可返回主窗输入 | 继续跟踪隔离消息等待用例的首次超时 |
+系统通知、任务栏提醒和托盘闪烁走不同的接口。本轮缺少可核对的真实来信，以下面板和接口结果只覆盖对应环节。
 
-## 稳定性与资源占用
-
-### [#4 AMD 显卡故障](https://github.com/pujx233/wecom-linux/issues/4)
-
-Debian 13、KWin 环境中，RX 6600 和 680M 都有报告。Mesa `25.0.7-2+deb13u1` 的调试符号将提交栈定位到 `amdgpu_cs.cpp` 第 1995 行。
-该分支处理 GPU 重置后的提交取消，随后 XWayland 退出。首次 GPU 页错误早于重置，尚未找到触发它的绘制序列。
-
-### [#18 空闲时 CPU 与内存占用](https://github.com/pujx233/wecom-linux/issues/18)
-
-已处理小窗口重复配置、蓝牙设备记录和映射查找等问题，保留只读映像共享。长时间空闲时 CPU 占用仍需排查。
-图片预览和文档窗缩到下限时，`-10` 和修订前的 `-11` 都能在[隔离探针](wine-validation.md#窗口缩到下限后卡住)中触发重复调整。修订版区分应用的尺寸修正与普通刷新，桌面控制拖动时不回写外框，详见[位置请求与状态更新](window-management-refactor.md#位置请求与状态更新)。本机登录态各实测三次，未再出现持续满核，首次内拖期间 CPU 中位数分别为 10.64% 和 11.65%。
-[资源采样](../tests/REAL-CLIENT.md#资源采样与截图判定)分别记录登录、隐藏、打开业务窗口和关闭后的 CPU、PSS 与唤醒趋势。多个进程共享内存时，直接相加 RSS 会重复计算共享页。
+| 反馈 | 处理进度 |
+| --- | --- |
+| [#13](https://github.com/pujx233/wecom-linux/issues/13#issuecomment-7692792407) 托盘图标闪烁时变黑 | 闪烁时用透明空帧代替黑块。Plasma 面板探针可恢复彩色图标，GNOME 用户也反馈显示正常 |
+| [#14](https://github.com/pujx233/wecom-linux/issues/14) KDE 收不到系统通知 | 通知接口可单独调用，但普通来信时仍未观察到企业微信发出 `NIF_INFO`，横幅缺失问题未解决 |
+| [#24](https://github.com/pujx233/wecom-linux/issues/24) XFCE 任务栏无提醒 | 同一面板使用 Adwaita 时可见闪烁，使用 Yaru 时能读到提醒标志，按钮外观没有变化 |
+| [#28](https://github.com/pujx233/wecom-linux/issues/28) GNOME 任务栏无提醒 | 后台窗口完全可见时，桌面可能忽略原提醒请求。已补充 ICCCM 紧急标志，仍需核对真实来信和已读后标记清除的情况 |
+| [#29](https://github.com/pujx233/wecom-linux/issues/29) 添加附件后关闭邮件卡死 | 实机可保存并重开草稿，正文格式和附件保留。点击关闭或按 Alt+F4 放弃后均可返回主窗口输入 |
 
 ## Wayland 截图与会议共享
 
-[#23 Wayland 截图和会议共享黑屏](https://github.com/pujx233/wecom-linux/issues/23) 涉及截图、会议预览和实际共享。以下是排查时的观察结果，各场景需分别确认。
+[#23](https://github.com/pujx233/wecom-linux/issues/23) 中的[反馈和示例](https://github.com/user-attachments/files/35900945/-.-20261205.tar.gz)提供了通过 PipeWire 取帧的思路。截图文件、共享选择器的本地预览和接收端画面需要分别确认。选屏方法见[会议共享](../UBUNTU.md#会议共享)，实现见[Wayland 取帧路径](design-notes.md#wayland-取帧路径)。
 
-| 场景 | 已观察到的结果 | 待确认 |
-| --- | --- | --- |
-| 企业微信截图 | 隔离 GNOME Wayland 下，单屏和双屏两侧分别用企微剪刀保存 PNG，位置、色块及标记校验通过。取消或超时会出现黑色选区，可右键退出。副屏选区靠左时工具栏左端可跨屏 | KDE Wayland 选屏与取消授权后的界面 |
-| 双屏取帧 | 在隔离 GNOME Wayland 桌面中，32 位程序经 `GetDC(NULL)`、`BitBlt` 读取两屏。请求区域完全落在未授权屏幕时，旧实现会把全黑图当作成功结果。现在该请求失败，整桌面请求只填充已授权部分，重新授权后动态色块恢复 | 授权后同一屏仍然黑屏的反馈、KWin 下的企微选区及接收端画面 |
-| 会议选择器 | 同一会话切到未授权屏幕出现黑预览。分别授权后，混合缩放两屏预览和选区各自正确 | 在选择器内切屏时重新申请授权，另查原生 GTK 窗口枚举 |
-| 会议共享 | 在单人会议中分别验证动态窗口、纯测试桌面及停止操作，独立接收端停在登录页 | 接收端是否连续刷新，停止后是否中断 |
-| 授权与释放 | 取消、撤销、正常停止后系统会话与视频流均已释放，可重新授权。GNOME 撤销后 10 秒企微仍提示共享中 | 门户缺少独立拒绝入口，需复核撤销后的状态同步 |
-| 普通通话 | 与屏幕共享分开验收 | 语音、视频、挂断和再次呼叫 |
+| 场景 | 处理进度 |
+| --- | --- |
+| 截图 | GNOME Wayland 单屏和双屏均能保存图片。取消选屏后遮罩消失，副屏工具栏不再跨屏。KDE 下仍需复测 |
+| 共享预览 | 只授权主屏后，在选择器中切到副屏不会再次请求授权，预览全黑。重新选屏并授权两屏后均可预览，部分原生窗口可能不在列表中 |
+| 共享和停止 | GNOME 中文界面中，单人会议可以开始共享、从系统停止整屏共享并重新授权。尚无独立接收端确认画面刷新和停止时机 |
 
-[报告者附件](https://github.com/user-attachments/files/35900945/-.-20261205.tar.gz)提供了通过 PipeWire 获取授权画面的思路。Wine 通过整屏读取入口接入[系统选屏](design-notes.md#wayland-取帧路径)。
-此前 Mutter 把选区窗口限制在副屏，导致主屏图像从副屏原点开始显示。启动器将选区和工具栏声明为覆盖窗口后，两者使用同一套虚拟桌面坐标。
+## 稳定性与资源占用
 
-会议选择器先用 `PrintWindow` 获取位图，再尝试注册 DWM 缩略图。Wine 的 `DwmRegisterThumbnail` 返回 `E_NOTIMPL`。
-仅对 `wwmapp.exe` 关闭合成能力声明后，选择器可以显示 Win32 窗口位图。实际共享还涉及 DXGI，需在接收端独立验证。
+- [#4](https://github.com/pujx233/wecom-linux/issues/4) **AMD 显卡故障**。Debian 13、KWin 下的 RX 6600 和 680M 均有报告。日志中的 GPU 页错误早于重置，随后 XWayland 退出。Mesa 中的提交取消发生在重置后，触发首次页错误的绘制操作尚未确定。
+- [#18](https://github.com/pujx233/wecom-linux/issues/18) **空闲时 CPU 和内存占用偏高**。图片预览和文档缩到最小时重复调整尺寸导致的满核问题已修复。长时间空闲时 CPU 仍有活动。XFCE 下关闭邮件和微盘后，进程组 PSS 比登录时高 385 MiB，详见[资源占用](wine-validation.md#资源占用)。

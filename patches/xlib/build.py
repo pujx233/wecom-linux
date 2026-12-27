@@ -8,8 +8,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 import urllib.request
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -32,8 +32,7 @@ def main():
             raise ValueError(f'Ubuntu source SHA256 mismatch: {archive}')
     source = output / 'source'
     source.mkdir()
-    with tarfile.open(archives / 'libx11_1.8.13.orig.tar.gz') as archive:
-        archive.extractall(source, filter='data')
+    subprocess.run(['tar', '-xf', archives / 'libx11_1.8.13.orig.tar.gz', '-C', source], check=True)
     source = source / 'libX11-1.8.13'
     with gzip.open(archives / 'libx11_1.8.13-1ubuntu0.1.diff.gz', 'rb') as diff:
         subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-d', source], input=diff.read(), check=True)
@@ -47,8 +46,10 @@ def main():
                     '-i', root / 'pending-callbacks.patch'], check=True)
     build = output / 'build'
     build.mkdir()
-    subprocess.run([source / 'configure', '--prefix=/usr', '--disable-static', '--disable-specs',
-                    '--disable-docs', '--disable-devel-docs', '--enable-ipv6'], cwd=build, check=True)
+    # Absolute filenames and debug directories would also change the linker build ID after stripping.
+    configure = os.path.relpath(source / 'configure', build)
+    subprocess.run([configure, '--prefix=/usr', '--disable-static', '--disable-specs',
+                    '--disable-docs', '--disable-devel-docs', '--enable-ipv6', 'CFLAGS=-O2 -g0'], cwd=build, check=True)
     subprocess.run(['make', '-j', os.environ.get('WECOM_BUILD_JOBS', '4')], cwd=build, check=True)
     library = output / 'libX11.so.6'
     shutil.copy2(build / 'src/.libs/libX11.so.6.4.0', library)

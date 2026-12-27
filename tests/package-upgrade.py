@@ -6,11 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import subprocess
 import sys
 import time
+
+from ui_environment import build_probe, login_windows
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--files', required=True, type=Path, help='Prepared package files directory')
@@ -39,6 +40,20 @@ def digest(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
+def registry_value(env, key, name, kind):
+    query = subprocess.run([files / 'wine/bin/wine', 'reg', 'query', key, '/v', name, '/reg:32'],
+                           env=env, capture_output=True, timeout=15)
+    if query.returncode == 1:
+        return None
+    query.check_returncode()
+    # A named query prints the key path followed by one name/type/data row.
+    rows = query.stdout.strip(b'\r\n').splitlines()
+    assert len(rows) == 2, (key, name, query.stdout)
+    fields = rows[1].split(None, 2)
+    assert len(fields) == 3 and fields[:2] == [name.encode(), kind.encode()], (key, name, query.stdout)
+    return int(fields[2], 0) if kind == 'REG_DWORD' else fields[2].decode()
+
+
 def applications(prefix):
     apps = []
     for entry in Path('/proc').iterdir():
@@ -60,40 +75,39 @@ def wait_for_client(phase, process, env, payload):
     prefix = Path(env['WINEPREFIX'])
     driver = (payload / 'wine/lib/wine/x86_64-unix/winex11.so').resolve(strict=True)
     deadline = time.monotonic() + 60
-    # xprop reports the initial list, then changes. Wine sets _NET_WM_PID before mapping,
-    # whereas a window's title may arrive after the WM has already announced it.
-    watch = ['xprop', '-spy', '-root', '_NET_CLIENT_LIST', '_NET_ACTIVE_WINDOW']
-    with subprocess.Popen(watch, env=env, stdout=subprocess.PIPE, bufsize=0) as watcher:
-        try:
-            while time.monotonic() < deadline:
-                assert process.poll() in (None, 0), (phase, process.returncode)
-                if not select.select([watcher.stdout], [], [], 0.5)[0]:
-                    continue
-                change = watcher.stdout.readline()
-                assert change, (phase, 'X11 client monitor stopped')
-                clients = {entry.name: entry for entry in applications(prefix)}
-                if not clients:
-                    continue
-                for xid in re.findall(rb'0x[0-9a-f]+', change):
-                    # A transient setup window may have disappeared since the notification.
-                    props = subprocess.run(['xprop', '-id', xid, '_NET_WM_PID'], env=env,
-                                           capture_output=True, text=True, timeout=3)
-                    owner = clients.get(props.stdout.partition('=')[2].strip())
-                    if owner is None:
-                        continue
-                    info = subprocess.run(['xwininfo', '-id', xid], env=env, capture_output=True, text=True, timeout=3)
-                    if 'Map State: IsViewable' not in info.stdout:
-                        continue
-                    try:
-                        mappings = (owner / 'maps').read_text()
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    if str(prefix / app) in mappings and str(driver) in mappings and '/user32.dll\n' in mappings:
-                        print(phase, 'mapped WXWork.exe window', xid.decode(), 'pid', owner.name, flush=True)
-                        return owner, mappings
-            raise TimeoutError(f'{phase}: no managed WeCom window with the expected Wine modules')
-        finally:
-            watcher.terminate()
+    windows = []
+    while time.monotonic() < deadline:
+        assert process.poll() in (None, 0), (phase, process.returncode)
+        # Do not start another Wine process during prefix setup.
+        clients = {entry.name: entry for entry in applications(prefix)}
+        logins = login_windows(payload, ui_probe, env) if clients else []
+        if logins:
+            listed = subprocess.check_output(['xprop', '-root', '_NET_CLIENT_LIST'], env=env, text=True, timeout=3)
+            windows = re.findall(r'0x[0-9a-f]+', listed)
+        for window in logins:
+            # The shadow can share the managed frame. Check the login body itself for visibility.
+            frame = hex(window['frame'] or window['body'])
+            if frame not in windows:
+                continue
+            props = subprocess.run(['xprop', '-id', frame, '_NET_WM_PID'], env=env,
+                                   capture_output=True, text=True, timeout=3)
+            owner = clients.get(props.stdout.partition('=')[2].strip())
+            if owner is None:
+                continue
+            body = hex(window['body'])
+            info = subprocess.run(['xwininfo', '-id', body], env=env, capture_output=True, text=True, timeout=3)
+            if 'Map State: IsViewable' not in info.stdout:
+                continue
+            try:
+                mappings = (owner / 'maps').read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if str(prefix / app) in mappings and str(driver) in mappings and '/user32.dll\n' in mappings:
+                print(phase, 'WeChatLogin', body, 'frame', frame, 'pid', owner.name, flush=True)
+                return owner, mappings
+        time.sleep(.5)
+    pids = [entry.name for entry in applications(prefix)]
+    raise TimeoutError(f'{phase}: no visible WeChatLogin with the expected Wine modules, {pids=}, {windows=}')
 
 
 version, revision = (files / 'application-version').read_text().split()
@@ -101,6 +115,7 @@ app = Path('drive_c/Program Files (x86)/WXWork/WXWork.exe')
 expected = digest(files / 'template' / app)
 original = {name: digest(files / 'template' / name) for name in ('user.reg', 'system.reg', str(app))}
 report = {'application_version': version, 'account_used': False, 'main_desktop_used': False, 'phases': []}
+ui_probe = build_probe(qa)
 licensing_probes = {}
 for bits, compiler in (('32', 'i686-w64-mingw32-gcc'), ('64', 'x86_64-w64-mingw32-gcc')):
     probe = qa / ('slwga-' + bits + '.exe')
@@ -161,10 +176,8 @@ with desktop(qa, '3200x2000', boot_wine=False) as desktop_env:
                 assert all(digest(Path(path)) == runtime_modules['drive_c/windows/syswow64/' + name]
                            for path in paths)
                 loaded_pe[name] = sorted(paths)
-            query = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
-                                             r'HKCU\Software\Tencent\WXWork', '/v', 'Version', '/reg:32'],
-                                            env=env, text=True, timeout=15)
-            assert version in query
+            registry_version = registry_value(env, r'HKCU\Software\Tencent\WXWork', 'Version', 'REG_SZ')
+            assert registry_version == version, (phase, registry_version, version)
             # wineboot installs missing handlers, including on upgrade, without replacing a chosen application.
             expected_classes = dict.fromkeys(('docx', 'xlsx', 'pptx'), 'Wine.OfficeDocument')
             expected_classes['pdf'] = 'pdffile'
@@ -182,20 +195,14 @@ with desktop(qa, '3200x2000', boot_wine=False) as desktop_env:
                                     '/v', 'DuiLibIMEContext'], env=env, capture_output=True, timeout=15)
             assert query.returncode == 1, (phase, query.stdout, query.stderr)
             image_options = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+            registry_dpi = {}
             for image, name, value in [('WeMail.exe', 'dpiAwareness', 1),
                                        ('FlutterPlugins.exe', 'dpiAwareness', 1),
-                                       ('wwmapp.exe', 'wineInitialThreadDpiAwareness', 3)]:
-                query = subprocess.check_output([str(files / 'wine/bin/wine'), 'reg', 'query',
-                                                image_options + '\\' + image, '/v', name, '/reg:32'],
-                                               env=env, text=True, timeout=15)
-                assert f'0x{value:x}' in query, (phase, image, name, query)
-            query = subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'query',
-                                    image_options + r'\wwmapp.exe', '/v', 'dpiAwareness', '/reg:32'],
-                                   env=env, capture_output=True, timeout=15)
-            if expected_meeting_dpi is None:
-                assert query.returncode == 1, (phase, query.stdout, query.stderr)
-            else:
-                assert query.returncode == 0 and f'0x{expected_meeting_dpi:x}'.encode('ascii') in query.stdout, (phase, query.stdout, query.stderr)
+                                       ('wwmapp.exe', 'wineInitialThreadDpiAwareness', 3),
+                                       ('wwmapp.exe', 'dpiAwareness', expected_meeting_dpi)]:
+                actual = registry_value(env, image_options + '\\' + image, name, 'REG_DWORD')
+                assert actual == value, (phase, image, name, actual, value)
+                registry_dpi[image + '\\' + name] = actual
             licensing = {}
             for bits, probe in licensing_probes.items():
                 result = subprocess.run([str(files / 'wine/bin/wine'), str(probe)], env=env,
@@ -208,7 +215,8 @@ with desktop(qa, '3200x2000', boot_wine=False) as desktop_env:
                 capture(qa / (phase + '.png'))
             report['phases'].append({'phase': phase, 'new_executable_loaded': True,
                                      'prefix_adapter_copy_removed': True,
-                                     'registry_version': version, 'licensing': licensing, 'associations': associations,
+                                     'registry_version': registry_version, 'registry_dpi': registry_dpi,
+                                     'licensing': licensing, 'associations': associations,
                                      'prefix_pe_sha256': runtime_modules,
                                      'loaded_pe': loaded_pe,
                                      'screenshot': str(qa / (phase + '.png'))})
@@ -237,7 +245,7 @@ with desktop(qa, '3200x2000', boot_wine=False) as desktop_env:
     prefix.parent.mkdir(parents=True)
     subprocess.run(['cp', '-a', '--reflink=auto', '--no-preserve=links', str(old_template), str(prefix)],
                    check=True)
-    subprocess.run(['python3', str(files / 'relocate-prefix.py'), str(prefix), os.environ['USER']], check=True)
+    subprocess.run(['python3', str(old_files / 'relocate-prefix.py'), str(prefix), os.environ['USER']], check=True)
     marker = prefix / '.wecom-application'
     old_revision = marker.read_text() if marker.exists() else None
     assert old_revision is None or old_revision.strip() != revision

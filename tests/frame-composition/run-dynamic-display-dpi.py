@@ -157,13 +157,19 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
         window_dpi = dpi if per_monitor else 192
         client_size = size if per_monitor else [440, 340]
         margin = 16 * dpi // 192 if args.external_caption else 0
+
+        def frame_matches(row):
+            # The body's resize margins belong to the frame. An attached popup can extend past it.
+            x, y = row['drawable'][:2]
+            bx, by = (value + value % 2 for value in row['border'])
+            if not bx or not by or row['outer'] != [x - bx, y - by, size[0] + 2 * bx, size[1] + 2 * by]:
+                return False
+            return row['owned'] is None or row['owned'] == [
+                x - margin, y - margin, size[0] + 2 * margin, 26 * dpi // 192 + margin]
+
         row = wait_for(app, lambda row: row['monitor_dpi'] == dpi and row['drawable'][2:] == size
-                       and row['outer'][2:] == [size[0] + 2 * margin, size[1] + margin]
-                       and (row['owned'] is None or
-                            row['owned'][2:] == [size[0] + 2 * margin, 26 * dpi // 192 + margin])
-                       and row['drawable'][:2] == [point + margin for point in row['outer'][:2]]
+                       and frame_matches(row)
                        and row['position'] == [round(point * window_dpi / dpi) for point in row['drawable'][:2]]
-                       and (row['owned'] is None or row['owned'][:2] == row['outer'][:2])
                        and row['window_dpi'] == window_dpi
                        and row['client'] == client_size and row['initial_dpi_changes'] == changes,
                        'native geometry did not settle')
@@ -193,13 +199,6 @@ with desktop(qa, '1920x1080', second_monitor='3840x2160', boot_wine=False) as en
                     assert client_size == [round(value * dpi / old_dpi) for value in before], row
             # Re-publish the same numeric value after its first notification was consumed.
             publish_dpi(dpi / 96, '  \t')
-        if args.external_caption:
-            assert row['drawable'][0] - row['outer'][0] == margin > 0, row
-            assert row['drawable'][1] - row['outer'][1] == margin, row
-        else:
-            assert row['outer'] == row['drawable'], row
-            if row['owned']:
-                assert row['owned'][:2] == row['drawable'][:2], row
         with recording(qa, env, tag, interactive=True, monitor=monitor) as capture:
             def pointer(point):
                 deadline = time.monotonic() + 5

@@ -1,14 +1,23 @@
 # 企业微信 Linux 适配版
 
-在 Linux 上使用企业微信 **5.0.13.8035**。本项目是非官方适配版，内置 Wine 12.0-rc2，支持 X11 和 Wayland（通过 XWayland），无需另装 Wine。
+企业微信 **5.0.13.8035** 的非官方 Linux 适配版，内置独立的 Wine 运行环境。支持 X11 和 Wayland（通过 XWayland），无需另装 Wine。
 
-**5.0.13.8035-13 开发版**　修复双击 DOCX 附件无响应、保存图片至微盘时弹窗发白、主窗口上方圆角发黑的问题。[查看完整变更](CHANGELOG.md)
+**[下载安装包](https://github.com/pujx233/wecom-linux/releases)** · [更新日志](CHANGELOG.md) · [使用说明](UBUNTU.md) · [问题反馈](https://github.com/pujx233/wecom-linux/issues)
+
+## 主要功能
+
+- 支持聊天、邮件、微盘、在线文档和会议。
+- 在聊天、搜索和邮件正文中使用系统中文输入法。
+- 用系统文件选择器添加和另存附件，在文件管理器中定位文件，跨应用复制图片和文件。
+- 双击聊天中的 DOCX、XLSX、PPTX 附件，用系统默认应用打开。
+- 启动时自动读取桌面缩放，支持多显示器、任务栏和[系统托盘](UBUNTU.md#托盘菜单)。
+- 在 Wayland 下通过系统对话框选择显示器，[截图](UBUNTU.md#wayland-截图)或[发起屏幕共享](UBUNTU.md#会议共享)。
 
 ## 下载安装
 
-适用于使用 DEB 包的 amd64（x86-64）系统，要求 glibc 2.38 或更高版本。Wayland 会话还需安装 XWayland。
+提供 amd64（x86-64）架构的 DEB 安装包。已在 Ubuntu 20.04、22.04、24.04 和 26.04 上验证中文输入、附件另存和图片预览。[查看测试环境](docs/wine-validation.md)
 
-正式发布后，从[发布页](https://github.com/pujx233/wecom-linux/releases)下载 `com.qq.wecom.spark_5.0.13.8035-13_amd64.deb` 和 `SHA256SUMS`，放在同一目录。升级时请先完全退出企业微信。
+从[发布页](https://github.com/pujx233/wecom-linux/releases)下载 `com.qq.wecom.spark_5.0.13.8035-13_amd64.deb` 和 `SHA256SUMS`，放在同一目录。升级前请先在企业微信托盘菜单中选择“退出”，原有账号和聊天记录会保留。
 
 在下载目录打开终端，校验通过后安装。
 
@@ -17,37 +26,27 @@ sha256sum --ignore-missing -c SHA256SUMS &&
   sudo apt install ./com.qq.wecom.spark_5.0.13.8035-13_amd64.deb
 ```
 
-安装后从应用菜单打开“企业微信”。升级会保留账号和聊天数据。默认用户目录为 `~/.local/share/wecom/prefix`，日志位置和配置方法见[使用说明](UBUNTU.md#运行配置与用户目录)。
+安装后从应用菜单打开“企业微信”。如需[调整显示缩放](UBUNTU.md#显示缩放)或[查看启动日志](UBUNTU.md#运行配置与用户目录)，请参阅使用说明。
 
-## 主要功能
+## 已知问题
 
-- **聊天与邮件**　使用系统中文输入法。在聊天框中更换字体会保留未选定的拼音，切到搜索框时会取消这次输入。
-- **文件与剪贴板**　用系统文件对话框选择附件，在文件管理器中定位文件，在企业微信和其他应用之间复制文件或图片。
-- **窗口与缩放**　拖动窗口边角调整大小，在主窗口、邮件、微盘和图片预览之间切换。启动时自动读取桌面缩放，也可[手动设置 DPI](UBUNTU.md#显示缩放)。
-- **托盘**　在 KDE Plasma 或支持传统托盘图标的 GNOME Wayland 面板上，右键点击图标即可打开企微菜单。使用 GNOME AppIndicators 时，可以在运行中切换传统托盘支持。XFCE 用户在面板菜单中选择“更多操作…”。
-- **截图**　在 Wayland 下点击截图工具，先在系统对话框中选择显示器，再回到企业微信框选并保存。[查看截图依赖和操作步骤](UBUNTU.md#wayland-截图)
-- **会议**　从主屏或副屏发起会议。会议窗口首次在发起屏幕上打开，隐藏后再打开时保留上次位置。
+- 多屏环境下更改分辨率或缩放，主窗口和会议窗口可能移位。文档和微盘最大化时偶尔会短暂闪黑。
+- Wayland 会议共享切到未授权的屏幕时，预览会变黑。请重新发起共享并授权目标屏幕。
+- 部分桌面没有新消息横幅或任务栏提醒。
+- XFCE 下从面板移到搜索框后立即点击，偶尔没有反应。niri 下图片预览的关闭按钮可能失效，可按 Esc 关闭。
+- 微盘中文显示为方框时，可尝试[补装中文字体](UBUNTU.md#中文字体)。Ubuntu 20.04 下还可能出现微盘空白、无法关闭的问题。
+- 长时间空闲时的 CPU 占用和部分 AMD 显卡上的图形故障仍在排查。
 
-## 已知限制
+[常见问题与处理办法](UBUNTU.md#桌面常见问题) · [问题处理进度](docs/issue-review.md)
 
-- 文档和微盘窗口最大化时，局部可能短暂出现黑条。KDE Plasma 下首次进入聊天后，右击托盘图标偶尔没有反应，稍后重试可打开菜单。
-- 取消 Wayland 系统选屏后可能留下黑色选区，右击可退出。在副屏左边缘截图时，工具栏可能跨到主屏。
-- 如果 GNOME 面板关闭了传统托盘支持，或启动时无法读取屏幕缩放，仍需点击“更多操作…”。此时面板不提供图标位置，菜单会在主窗口中间或工作区上方打开。
-- 展开文件类型列表后连按两次 Esc 取消，键盘焦点可能转到其他应用。
-- 会议中更改分辨率或缩放，窗口可能移位或放大。双屏间拖动窗口时，输入法候选框偶尔会留在原屏。
-- 会议共享时直接切到未授权的屏幕，预览可能变黑。请退出选择器，重新发起共享并授权目标屏幕。部分 Linux 原生窗口可能不在列表中，接收端画面仍待验证。
-- 在系统中撤销共享授权后，企微可能仍显示共享中。请再点击企微的“结束共享”。
-- 部分桌面上，新消息可能没有系统通知或任务栏提醒。长时间空闲时的 CPU 占用仍在排查。
-- KDE 混合缩放下有窗口黑边或闪黑的报告，GNOME 46 X11 下的标题栏拖动修复仍待在报告者的 Intel 显卡上复核。部分 AMD 显卡用户还报告了图形故障。
+## 问题反馈
 
-各桌面环境的具体症状见[问题处理进度](docs/issue-review.md)，打包与回归情况见[验证记录](docs/wine-validation.md)。
+遇到兼容性问题，欢迎在 [GitHub Issues](https://github.com/pujx233/wecom-linux/issues) 反馈。请附上安装包版本、发行版、桌面环境、会话类型（X11 或 Wayland）和复现步骤。涉及多屏时，请注明显示器布局和各屏缩放比例。
 
-## 问题反馈与文档
+## 项目文档
 
-遇到问题可先查[已有反馈](https://github.com/pujx233/wecom-linux/issues)。提交问题时请附上安装包版本、发行版、桌面环境、X11 或 Wayland 会话类型和复现步骤。涉及多屏时，请注明主副屏布局及各屏缩放比例。
-
-- [使用与构建](UBUNTU.md) · [设计说明](docs/design-notes.md) · [Wine 补丁](patches/wine/README.md)
-- [隔离回归](tests/README.md) · [实机回归](tests/REAL-CLIENT.md)
+- [使用与构建](UBUNTU.md) · [适配设计](docs/design-notes.md) · [共享外框](docs/window-management-refactor.md) · [Wine 补丁](patches/wine/README.md)
+- [验证结果](docs/wine-validation.md) · [隔离回归](tests/README.md) · [实机回归](tests/REAL-CLIENT.md)
 
 企业微信、商标和图标属于腾讯。基础适配来自 [tbsangel/archlinux-wine-wecom-setup](https://github.com/tbsangel/archlinux-wine-wecom-setup)。组件来源及许可见[第三方声明](THIRD-PARTY.md)。
 

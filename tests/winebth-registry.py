@@ -9,8 +9,10 @@ import tempfile
 from unittest.mock import patch
 
 
-def fixture(registry):
-    separator = registry.SEPARATOR
+def fixture(parent=b'1&abcd&0'):
+    separator = rb'\\'
+    # DEVPKEY_BluetoothRadio_Address in Wine's dlls/winebth.sys/winebth_priv.h.
+    address_property = rb'Properties\\{A92F26CA-EDA7-4B1D-9DB2-27B68AA5A2EB}\\0001'
     winebth = separator.join((b'System', b'ControlSet001', b'Enum', b'WINEBTH'))
     remote = separator.join((winebth, b'DEVICE'))
     radio = separator.join((winebth, b'RADIO'))
@@ -25,12 +27,11 @@ def fixture(registry):
         value = int(address, 16).to_bytes(8, 'little')
         hex_value = b','.join(b'%02x' % byte for byte in value)
         return (section((radio, name), b'"ParentIdPrefix"="' + prefix + b'"')
-                + section((radio, name, registry.ADDRESS_PROPERTY.upper()), b'@=hex(ffff0009):' + hex_value))
+                + section((radio, name, address_property), b'@=hex(ffff0009):' + hex_value))
 
     known = b'102030405060'
     paired = b'122334455667'
     stale = b'aabbccddeeff'
-    parent = b'1&abcd&0'
     other_parent = b'1&abcd&1'
     instance = parent + b'&HCI0&' + stale
     obsolete = (section((remote, instance), b'"Capabilities"=dword:00000000')
@@ -102,11 +103,18 @@ def main():
     import device_registry as registry
 
     prepare = runpy.run_path(str(args.scripts / 'prepare-startup.py'))['prepare']
-    original, clean, inventory = fixture(registry)
+    original, clean, inventory = fixture()
     assert registry.prune_registry(original, inventory) == (clean, 1)
     assert registry.prune_registry(original, {}) == (original, 0)
     assert registry.prune_registry(original, {b'000000000001': set()}) == (original, 0)
     assert registry.prune_registry(clean, inventory) == (clean, 0)
+    unrelated_guid = original.replace(b'A92F26CA', b'B92F26CA')
+    assert registry.prune_registry(unrelated_guid, inventory) == (unrelated_guid, 0)
+    # ntoskrnl generates the level, path hash and sequence in hexadecimal.
+    mixed, pruned, _ = fixture(b'A&abcd&f')
+    assert registry.prune_registry(mixed, inventory) == (pruned, 1)
+    malformed, _, _ = fixture(b'G&abcd&0')
+    assert registry.prune_registry(malformed, inventory) == (malformed, 0)
 
     cache, unrelated = siblings_fixture()
     unknown_version = original.replace(b'Version 2', b'Version 20') + cache

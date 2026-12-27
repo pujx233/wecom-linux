@@ -84,7 +84,8 @@ int main(int argc, char **argv)
 
         command[strcspn(command, "\r\n")] = 0;
         if (!strcmp(command, "quit")) break;
-        if (strcmp(command, "dispatch"))
+        if (!strcmp(command, "foreground")) SetForegroundWindow(owner);
+        else if (strcmp(command, "dispatch"))
         {
             if (!strcmp(command, "flash")) flash.dwFlags = FLASHW_TRAY;
             else if (!strcmp(command, "all")) flash.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;

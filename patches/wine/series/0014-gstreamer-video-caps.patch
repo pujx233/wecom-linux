@@ -1,0 +1,71 @@
+diff --git a/dlls/winegstreamer/wg_format.c b/dlls/winegstreamer/wg_format.c
+index fce3d27a0d3d..a3ce1a2297ac 100644
+--- a/dlls/winegstreamer/wg_format.c
++++ b/dlls/winegstreamer/wg_format.c
+@@ -643,14 +643,14 @@ void wg_format_from_caps(struct wg_format *format, const GstCaps *caps)
+     {
+         GstAudioInfo info;
+ 
+-        if (gst_audio_info_from_caps(&info, caps))
++        if (gst_caps_is_fixed(caps) && gst_audio_info_from_caps(&info, caps))
+             wg_format_from_audio_info(format, &info);
+     }
+     else if (!strcmp(name, "video/x-raw"))
+     {
+         GstVideoInfo info;
+ 
+-        if (gst_video_info_from_caps(&info, caps))
++        if (gst_caps_is_fixed(caps) && gst_video_info_from_caps(&info, caps))
+             wg_format_from_video_info(format, &info);
+     }
+     else if (!strcmp(name, "audio/mpeg") && gst_structure_get_boolean(structure, "parsed", &parsed) && parsed)
+diff --git a/dlls/winegstreamer/wg_transform.c b/dlls/winegstreamer/wg_transform.c
+index c19c2c89293b..e065230a88c1 100644
+--- a/dlls/winegstreamer/wg_transform.c
++++ b/dlls/winegstreamer/wg_transform.c
+@@ -103,6 +103,16 @@ static struct wg_transform *get_transform(wg_transform_t trans)
+     return (struct wg_transform *)(ULONG_PTR)trans;
+ }
+ 
++/* The MF stride describes plane zero, whose first component need not be component zero. */
++static gint first_plane_pixel_stride(const GstVideoFormatInfo *format)
++{
++    guint i;
++
++    for (i = 0; i < format->n_components; ++i)
++        if (!format->plane[i]) return format->pixel_stride[i];
++    return 0;
++}
++
+ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align, gint stride,
+         GstVideoInfo *info, GstVideoAlignment *align)
+ {
+@@ -127,12 +137,13 @@ static void align_video_info_planes(MFVideoInfo *video_info, gsize plane_align,
+     {
+         /* The MF sample has a 2D buffer. Set padding_right to match its stride. */
+         guint width = align->padding_left + info->width + align->padding_right;
+-        const GstVideoFormatInfo *finfo = info->finfo;
+-        gint comp[GST_VIDEO_MAX_COMPONENTS];
+-        gint pixel_stride;
++        gint pixel_stride = first_plane_pixel_stride(info->finfo);
+ 
+-        gst_video_format_info_component(finfo, 0, comp);
+-        pixel_stride = finfo->pixel_stride[comp[0]];
++        if (pixel_stride <= 0)
++        {
++            GST_ERROR("Invalid pixel stride for %s", info->finfo->name);
++            return;
++        }
+ 
+         bottom_up = stride < 0;
+         if (bottom_up)
+@@ -608,8 +619,9 @@ static bool transform_create_decoder_elements(struct wg_transform *transform,
+             g_object_unref(element);
+             goto done;
+         }
+ 
++        parsed_caps = gst_caps_make_writable(parsed_caps);
+         gst_caps_set_simple(parsed_caps, "stream-format", G_TYPE_STRING, "byte-stream", NULL);
+         gst_caps_set_simple(parsed_caps, "alignment", G_TYPE_STRING, "au", NULL);
+ 
+         if ((str = gst_caps_to_string(parsed_caps)))

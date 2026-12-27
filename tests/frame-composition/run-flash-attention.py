@@ -96,7 +96,7 @@ wine_started = False
 scratch = Path(tempfile.mkdtemp(prefix='wecom-flash-'))
 
 
-def launch(command, name, pipe=False):
+def launch(command, name, env, pipe=False):
     log = (qa / (name + '.log')).open('w')
     logs.append(log)
     process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE if pipe else subprocess.DEVNULL,
@@ -147,7 +147,7 @@ try:
         os.close(read_fd)
     env['DISPLAY'] = ':' + number
     report['display'] = env['DISPLAY']
-    wm = launch(['openbox', '--sm-disable'], 'openbox')
+    wm = launch(['openbox', '--sm-disable'], 'openbox', env)
     deadline = time.monotonic() + 10
     while True:
         status = subprocess.run(['xprop', '-root', '_NET_SUPPORTING_WM_CHECK'], env=env,
@@ -161,7 +161,7 @@ try:
         wine_started = True
         subprocess.run([str(runtime / 'bin/wine'), 'wineboot.exe', '-u'], env=env,
                        stdout=log, stderr=log, timeout=55, check=True)
-    observer = launch([str(qa / 'observer')], 'observer', pipe=True)
+    observer = launch([str(qa / 'observer')], 'observer', env, pipe=True)
     native_replies = reader(observer, qa / 'observer.jsonl')
     receive(native_replies, 'ready')
 
@@ -180,27 +180,25 @@ try:
             assert time.monotonic() < deadline, (label, state)
             time.sleep(.01)
 
-    for label, owned, target in (('shared-frame', '1', 'owner'), ('ordinary', '0', 'owner'),
-                                  ('shared-attached', '1', 'attached')):
+    def wait_focus(case, label, active, focus):
+        return wait_native(case, label, lambda s: s['active'] == active and s['focus'] == focus and
+                           s['barrier_seen'] == s['barrier_requested'])
+
+    cases = (('shared-frame', '1', 'owner'), ('ordinary', '0', 'owner'),
+             ('shared-attached', '1', 'attached'), ('queued-activation', '1', 'attached'))
+    for label, owned, target in cases:
         case = report['cases'][label] = dict(owned_frame=owned, target=target, samples={}, api=[], passed=False)
         app = None
         try:
-            previous_owned = env.get('WINE_X11_OWNED_FRAME')
-            env['WINE_X11_OWNED_FRAME'] = owned
-            app = launch([str(runtime / 'bin/wine'), str(qa / 'fixture.exe'), target], label, pipe=True)
-            if previous_owned is None:
-                env.pop('WINE_X11_OWNED_FRAME')
-            else:
-                env['WINE_X11_OWNED_FRAME'] = previous_owned
+            app = launch([str(runtime / 'bin/wine'), str(qa / 'fixture.exe'), target], label,
+                         dict(env, WINE_X11_OWNED_FRAME=owned), pipe=True)
             replies = reader(app, qa / (label + '.jsonl'))
             ready = case['ready'] = receive(replies, 'ready')
             case['runtime_maps'] = window_runtime(ready['frame'], env, runtime)
             native(f"target {ready['whole']} {ready['frame']}")
             wait_native(case, 'mapped', lambda state: state['anchor_managed'] and state['frame_managed'])
-            native('focus')
-            focused = wait_native(case, 'focused', lambda state: state['active'] == state['anchor'] and
-                                  state['focus'] == state['anchor'] and
-                                  state['barrier_seen'] == state['barrier_requested'])
+            anchor = native('focus')['anchor']
+            focused = wait_focus(case, 'focused', anchor, anchor)
             assert ready['whole'] and ready['frame'] and not focused['frame_attention'], focused
             assert (ready['whole'] != ready['frame']) == (owned == '1'), ready
             assert bool(focused['whole_managed']) == (owned == '0'), focused
@@ -212,17 +210,15 @@ try:
             def assert_background(state):
                 assert state['active'] == state['anchor'] and state['focus'] == state['anchor'], state
 
-            def barrier(label):
-                started = native('barrier')
+            def barrier(label, command='barrier'):
+                started = native(command)
                 state = wait_native(case, label, lambda sample: sample['barrier_seen'] == started['barrier_requested'])
                 assert_background(state)
                 return state
 
             def control(role, operation, mask, expected):
                 name = '-'.join(('native', role, operation, mask))
-                started = native(f'request {role} {operation} {mask}')
-                state = wait_native(case, name, lambda sample: sample['barrier_seen'] == started['barrier_requested'])
-                assert_background(state)
+                state = barrier(name, f'request {role} {operation} {mask}')
                 if expected is not None:
                     assert bool(state['frame_attention']) == expected, (name, state)
                 return state
@@ -248,7 +244,7 @@ try:
                     assert_background(before)
                     application = request(app, replies, command)
                     assert application['foreground'] not in (ready['hwnd'], ready['owner_hwnd']), application
-                    state = wait_native(case, name + '-message', lambda sample: any(
+                    wait_native(case, name + '-message', lambda sample: any(
                         message['action'] == action for message in sample['messages'][len(before['messages']):]))
                     state = barrier(name + '-processed')
                     messages = state['messages'][len(before['messages']):]
@@ -261,7 +257,16 @@ try:
                         assert not state['whole_urgent'], state
             request(app, replies, 'all')
             assert barrier('urgent-before-focus')['frame_urgent']
-            native('activate')
+            if label == 'queued-activation':
+                # The app is waiting on stdin. Let Openbox publish the active frame before
+                # SetForegroundWindow requests it again and the app pumps the older PropertyNotify.
+                native(f"focus-owner {ready['owner_whole']}")
+                queued = wait_focus(case, 'queued', ready['frame'], ready['owner_whole'])
+                assert queued['frame_urgent'], queued
+                foreground = request(app, replies, 'foreground')
+                assert foreground['foreground'] == ready['owner_hwnd'], foreground
+            else:
+                native('activate')
             deadline = time.monotonic() + 5
             while True:
                 request(app, replies, 'dispatch')
@@ -277,20 +282,20 @@ try:
                 state = case['samples']['focused-stable'] = native()
                 assert state['active'] == ready['frame'] and not state['frame_urgent'], state
                 assert not state['frame_attention'], state
-            case['passed'] = True
         except Exception as error:
             case['error'] = repr(error)
         finally:
-            if app is not None and app.poll() is None:
-                app.stdin.write('quit\n')
-                app.stdin.flush()
-                try:
-                    case['exit_code'] = app.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    stop(app)
-                    case['exit_code'] = app.returncode
-                case['passed'] &= case['exit_code'] == 0
-    report['passed'] = len(report['cases']) == 3 and all(case['passed'] for case in report['cases'].values())
+            if app is not None:
+                if app.poll() is None:
+                    app.stdin.write('quit\n')
+                    app.stdin.flush()
+                    try:
+                        app.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stop(app)
+                case['exit_code'] = app.returncode
+                case['passed'] = 'error' not in case and case['exit_code'] == 0
+    report['passed'] = len(report['cases']) == len(cases) and all(case['passed'] for case in report['cases'].values())
 except Exception as error:
     report['error'] = repr(error)
 finally:

@@ -8,6 +8,8 @@ import signal
 import sys
 import time
 
+from prefix_processes import CLIENT_LOADERS, loader_name
+
 
 def surviving_client(modifier):
     # explorer /desktop may return while WXWork and its subprocesses keep using its XIM name.
@@ -16,20 +18,14 @@ def surviving_client(modifier):
         try:
             if proc.stat().st_uid != os.getuid():
                 continue
-            exe = Path(os.readlink(proc / 'exe').removesuffix(' (deleted)')).name
-            if exe not in ('wine', 'wine64', 'wine-preloader', 'wine64-preloader'):
+            if loader_name(proc) not in CLIENT_LOADERS:
                 continue
-            fd = os.pidfd_open(int(proc.name))
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue
-        try:
             environment = (proc / 'environ').read_bytes().split(b'\0')
             if modifier in environment and namespace in environment:
-                return fd
+                return True
         except (FileNotFoundError, PermissionError, ProcessLookupError):
-            pass
-        os.close(fd)
-    return None
+            continue
+    return False
 
 
 def stop_server(server, GLib):
@@ -56,18 +52,23 @@ def stop_server(server, GLib):
             GLib.source_remove(timeout)
 
 
-def supervise(launcher, ready):
-    from gi.repository import Gio, GLib
+def main(argv):
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        slots = open(Path(os.environ['XDG_RUNTIME_DIR']) / 'wecom-ibus-xim.lock', 'a')
+    except Exception as error:
+        print(f'WeCom private XIM unavailable: {error}', file=sys.stderr)
+        os.execvp(argv[0], argv)
     try:
         from gi.repository import GLibUnix
         signal_add = GLibUnix.signal_add
     except ImportError:
         signal_add = GLib.unix_signal_add
 
-    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     loop = GLib.MainLoop()
     # Reuse X atom names after exit. Concurrent launches reserve distinct names.
-    with open(Path(os.environ['XDG_RUNTIME_DIR']) / 'wecom-ibus-xim.lock', 'a') as slots:
+    with slots:
         for slot in itertools.count():
             try:
                 fcntl.lockf(slots, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, slot)
@@ -121,22 +122,29 @@ def supervise(launcher, ready):
                 retry = 0
             delay = 1
 
-        def client_exited(fd, condition):
-            os.close(fd)
-            next_fd = surviving_client(modifier)
-            if next_fd is None:
-                loop.quit()
-            else:
-                GLib.io_add_watch(next_fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN, client_exited)
-            return GLib.SOURCE_REMOVE
+        def client_exited(child, result):
+            nonlocal watched
+            child.wait_finish(result)
+            if child == client and surviving_client(modifier):
+                # Explorer handed the session to another Wine process. The
+                # prefix server holds its lock until the last client exits.
+                try:
+                    watched = Gio.Subprocess.new([os.environ['WINESERVER'], '-w'], Gio.SubprocessFlags.NONE)
+                except GLib.Error as error:
+                    print(f'WeCom wineserver: {error.message}', file=sys.stderr)
+                else:
+                    watched.wait_async(None, client_exited)
+                    return
+            loop.quit()
 
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDIN_INHERIT)
+        launcher.setenv('WINE_X11_XIM_MODIFIERS', '@im=' + name, True)
+        watched = client = launcher.spawnv(argv)
         watch = Gio.bus_watch_name_on_connection(bus, 'org.freedesktop.IBus', Gio.BusNameWatcherFlags.NONE,
                                                  appeared, vanished)
-        GLib.io_add_watch(launcher, GLib.PRIORITY_DEFAULT, GLib.IO_IN, client_exited)
+        client.wait_async(None, client_exited)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: loop.quit() or GLib.SOURCE_REMOVE)
-        ready.write(name + '\n')
-        ready.close()
+            signal_add(GLib.PRIORITY_DEFAULT, sig, lambda sig=sig: watched.send_signal(sig) or GLib.SOURCE_REMOVE)
         try:
             loop.run()
         finally:
@@ -144,34 +152,8 @@ def supervise(launcher, ready):
             owner = None
             if server:
                 stop_server(server, GLib)
-
-
-def main(argv):
-    try:
-        launcher = os.pidfd_open(os.getpid())
-        read_fd, write_fd = os.pipe()
-        pid = os.fork()
-    except (AttributeError, OSError) as error:
-        print(f'WeCom private XIM unavailable: {error}', file=sys.stderr)
-        os.execvp(argv[0], argv)
-    if pid == 0:
-        os.close(read_fd)
-        with os.fdopen(write_fd, 'w') as ready, open(os.devnull, 'r+') as null:
-            os.dup2(null.fileno(), 0)
-            os.dup2(null.fileno(), 1)
-            try:
-                supervise(launcher, ready)
-            except Exception as error:
-                print(f'WeCom private XIM unavailable: {error}', file=sys.stderr)
-        return
-    os.close(write_fd)
-    os.close(launcher)
-    with os.fdopen(read_fd) as ready:
-        name = ready.readline().strip()
-    if name:
-        os.environ['WINE_X11_XIM_MODIFIERS'] = '@im=' + name
-    os.execvp(argv[0], argv)
+        return client.get_exit_status() if client.get_if_exited() else 128 + client.get_term_sig()
 
 
 if __name__ == '__main__':
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

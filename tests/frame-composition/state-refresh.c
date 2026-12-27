@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static HWND window;
+static HWND window, peer;
 static HDC source_dc;
 static ITaskbarList *taskbar;
 static const char *operation;
@@ -22,9 +22,14 @@ static void state(const char *phase)
     if (!native) native = GetPropA(window, "__wine_x11_whole_window");
     GetWindowRect(window, &rect);
     GetClientRect(window, &client);
-    printf("{\"phase\":\"%s\",\"rect\":[%ld,%ld,%ld,%ld],\"client\":[%ld,%ld,%ld,%ld],"
+    printf("{\"phase\":\"%s\",", phase);
+    if (peer)
+        printf("\"peer\":%llu,\"below_peer\":%d,",
+               (unsigned long long)(UINT_PTR)GetPropA(peer, "__wine_x11_wm_window"),
+               GetWindow(window, GW_HWNDPREV) == peer);
+    printf("\"rect\":[%ld,%ld,%ld,%ld],\"client\":[%ld,%ld,%ld,%ld],"
            "\"maximized\":%d,\"native\":%llu,\"callbacks\":%u,\"restore_commands\":%u,"
-           "\"deferred_max_commands\":%u,\"api_ok\":%d,\"api_error\":%lu}\n", phase,
+           "\"deferred_max_commands\":%u,\"api_ok\":%d,\"api_error\":%lu}\n",
            rect.left, rect.top, rect.right, rect.bottom, client.left, client.top, client.right, client.bottom,
            IsZoomed(window), (unsigned long long)(UINT_PTR)native, callbacks, restore_commands,
            deferred_max_commands, succeeded, api_error);
@@ -172,6 +177,15 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(command, "arm")) defer_restore = TRUE;
         else if (!strcmp(command, "dispatch")) {}
+        else if (!strcmp(command, "peer"))
+        {
+            peer = CreateWindowA(cls.lpszClassName, "Peer", WS_VISIBLE | WS_POPUP | WS_THICKFRAME |
+                                 WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                                 200, 180, 320, 240, NULL, NULL, NULL, NULL);
+            if (!peer) return 11;
+        }
+        else if (!strcmp(command, "below-peer"))
+            succeeded &= SetWindowPos(window, peer, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         else if (!strcmp(command, "accept-max"))
         {
             SetWindowLongPtrA(window, GWL_STYLE, GetWindowLongPtrA(window, GWL_STYLE) | WS_MAXIMIZE);
@@ -205,6 +219,7 @@ int main(int argc, char **argv)
         pump();
         state(command);
     }
+    if (peer) DestroyWindow(peer);
     DestroyWindow(window);
     SelectObject(source_dc, previous);
     DeleteObject(bitmap);

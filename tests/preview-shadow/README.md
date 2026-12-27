@@ -1,15 +1,14 @@
 # 附属装饰层输入回归
 
-[正式回归](../README.md#选择范围)中的 `preview-shadow` 组使用 `policy.c` 在独立的 Wine 用户目录中创建主窗口、阴影和标题栏。
-驱动按 `WINE_X11_FRAME_DECORATION_CLASSES` 声明的装饰角色同时处理 X11 输入形状和 Win32 命中测试，应用样式保持原值。
-回归检查附着关系、输入形状、正文与标题层点击，以及独立窗口的输入行为。
-用 `WindowFromPoint` 检查阴影露在主体之外的区域。挂接和更换所有者时应穿透，解除挂接后应能命中自身。
-点击前等待目标外框和正文可见，并确认原生鼠标命中目标外框。
-私有 GNOME 会话保留窗口动画。点击前确认目标的映射动画已结束、变换恢复原值。
-解除所有者关系后以一次点击检查输入投递，并要求其他窗口的点击计数保持不变。
+[正式回归](../README.md#选择范围)中的 `preview-shadow` 检查图片预览的阴影是否挡住点击。
+[policy.c](policy.c) 在独立的 Wine 用户目录中创建主窗口、阴影和标题栏。驱动按 `WINE_X11_FRAME_DECORATION_CLASSES` 识别装饰窗口，分别处理 X11 输入形状和 Win32 命中，保留应用原有的窗口样式。
 
-单独运行时，在 `tests/preview-shadow/` 目录执行以下命令。
+在 `tests/preview-shadow/` 中单独运行。
 
 ```sh
-python3 run.py --runtime /path/to/wine --output /path/to/new-result-directory
+python3 run.py --runtime /absolute/wine --output /absolute/new-qa
 ```
+
+1. 在阴影伸出主体的区域调用 `WindowFromPoint`。阴影挂接或更换所有者后应穿透，解除挂接后应命中阴影自身。
+2. 等外框和正文可见、GNOME 映射动画结束、窗口变换恢复原值，确认原生指针命中目标外框。分别点击正文和标题栏，核对消息接收窗口。
+3. 解除所有者关系后单击独立窗口，只有目标窗口的点击计数应增加。

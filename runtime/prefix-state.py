@@ -28,19 +28,20 @@ def startup_state(prefix, revision):
             current = (prefix / '.wecom-application').read_text().strip()
         except FileNotFoundError:
             current = None
-        if current != revision:
-            raise SystemExit('企业微信已更新安装包，请关闭正在运行的企业微信后重新打开。')
         settings = read_settings(prefix / '.wecom-display-fonts.json')
-        if settings.get('runtime') != (ROOT / 'wine-runtime-id').read_text().strip():
-            print('无法确认当前客户端使用相同的运行库，请先关闭客户端。', file=sys.stderr)
-            raise SystemExit(2)
         state = prefix_state(prefix)
         if state == State.UNKNOWN:
             print('无法确认 Wine 进程状态，已停止启动。', file=sys.stderr)
             raise SystemExit(2)
-        if state in (State.WECOM, State.APPLICATION):
-            return state
-        # The last client exited during inspection. Only a server wait can confirm it is safe to repair.
+        if state in (State.IDLE, State.SERVICES):
+            # The last client exited during inspection. Confirm the server is idle before repair.
+            continue
+        if current != revision:
+            raise SystemExit('企业微信已更新安装包，请关闭正在运行的企业微信后重新打开。')
+        if settings.get('runtime') != (ROOT / 'wine-runtime-id').read_text().strip():
+            print('无法确认当前客户端使用相同的运行库，请先关闭客户端。', file=sys.stderr)
+            raise SystemExit(2)
+        return state
 
 
 def launch(prefix):

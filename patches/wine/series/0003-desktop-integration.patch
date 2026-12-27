@@ -1,16 +1,17 @@
 diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
-index 4de12ae3487c..a527a8740dfa 100644
+index 4de12ae3487c..6b35d1a49037 100644
 --- a/dlls/comdlg32/Makefile.in
 +++ b/dlls/comdlg32/Makefile.in
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,8 @@
  EXTRADEFS = -D_COMDLG32_
  MODULE    = comdlg32.dll
 +UNIXLIB   = comdlg32.so
 +UNIX_CFLAGS = $(DBUS_CFLAGS)
++UNIX_LIBS = $(PTHREAD_LIBS)
  IMPORTLIB = comdlg32
  IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
  DELAYIMPORTS = ole32 winspool
-@@ -18,6 +20,7 @@ SOURCES = \
+@@ -18,6 +21,7 @@ SOURCES = \
  	finddlg.c \
  	fontdlg.c \
  	itemdlg.c \
@@ -39,7 +40,7 @@ index b31156503022..084fa566a924 100644
  
  		actctx.cbSize = sizeof(actctx);
 diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
-index d8c64a2d802d..e038616eccb2 100644
+index d8c64a2d802d..414f817f5943 100644
 --- a/dlls/comdlg32/itemdlg.c
 +++ b/dlls/comdlg32/itemdlg.c
 @@ -19,8 +19,11 @@
@@ -81,20 +82,10 @@ index d8c64a2d802d..e038616eccb2 100644
      IExplorerBrowser *peb;
      DWORD ebevents_cookie;
  
-@@ -193,7 +203,7 @@ static HRESULT events_OnFolderChanging(FileDialogImpl *This, IShellItem *folder)
-     {
-         TRACE("Notifying %p\n", cursor);
-         hr = IFileDialogEvents_OnFolderChanging(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface, folder);
--        if(FAILED(hr) && hr != E_NOTIMPL)
-+        if(hr != S_OK && hr != E_NOTIMPL)
-             break;
-     }
- 
-@@ -263,7 +273,15 @@ static void events_OnTypeChange(FileDialogImpl *This)
-         DeactivateActCtx(0, ctx_cookie);
- }
- 
--static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
+@@ -152,6 +162,14 @@ typedef struct FileDialogImpl {
+ /**************************************************************************
+  * Event wrappers.
+  */
 +/* A callback can close the dialog, switch to a shell view or redirect the
 + * next request. None of those actions can use the current portal selection. */
 +static BOOL native_selection_interrupted(const FileDialogImpl *This)
@@ -103,11 +94,69 @@ index d8c64a2d802d..e038616eccb2 100644
 +                                   This->native_folder_requested);
 +}
 +
+ static HRESULT events_OnFileOk(FileDialogImpl *This)
+ {
+     ULONG_PTR ctx_cookie = 0;
+@@ -166,7 +184,7 @@ static HRESULT events_OnFileOk(FileDialogImpl *This)
+     {
+         TRACE("Notifying %p\n", cursor);
+         hr = IFileDialogEvents_OnFileOk(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface);
+-        if(FAILED(hr) && hr != E_NOTIMPL)
++        if ((hr != S_OK && hr != E_NOTIMPL) || native_selection_interrupted(This))
+             break;
+     }
+ 
+@@ -193,7 +211,7 @@ static HRESULT events_OnFolderChanging(FileDialogImpl *This, IShellItem *folder)
+     {
+         TRACE("Notifying %p\n", cursor);
+         hr = IFileDialogEvents_OnFolderChanging(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface, folder);
+-        if(FAILED(hr) && hr != E_NOTIMPL)
++        if ((hr != S_OK && hr != E_NOTIMPL) || native_selection_interrupted(This))
+             break;
+     }
+ 
+@@ -219,6 +237,7 @@ static void events_OnFolderChange(FileDialogImpl *This)
+     {
+         TRACE("Notifying %p\n", cursor);
+         IFileDialogEvents_OnFolderChange(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface);
++        if (native_selection_interrupted(This)) break;
+     }
+ 
+     if (This->user_actctx != INVALID_HANDLE_VALUE)
+@@ -238,6 +257,7 @@ static void events_OnSelectionChange(FileDialogImpl *This)
+     {
+         TRACE("Notifying %p\n", cursor);
+         IFileDialogEvents_OnSelectionChange(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface);
++        if (native_selection_interrupted(This)) break;
+     }
+ 
+     if (This->user_actctx != INVALID_HANDLE_VALUE)
+@@ -257,13 +277,14 @@ static void events_OnTypeChange(FileDialogImpl *This)
+     {
+         TRACE("Notifying %p\n", cursor);
+         IFileDialogEvents_OnTypeChange(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface);
++        if (native_selection_interrupted(This)) break;
+     }
+ 
+     if (This->user_actctx != INVALID_HANDLE_VALUE)
+         DeactivateActCtx(0, ctx_cookie);
+ }
+ 
+-static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
 +static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem, BOOL confirmed)
  {
      ULONG_PTR ctx_cookie = 0;
      events_client *cursor;
-@@ -289,9 +307,9 @@ static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
+@@ -279,7 +300,7 @@ static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
+         TRACE("Notifying %p\n", cursor);
+         hr = IFileDialogEvents_OnOverwrite(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface, shellitem, &response);
+         TRACE("<-- hr=%lx response=%u\n", hr, response);
+-        if(FAILED(hr) && hr != E_NOTIMPL)
++        if ((FAILED(hr) && hr != E_NOTIMPL) || response == FDEOR_REFUSE || native_selection_interrupted(This))
+             break;
+     }
+ 
+@@ -289,9 +310,9 @@ static HRESULT events_OnOverwrite(FileDialogImpl *This, IShellItem *shellitem)
      if(hr == E_NOTIMPL)
          hr = S_OK;
  
@@ -119,7 +168,7 @@ index d8c64a2d802d..e038616eccb2 100644
          {
              WCHAR buf[100];
              int answer;
-@@ -471,6 +489,7 @@ static void set_current_filter(FileDialogImpl *This, LPCWSTR str)
+@@ -471,6 +492,7 @@ static void set_current_filter(FileDialogImpl *This, LPCWSTR str)
  
  static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
  {
@@ -127,7 +176,7 @@ index d8c64a2d802d..e038616eccb2 100644
      if(This->set_filename)
          LocalFree(This->set_filename);
  
-@@ -482,6 +501,12 @@ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
+@@ -482,6 +504,12 @@ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
      return SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename);
  }
  
@@ -140,7 +189,7 @@ index d8c64a2d802d..e038616eccb2 100644
  static void fill_filename_from_selection(FileDialogImpl *This)
  {
      IShellItem *psi;
-@@ -510,12 +535,16 @@ static void fill_filename_from_selection(FileDialogImpl *This)
+@@ -510,12 +538,16 @@ static void fill_filename_from_selection(FileDialogImpl *This)
              DWORD attr;
  
              hr = IShellItem_GetAttributes(psi, SFGAO_FOLDER, &attr);
@@ -161,7 +210,7 @@ index d8c64a2d802d..e038616eccb2 100644
              if(SUCCEEDED(hr))
              {
                  len_total += lstrlenW(names[valid_count]) + 3;
-@@ -551,6 +580,7 @@ static void fill_filename_from_selection(FileDialogImpl *This)
+@@ -551,6 +583,7 @@ static void fill_filename_from_selection(FileDialogImpl *This)
          free(string);
      }
  
@@ -169,7 +218,7 @@ index d8c64a2d802d..e038616eccb2 100644
      free(names);
      return;
  }
-@@ -607,8 +637,21 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -607,8 +640,21 @@ static HRESULT on_default_action(FileDialogImpl *This)
      LPWSTR fn_iter, files = NULL, tmp_files, filter = NULL;
      UINT file_count = 0, len, i;
      int open_action;
@@ -191,7 +240,7 @@ index d8c64a2d802d..e038616eccb2 100644
      len = get_file_name(This, &tmp_files);
      if(len)
      {
-@@ -700,6 +743,8 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -700,6 +746,8 @@ static HRESULT on_default_action(FileDialogImpl *This)
              }
          } else if (open_action == ONOPEN_SEARCH) {
              filter = fn_iter;
@@ -200,7 +249,7 @@ index d8c64a2d802d..e038616eccb2 100644
          }
  
          pidla[i] = SHSimpleIDListFromPath(canon_filename);
-@@ -711,7 +756,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -711,7 +759,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
      }
  
  
@@ -209,7 +258,7 @@ index d8c64a2d802d..e038616eccb2 100644
          open_action = ONOPEN_OPEN; /* FIXME: Multiple folders? */
  
      switch(open_action)
-@@ -724,6 +769,9 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -724,6 +772,9 @@ static HRESULT on_default_action(FileDialogImpl *This)
          hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
          if(FAILED(hr))
              ERR("Failed to browse to directory: %08lx\n", hr);
@@ -219,7 +268,7 @@ index d8c64a2d802d..e038616eccb2 100644
  
          IShellFolder_Release(psf_parent);
          break;
-@@ -746,7 +794,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -746,7 +797,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
              if(FAILED(hr))
                  break;
  
@@ -228,7 +277,7 @@ index d8c64a2d802d..e038616eccb2 100644
              {
                  SFGAOF attributes;
                  hr = IShellItemArray_GetAttributes(This->psia_results, SIATTRIBFLAGS_AND, SFGAO_FOLDER, &attributes);
-@@ -773,7 +821,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
+@@ -773,7 +824,7 @@ static HRESULT on_default_action(FileDialogImpl *This)
                      if (SUCCEEDED(hr))
                      {
                          if (shell_item_exists(shellitem))
@@ -237,7 +286,7 @@ index d8c64a2d802d..e038616eccb2 100644
  
                          IShellItem_Release(shellitem);
                      }
-@@ -2346,6 +2394,13 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
+@@ -2346,6 +2397,13 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
      case psh1:                return on_command_opendropdown(This, wparam, lparam);
      case IDC_NAVBACK:         return on_browse_back(This);
      case IDC_NAVFORWARD:      return on_browse_forward(This);
@@ -251,7 +300,7 @@ index d8c64a2d802d..e038616eccb2 100644
      case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
      case IDC_NAVUP:           return on_browse_up(This);
      default:                  TRACE("Unknown command.\n");
-@@ -2524,13 +2579,359 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
+@@ -2524,13 +2582,369 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
      return ref;
  }
  
@@ -287,6 +336,15 @@ index d8c64a2d802d..e038616eccb2 100644
 +    if (folder) IShellItem_AddRef(folder);
 +    if (This->psi_folder) IShellItem_Release(This->psi_folder);
 +    This->psi_folder = folder;
++    if (This->psia_selection) IShellItemArray_Release(This->psia_selection);
++    This->psia_selection = NULL;
++}
++
++static void apply_native_folder_request(FileDialogImpl *This)
++{
++    if (!This->native_folder_requested) return;
++    set_native_folder(This, This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder);
++    This->native_folder_requested = FALSE;
 +}
 +
 +static HRESULT native_dialog_selection(FileDialogImpl *This, char *paths)
@@ -513,14 +571,15 @@ index d8c64a2d802d..e038616eccb2 100644
 +    /* Clients initialize their selection handling from the initial folder,
 +     * before any user selection or confirmation notification. */
 +    events_OnFolderChange(This);
-+    if (!params.cancelled && !This->native_requires_view) events_OnTypeChange(This);
++    if (!params.cancelled && !This->native_requires_view)
++    {
++        /* Initial type listeners must see the folder chosen by OnFolderChange. */
++        apply_native_folder_request(This);
++        events_OnTypeChange(This);
++    }
 +    while (!params.cancelled && !This->native_requires_view)
 +    {
-+        if (This->native_folder_requested)
-+        {
-+            set_native_folder(This, This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder);
-+            This->native_folder_requested = FALSE;
-+        }
++        apply_native_folder_request(This);
 +        free(name);
 +        name = native_utf8(This->set_filename);
 +        if (This->set_filename && !name) { hr = E_OUTOFMEMORY; break; }
@@ -611,7 +670,7 @@ index d8c64a2d802d..e038616eccb2 100644
      return create_dialog(This, hwndOwner);
  }
  
-@@ -2678,7 +3079,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
+@@ -2678,7 +3092,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
          return E_INVALIDARG;
      }
  
@@ -620,7 +679,7 @@ index d8c64a2d802d..e038616eccb2 100644
      {
          WCHAR buf[30];
          LoadStringW(COMDLG32_hInstance, IDS_SELECT_FOLDER, buf, ARRAY_SIZE(buf));
-@@ -2722,13 +3123,13 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
+@@ -2722,13 +3136,13 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
  {
      FileDialogImpl *This = impl_from_IFileDialog2(iface);
      TRACE("%p (%p)\n", This, psi);
@@ -636,12 +695,12 @@ index d8c64a2d802d..e038616eccb2 100644
 +        if (psi) IShellItem_AddRef(psi);
 +        if (This->psi_setfolder) IShellItem_Release(This->psi_setfolder);
 +        This->psi_setfolder = psi;
-+        if (This->native_params) This->native_folder_requested = TRUE;
 +    }
++    if (This->native_params) This->native_folder_requested = TRUE;
  
      return S_OK;
  }
-@@ -2760,23 +3161,85 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
+@@ -2760,23 +3174,85 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
      return E_FAIL;
  }
  
@@ -733,7 +792,7 @@ index d8c64a2d802d..e038616eccb2 100644
  }
  
  static HRESULT WINAPI IFileDialog2_fnSetFileName(IFileDialog2 *iface, LPCWSTR pszName)
-@@ -2891,7 +3354,12 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
+@@ -2891,7 +3367,12 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
      FileDialogImpl *This = impl_from_IFileDialog2(iface);
      TRACE("%p (0x%08lx)\n", This, hr);
  
@@ -747,7 +806,7 @@ index d8c64a2d802d..e038616eccb2 100644
          EndDialog(This->dlg_hwnd, hr);
  
      return S_OK;
-@@ -3166,14 +3634,7 @@ static HRESULT WINAPI IFileOpenDialog_fnGetSelectedItems(IFileOpenDialog *iface,
+@@ -3166,14 +3647,7 @@ static HRESULT WINAPI IFileOpenDialog_fnGetSelectedItems(IFileOpenDialog *iface,
      FileDialogImpl *This = impl_from_IFileOpenDialog(iface);
      TRACE("%p (%p)\n", This, ppsai);
  
@@ -763,7 +822,7 @@ index d8c64a2d802d..e038616eccb2 100644
  }
  
  static const IFileOpenDialogVtbl vt_IFileOpenDialog = {
-@@ -3531,6 +3992,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
+@@ -3531,6 +4005,7 @@ static HRESULT WINAPI IExplorerBrowserEvents_fnOnNavigationComplete(IExplorerBro
      HRESULT hr;
      TRACE("%p (%p)\n", This, pidlFolder);
  
@@ -771,7 +830,7 @@ index d8c64a2d802d..e038616eccb2 100644
      if(This->psi_folder)
          IShellItem_Release(This->psi_folder);
  
-@@ -3603,6 +4065,12 @@ static HRESULT WINAPI IServiceProvider_fnQueryService(IServiceProvider *iface,
+@@ -3603,6 +4078,12 @@ static HRESULT WINAPI IServiceProvider_fnQueryService(IServiceProvider *iface,
      TRACE("%p (%s, %s, %p)\n", This, debugstr_guid(guidService), debugstr_guid(riid), ppv);
  
      *ppv = NULL;
@@ -784,7 +843,7 @@ index d8c64a2d802d..e038616eccb2 100644
      if(IsEqualGUID(guidService, &SID_STopLevelBrowser) && This->peb)
          hr = IExplorerBrowser_QueryInterface(This->peb, riid, ppv);
      else if(IsEqualGUID(guidService, &SID_SExplorerBrowserFrame))
-@@ -3681,6 +4149,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
+@@ -3681,6 +4162,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnOnStateChange(ICommDlgBrowser3 *iface,
      switch(uChange)
      {
      case CDBOSC_SELCHANGE:
@@ -792,7 +851,7 @@ index d8c64a2d802d..e038616eccb2 100644
          if(This->psia_selection)
          {
              IShellItemArray_Release(This->psia_selection);
-@@ -3718,7 +4187,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+@@ -3718,7 +4200,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
      ULONG attr;
      TRACE("%p (%p, %p)\n", This, shv, pidl);
  
@@ -801,7 +860,7 @@ index d8c64a2d802d..e038616eccb2 100644
          return S_OK;
  
      hr = SHGetIDListFromObject((IUnknown*)shv, &parent_pidl);
-@@ -3742,7 +4211,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
+@@ -3742,7 +4224,7 @@ static HRESULT WINAPI ICommDlgBrowser3_fnIncludeObject(ICommDlgBrowser3 *iface,
          return S_OK;
      }
  

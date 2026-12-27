@@ -1,42 +1,53 @@
 # 窗口与合成测试
 
-优先使用[隔离回归入口](../README.md#统一入口)。以下命令在 `tests/frame-composition/` 目录执行。常规用例在独立显示会话和空白 Wine 用户目录中运行，保存实际组件指纹。niri 和 KWin 的额外环境要求见[桌面专项](#niri-与-kwin)。
+从[隔离回归入口](../README.md#统一入口)选择测试组。独立运行单个脚本时，在 `tests/frame-composition/` 目录执行下文命令。
+共享外框的设计依据见[设计说明](../../docs/window-management-refactor.md)。登录后的窗口操作见[实机清单](../REAL-CLIENT.md#窗口管理)。
 
-- 正式回归用 `window-stack`、`window-placement` 检查层级和会议定位，用 `scale-return`、`fixed-display-dpi` 检查固定 DPI 下的缩放变化。
-- 位置回执重入和绘制期间的尺寸更新分别由开发组 `host-reentry-32/64`、`paint-resume-32/64` 检查。
-- 开启运行中 DPI 跟踪的组属于实验专项。各组级别和完整名称见[选组说明](../README.md#选择范围)。
+| 现象 | 优先检查 |
+| --- | --- |
+| 标题栏错位、圆角发黑、放大窗口时闪黑 | [合成与坐标](#合成与坐标)、[跨线程标题栏定位](#跨线程标题栏定位) |
+| 边角拖不动、弹窗抢焦点、重显位置改变 | [输入与生命周期](#输入与生命周期) |
+| 会议窗口选错屏、切窗后互相遮挡 | `window-placement`、`window-stack` |
+| 最大化后无法还原、缩放后窗口变大 | [最大化与显示变化](#最大化与显示变化)、`scale-return`、`fixed-display-dpi` |
+| 位置回调重入、等待绘制时调整尺寸 | 开发组 `host-reentry-32/64`、`paint-resume-32/64` |
+| 只在特定桌面出现黑斑或首帧异常 | [niri 与 KWin](#niri-与-kwin) |
 
 ## 运行
 
-首帧、附属坐标、同步和形状裁剪脚本会自行准备目录。下列命令为独立示例，每次运行请指定新的输出目录。
+常规用例在独立显示会话和空白 Wine 用户目录中运行，记录实际加载的组件。
+按需准备 GNOME/Mutter、XWayland、PipeWire、GStreamer 的 PipeWire 和 PNG 插件、Python GI、Pillow 与两种架构的 MinGW。
+默认缩放组固定启动 DPI，运行中 DPI 跟踪另见[实验专项](../README.md#实验专项中的动态-dpi)。
+
+以下脚本会创建自己的目录。用实际 Wine 路径替换 `/absolute/wine`，为每次执行指定新目录。
 
 ```sh
-python3 run-attached-anchor.py --runtime /absolute/wine --output /absolute/new-qa
-python3 run-frame-sync.py --runtime /absolute/wine --output /absolute/new-qa
-python3 run-frame-sync-reuse.py --runtime /absolute/wine --output /absolute/new-qa
-python3 run-shape-clip.py --runtime /absolute/wine --output /absolute/new-qa
-WECOM_QA_SCALE=2 python3 run-first-transaction.py /absolute/new-qa /absolute/wine first
-WECOM_QA_SCALE=2 python3 run-first-transaction.py /absolute/new-qa /absolute/wine cancel --cancel
+python3 run-attached-anchor.py --runtime /absolute/wine --output /absolute/anchor
+python3 run-frame-sync.py --runtime /absolute/wine --output /absolute/sync
+python3 run-shape-clip.py --runtime /absolute/wine --output /absolute/shape
+WECOM_QA_SCALE=2 python3 run-first-transaction.py /absolute/first /absolute/wine first
+WECOM_QA_SCALE=2 python3 run-first-transaction.py /absolute/cancel /absolute/wine cancel --cancel
 ```
 
-其他脚本通过 `WECOM_QA_ROOT` 选择已标记的测试目录，每组使用单独目录：
+使用 `WECOM_QA_ROOT` 的脚本要求测试目录有 `.wecom-frame-qa` 标记和 `wine` 链接。`run-suite.py` 会为每组准备独立目录。
+单独运行时按下例创建，不要复用有测试进程在运行的目录。
 
 ```sh
 export WECOM_QA_ROOT=/absolute/new-qa
-mkdir "$WECOM_QA_ROOT"
-touch "$WECOM_QA_ROOT/.wecom-frame-qa"
-ln -s /absolute/wine "$WECOM_QA_ROOT/wine"
-python3 run-maximize.py --scale 1 --workarea-cycle --fullscreen
+mkdir "$WECOM_QA_ROOT" &&
+  touch "$WECOM_QA_ROOT/.wecom-frame-qa" &&
+  ln -s /absolute/wine "$WECOM_QA_ROOT/wine" &&
+  python3 run-maximize.py --scale 1 --workarea-cycle --fullscreen
 ```
 
-目录中不能有运行中的测试进程。需要 GNOME/Mutter、Xwayland、PipeWire、GStreamer 的
-PipeWire/PNG 插件、Python GI/Pillow 和双架构 MinGW。`run-suite.py` 负责逐组创建这些目录。
-
 ## 合成与坐标
+
+### 正文边界
 
 `shape` 在创建任何附属窗口前，保持正文的位置和大小不变，移除再恢复 `WS_THICKFRAME`。
 每一步都用 `SWP_FRAMECHANGED` 提交，核对 Win32 矩形、X11 正文偏移、外框尺寸和四边的 `_GTK_FRAME_EXTENTS`。
 边框变化时应更新外框输入区域，再次提交相同样式时不应重复更新。无缩放边框时，单独将正文裁剪到 160×240 再恢复到 320×240，逐步核对外框输入区和正文边界，窗口位置和大小保持不变。
+
+### 标题栏混色与输入
 
 `frame-compositor` 通过 `run-shape-clip.py --caption` 检查标题栏的不透明、半透明、近乎透明和完全透明区域。
 
@@ -54,96 +65,109 @@ PipeWire/PNG 插件、Python GI/Pillow 和双架构 MinGW。`run-suite.py` 负�
 
 `frame-compositor-dpi` 用 32 位程序在 120 DPI 下创建标题栏，临时切到 96 DPI 上传 319×31 位图。恢复调用线程上下文后，标题栏应保持 320×32，位置与命中不变，最后一个有效像素和露出正文的边缘均须符合预期。
 
+### 绘制与同步
+
 | 脚本 | 检查内容 |
 | --- | --- |
-| `run-first-transaction.py` | 装饰窗口先画、正文延迟时不提前完成 XSync，正文上传后提交。`--cancel` 检查未画即关闭、重开和再次绘制；`--odd-size --compact` 检查奇数尺寸在 100%/200% 下的宿主取整、Win32 几何和可见像素。 |
-| `run-attached-anchor.py` | owner 提交前后更新、原生位置领先 Win32 的附属更新、独立弹窗的绝对定位；核对外框和各层几何。 |
-| `run-frame-sync.py` | 调整尺寸时比对原生回执前后的像素和同步计数。 |
-| `run-frame-sync-reuse.py` | 检查缓冲复用和同步完成顺序，单独更改装饰窗的几何不应触发主体绘制。 |
-| `run-paint-resume.py` | 最大化状态先于几何确认，正文尚未重画时允许尺寸更新，检查完成计数、外框身份、静止请求和普通状态还原。 |
-| `run-resize-drawable.py` | 重复请求超出最小和最大尺寸的矩形，再拒绝缩放和移动。每个请求只拒绝一次，外框、正文、客户区一致，后续合法缩放与最大化能按新尺寸绘制。 |
-| `run-resize-extents.py` | 正文与边距变化、真实几何确认、原生几何不变的提交，以及基础/扩展同步计数。 |
-| `run-foreign-frame.py` | 外进程八次 GDI 更新，包含宿主 resize 回调中的重入；同时检查源 pixmap 与合成像素。 |
-| `run-shape-clip.py` | 故意污染 backing pixmap 的形状外区域；源污染保留，合成目标必须透明，缓冲复用不得积累残留。 |
+| `run-first-transaction.py` | 装饰窗口先画、正文延迟时不提前完成 XSync，正文上传后提交。`--cancel` 检查未画即关闭、重开和再次绘制。`--odd-size --compact` 检查奇数尺寸在 100%/200% 下的宿主取整、Win32 几何和可见像素 |
+| `run-attached-anchor.py` | 所有者提交前后更新附属层，覆盖原生位置领先 Win32 和独立弹窗绝对定位。核对外框与各层坐标 |
+| `run-frame-sync.py` | 调整正文尺寸时检查缓冲复用、回执前后的像素和同步计数。单独调整隐藏装饰窗的尺寸后，正文像素和同步计数应保持不变 |
+| `run-paint-resume.py` | 最大化状态先于几何确认，正文尚未重画时允许尺寸更新，检查完成计数、外框身份、静止请求和普通状态还原 |
+| `run-resize-drawable.py` | 重复请求超出最小和最大尺寸的矩形，再拒绝缩放和移动。每个请求只拒绝一次，外框、正文、客户区一致，后续合法缩放与最大化能按新尺寸绘制 |
+| `run-resize-extents.py` | 正文与边距变化、真实几何确认、原生几何不变的提交，以及基础/扩展同步计数 |
+| `run-foreign-gl.py` | 跨进程 GL 和 GDI 更新、晚挂接与只读 DC。暂停绘制进程，检查系统窗口色、显式背景刷、右缘深色标记、真实黑色和重叠条带。两次扩窗后分别一次和分步放开圆角区域，核对原标记和中途写入的标记 |
+| `run-foreign-frame.py` | 其他进程执行八次 GDI 更新，包含宿主调整尺寸时的回调重入。同时检查源位图和合成像素 |
+| `run-shape-clip.py` | 在后备位图的形状外写入颜色。源位图保留颜色，合成目标必须透明，反复复用缓冲不得出现残影 |
 
-`AnchorOrderShadow;AnchorOrderTitle` 显式声明为附属类，只有 shadow 声明为装饰；独立弹窗不声明。
-这样分别检查 owner 相对布局和屏幕绝对定位，不把所有 owned 窗口当成装饰。
+`AnchorOrderShadow;AnchorOrderTitle` 声明了两个附属类。只有 `AnchorOrderShadow` 属于装饰，独立弹窗不在声明中。前两者相对所有者定位，独立弹窗按屏幕绝对坐标定位。
 
-`run-resize-extents.py` 默认冻结私有 WM 后提交真实移动，等待正确确认。
+`run-resize-extents.py` 默认暂停私有窗口管理器（WM） 后提交真实移动，等待 WM 确认新位置。
 `WECOM_QA_STATIONARY=1` 检查几何未变，`WECOM_QA_NO_EXTENDED_SYNC=1` 检查只有基础同步，
 `WECOM_QA_DELAY_WM=0` 检查正常直接提交。基础模式公布一个计数器，扩展模式公布两个。
 
 ## 输入与生命周期
 
-| 脚本 | 检查内容 |
+### 边缘拖动与点击
+
+`run-frame-resize-input.py` 根据外框的 `_NET_WM_PID` 核对实际加载的 `win32u.so` 和 `winex11.so`。
+标题栏与正文应共用外框，拖动前后原点和宽度一致。在 32 位和 64 位程序中分别检查 100%、133%、200% 缩放。
+
+1. 从四边、四角和圆角区域拖动，检查输入形状是否连续、指针约束和阴影穿透是否正确。单击正文及标题栏按钮，核对消息归属。
+2. 等应用确认已处理缩放命令后再移动指针。达到最小宽度或高度后继续向内拖动，对边应能跟随指针。另测应用拒绝缩放的情况。
+3. 按住不动时，尺寸修正次数应保持稳定。松手后核对窗口矩形、按键和进入、退出缩放的消息。
+
+### 弹窗和层级
+
+| 脚本 | 预期结果 |
 | --- | --- |
-| `run-frame-resize-input.py` | 按外框的 `_NET_WM_PID` 核对实际加载的 `win32u.so` 和 `winex11.so`。启用标题栏角色，确认标题栏与正文共用外框，拖动前后原点和宽度一致。32/64 位与 100%/133%/200% 下检查八方向、圆角、主体和标题按钮点击、连续输入形状、指针约束、阴影穿透及应用拒绝缩放。达到最小宽度或高度后继续内拖，另一边应能跟随指针。收到应用处理缩放命令的确认后再移动指针。按住不动时修正计数保持稳定，松手后核对矩形、按键和进入退出消息。 |
-| `run-popup-input.py` | 普通与非分层透明窗口接收完整点击，分层透明窗穿透；不激活菜单保留 owner 焦点，点击命令可执行；预览在 owner 上方。 |
-| `run-popup-focus.py` | 32/64 位非受管 owned 弹窗主动持有焦点时，20 次采样保持前台且可见；核对原生 override-redirect 和实际驱动 inode。 |
-| `run-frame-roles.py` | 双架构内容与装饰角色、完整类名与近似类名、未声明弹窗、WS_CHILD、晚创建、隐藏重显、纯绘制、换 owner/解绑、销毁重建；顶层转 child 清除 native 属性并在恢复顶层时重建；visual 重建保留独立 frame；Win32 owner/parent 与 X11 父节点一致；0×0 窗口原生尺寸合法。 |
-| `run-frame-remap.py` | 私有 Xvfb 与 EWMH WM 按声明的 GTK 边距模拟撤管重挂；覆盖重复显示、隐藏时显式移动、无阴影/无外框、最大化还原，以及首次 Map 的旧 Configure 积压、坐标回读、合法 WM 选位，共双架构 26 例。 |
-| `run-create-reparent.py` | WM_NCCREATE / WM_CREATE 中改样式或 parent；窗口保持 XID，最终尺寸、父节点和框架正确。 |
-| `run-card-stack.py` | 普通、重显、最大化、还原、同 owner 预览和外部应用插入；检查原生顺序、像素、点击归属及稳定后不持续纠正。 |
-| `run-native-size.py` | 从源码抽取尺寸转换函数，UBSan 检查零值、负值、65535/65536 和 INT32 跨端边界。 |
+| `run-popup-input.py` | 普通窗口与非分层透明窗口接收完整点击，分层透明窗口穿透。菜单不抢所有者的焦点，命令可点击，预览位于所有者上方 |
+| `run-popup-focus.py` | 32 位与 64 位的非受管弹窗主动持有焦点时，20 次采样均在前台且可见。核对原生 `override-redirect` 和实际驱动 inode |
+| `run-card-stack.py` | 普通、重显、最大化、还原、同一所有者的预览与外部应用插入时，窗口顺序、画面和点击目标一致。稳定后不再反复纠正层级 |
+| `run-create-reparent.py` | 在 `WM_NCCREATE` 或 `WM_CREATE` 回调内更换样式或父窗口，保留 XID。通过消息队列确认就绪，用 `GetAncestor(GA_PARENT)` 区分父窗口和所有者，检查尺寸和外框 |
+| `run-native-size.py` | 从源码提取尺寸转换函数，用 UBSan 检查零、负值、65535 与 65536 边界，以及 32 位有符号整数两端的运算 |
 
-`run-create-reparent.py` 用 `GetAncestor(GA_PARENT)` 区分 parent 与 owner；就绪后通过消息队列确认状态。
+`run-popup-focus.py --bits 32` 或 `--bits 64` 使用标记过的 `WECOM_QA_ROOT` 和空白 prefix，Wine DPI 为 192。
+`--expect-focus-loss` 只用于旧驱动对照，必须观察到失焦和隐藏。创建窗口成功时，`CreateWindowEx` 无需清除之前的 `LastError`。
+`run-native-size.py --source /absolute/patched-source --out /absolute/new-qa` 不启动 Wine。
 
-重显回归的 WM 在 Withdrawn 后把窗口重挂根窗口，按 `_GTK_FRAME_EXTENTS` 改变坐标，
-该阶段只发送重挂事件；下一次 Map 再回报几何。测试检查 Win32、正文与外框各自的坐标，
-无边距窗口采用零位移对照，隐藏期间的新位置请求和首次 Map 位置也必须生效。
+### 窗口角色与重显
+
+`run-frame-roles.py` 用两种架构核对内容与装饰角色。对照完整类名、近似类名、未声明的弹窗和 `WS_CHILD`，覆盖晚创建、隐藏重显、单独绘制、更换所有者、解绑、销毁与重建。
+顶层窗口变为子窗口时应清除原生顶层属性，恢复顶层后重新建立。更换 X11 visual 时应保留独立外框。
+核对 Win32 所有者、父窗口和 X11 父节点之间的对应关系。逻辑尺寸为 0 × 0 时，原生尺寸仍应合法。
+
+`run-frame-remap.py` 在独立 Xvfb 中模拟 WM 撤管。窗口进入 `Withdrawn` 后，WM 将它重新挂到根窗口，按 `_GTK_FRAME_EXTENTS` 调整坐标。
+此时只发送重挂事件，下次映射才报告位置。比较 Win32、正文和外框的坐标，确认重显后回到请求的位置。无边距时采用零位移对照。
+
+默认两种架构合计 26 例，覆盖重复显示、隐藏期间显式移动、无阴影、无外框、最大化还原，以及首次映射时积压的 `ConfigureNotify`、坐标回读与 WM 主动选位。
+加 `--full-workarea` 可检查工作区占满显示器时的最大化还原。
 
 ```sh
-python3 run-frame-remap.py --runtime /absolute/wine --output /absolute/new-qa --bits 32
-python3 run-frame-remap.py --runtime /absolute/wine --output /absolute/another-qa --bits 64
+python3 run-frame-remap.py --runtime /absolute/wine --output /absolute/remap32 --bits 32
+python3 run-frame-remap.py --runtime /absolute/wine --output /absolute/remap64 --bits 64
 ```
-
-`run-popup-focus.py --bits 32` 或 `--bits 64` 使用已标记的 `WECOM_QA_ROOT`、200% 私有桌面和空白 prefix。
-`--expect-focus-loss` 专用于验证旧驱动负例，要求真实失焦并隐藏；该结果不计作新版功能通过。
-成功的 CreateWindowEx 不要求清除先前 LastError。`run-native-size.py` 使用
-`--source /absolute/patched-source --out /absolute/new-qa`，不启动 Wine。
 
 ## 最大化与显示变化
 
-`run-state-refresh.py` 在私有 Xvfb 和受控 EWMH 窗口管理器中分别投递状态与几何回执。
-Win32 窗口暂缓 `SC_RESTORE`，在仍保留旧最大化样式时执行 layered 刷新或任务栏 Add/Delete。
-测试等待宿主实际确认请求，检查刷新不重新请求最大化、没有新事件时恢复回调计数不增长；
-随后完成还原，并确认应用主动移动、缩放和最大化仍然生效。
-两种回执顺序、四种入口、有无外框和双架构共 32 个刷新用例，结果保存运行库指纹。
-另有双架构 4 个首次映射用例：WM 暂缓首次 Normal 确认，应用只发出一次最大化请求；
-确认返回后必须只发出一次原生最大化，保持 Win32 与宿主的状态、矩形一致，不出现非请求的恢复命令，
-随后主动还原须回到原来的普通矩形。
-每个架构还包含四个共享外框的状态恢复用例：应用暂缓最大化命令，随后通过公开 API 接受最大化样式。
-四个入口分别是仅提交样式、普通边框刷新、纯 `UpdateLayeredWindow` 绘制和
-`SetLayeredWindowAttributes` 属性更新。没有新的宿主配置或重复最大化请求时，
-正文也必须同步到已经确认的宿主尺寸，且外框身份、还原矩形和静止回调计数正常。
-完整运行每个架构各 22 例。
+### 状态和位置回执
+
+`run-state-refresh.py` 在私有 Xvfb 和受控的 EWMH 窗口管理器中改变回执顺序。每种架构默认运行 22 例。
+
+| 场景 | 每种架构 | 操作与预期 |
+| --- | ---: | --- |
+| 暂缓还原 | 16 | 用初始原生矩形指定还原位置。分别让状态回执或位置回执先到，分别测试有无共享外框。应用暂缓 `SC_RESTORE`，仍保留最大化样式时，执行两种分层窗口刷新或增删任务栏条目。刷新不得重发最大化，静止后回调次数不再增长。还原后仍能主动移动、缩放和最大化 |
+| 首次映射 | 2 | 暂缓首次 `NormalState` 确认，应用只请求一次最大化。确认后仅发送一次原生最大化，Win32 和宿主状态、矩形一致，不额外还原。主动还原后回到普通矩形 |
+| 共享外框延迟接受最大化 | 4 | 应用暂缓最大化命令，再通过公开接口接受最大化样式。分别只提交样式、刷新边框、调用 `UpdateLayeredWindow` 绘制或调用 `SetLayeredWindowAttributes` 更新属性。无需宿主再次配置，正文即应采用已确认的尺寸。外框身份、还原矩形和静止后的回调计数正确 |
 
 ```sh
-python3 run-state-refresh.py --runtime /absolute/wine --output /absolute/new-qa --bits 32
-python3 run-state-refresh.py --runtime /absolute/wine --output /absolute/another-qa --bits 64
+python3 run-state-refresh.py --runtime /absolute/wine --output /absolute/refresh32 --bits 32
+python3 run-state-refresh.py --runtime /absolute/wine --output /absolute/refresh64 --bits 64
 ```
 
-`--operation`、`--order` 和 `--frames` 可单独选择失败组合。旧包对照使用相同断言，
-日志最多保存 1 MiB，记录总接收字节数，避免忙循环占满磁盘。
-`--initial-map-only` 单独运行首次映射用例。等待完成只分发同一实例的消息，不重发最大化请求。
-`--deferred-max-only` 单独运行共享外框的位置事务恢复用例。
-该测试固定协议时序；真实拖动和呈现还在 GNOME 46 X11、GNOME XWayland 与 KWin 中验证。
+- 用 `--operation`、`--order` 和 `--frames` 选择刷新操作、回执顺序和外框模式。对照新旧运行库时使用相同断言。日志最多保存 1 MiB，另记接收总字节数。
+- `--initial-map-only` 单独检查首次映射。启用共享外框时，另延迟窗口 B 的映射确认，让 A 请求排到 B 下方。等待期间只分发消息，不重发请求，确认后核对 Win32 和 X11 的顺序。
+- `--deferred-max-only` 单独检查延迟接受最大化的四个入口。实际拖动和呈现另在 GNOME 46 X11、GNOME XWayland 或 KWin 中验证。
 
-`run-odd-geometry.py` 由私有 WM 设置负奇数位置和奇数尺寸，再发送新的正奇数几何。
-32/64 位分别覆盖 DPI 不感知、系统感知、逐显示器感知和有无外框，共 12 例。
+### 奇数坐标与 DPI
+
+`run-odd-geometry.py` 先让 WM 把窗口移到负奇数坐标并设置奇数宽高，再移到正奇数坐标。
+32 位和 64 位程序各覆盖三种 DPI 感知模式（不感知、系统感知、逐显示器感知），分别测试有无共享外框，共 12 例。
 测试读取实际窗口及显示器 DPI，按整数映射核对 Win32 矩形，同时严格核对宿主原始目标。
-静止期间窗口位置回调、移动、尺寸消息及原生配置请求计数应保持稳定；后续应用主动定位仍须生效。
-不感知 DPI 的共享外框窗口还在逐显示器感知的线程中泵消息，检查窗口坐标不随泵线程上下文改变。
+静止期间窗口位置回调、移动、尺寸消息及原生配置请求计数应保持稳定。后续应用主动定位仍须生效。
+对不感知 DPI 且启用共享外框的窗口，另由逐显示器感知的线程分发消息，窗口坐标不应随线程的 DPI 上下文改变。
 
 ```sh
 python3 run-odd-geometry.py --runtime /absolute/wine --output /absolute/new-qa --bits 32
 python3 run-odd-geometry.py --runtime /absolute/wine --output /absolute/another-qa --bits 64
 ```
 
+### 最大化与全屏
+
 `run-maximize.py` 使用 3200×2000 和 3840×2160 双屏，覆盖主副屏交换、负原点、位置偏移、
-popup/overlapped、阴影和关闭共享框架。窗口返回相对监视器的最大化约束，工作区由标准 dock strut 公布。
-同时核对 Win32 提议、最终矩形、X11 主体/框架、目标屏幕和原生最小化状态。
-还原必须回到原矩形，可见 configure 事件不得把外框瞬间撑大或缩到正文以下。
+弹窗、普通重叠窗口、阴影和关闭共享外框的情况。窗口返回相对显示器的最大化约束，面板通过 `_NET_WM_STRUT_PARTIAL` 声明占用区域。
+同时核对 Win32 提议尺寸、最终矩形、X11 正文和外框、目标屏幕与原生最小化状态。
+还原后必须回到原矩形。窗口可见时，配置事件不得把外框瞬间撑大或缩到比正文小。
+以下三种配置各使用一个新的[测试目录](#运行)。
 
 ```sh
 python3 run-maximize.py --scale 1
@@ -151,40 +175,42 @@ python3 run-maximize.py --scale 2 --workarea-cycle
 python3 run-maximize.py --scale 1 --workarea-cycle --fullscreen
 ```
 
-`--workarea-cycle` 在七种组合下各做三轮面板隐藏/恢复，并发送无尺寸变化的更新。
-期望矩形读取宿主 `_GTK_WORKAREAS_D0`。`--fullscreen` 增加普通主动全屏和保留 WS_MAXIMIZE 的全屏，
-检查退出后恢复。原有失败保留在严格结果中，失败退出码为 1。
-`negative-default-limits` 与自定义约束使用同样的严格判定，任何尺寸跳变也会使该组失败。
-`--reentrant-fullscreen` 检查宿主 WM_SIZE 内的应用全屏请求；`--pending-native-minimize` 和 `--pending-native-restore` 用 `GetUpdateRect` 确认正文有待绘制区域，再检查原生最小化与恢复。
+`--workarea-cycle` 在七种组合下各做三轮面板隐藏和恢复，并发送无尺寸变化的更新。
+期望矩形读取宿主 `_GTK_WORKAREAS_D0`。`--fullscreen` 增加普通主动全屏和保留 `WS_MAXIMIZE` 的全屏，检查退出后的恢复。
+`negative-default-limits` 与自定义约束使用相同判定。尺寸跳变时该组失败，退出码为 1。
+`--reentrant-fullscreen` 检查 `WM_SIZE` 回调内的应用全屏请求。`--pending-native-minimize` 和 `--pending-native-restore` 用 `GetUpdateRect` 确认正文有待绘制区域，再检查原生最小化与恢复。
 `run-display-removal.py` 覆盖显示器移除后的重绑定、裁切及恢复。
 
 ## niri 与 KWin
 
-niri 的形状裁剪用现有私有会话运行：
+在已有的独立 niri 会话中检查形状裁剪。
 
 ```sh
 python3 run-shape-clip.py --runtime /absolute/wine --output /absolute/private-qa/result \
   --existing-niri --fixture /absolute/shape-clip.exe
 ```
 
-父目录应带测试标记，脚本仍创建空白 prefix。GNOME 控制组也需运行：其旧版可能通过，
-不能据此代替 niri 的裁剪验证。
+`NIRI_SOCKET` 应位于 `XDG_RUNTIME_DIR` 内。后者的父目录需包含 `.wecom-frame-qa` 标记，输出目录也应位于该父目录下。脚本另建空白 prefix。
+旧版在 GNOME 下也可能通过，应在 niri 直接验证裁剪，再用 GNOME 对照。
 
-KWin 使用 `run-kwin-first-transaction.py --runtime /absolute/wine --output /absolute/private-qa/result`。
-父目录带 `.wecom-frame-qa`，会话启用截图 API。正文未就绪时要求计数为 0、
-`_XWAYLAND_ALLOW_COMMITS=0` 且合成保持 owner 背景；正文完成后才显示目标颜色并允许提交。
+在已启用截图 API 的独立 KWin 会话中运行。输出目录的父目录需带 `.wecom-frame-qa` 标记。
+
+```sh
+python3 run-kwin-first-transaction.py --runtime /absolute/wine --output /absolute/private-qa/result
+```
+
+正文未就绪时要求计数为 0、
+`_XWAYLAND_ALLOW_COMMITS=0` 且合成画面仍显示所有者窗口的背景。正文完成后才显示目标颜色并允许提交。
 首次打开和两次重开都检查，且核对已加载驱动 inode。默认逻辑高度 1108，可用 `--logical-height` 指定。
-环境、输出和实际缩放另存报告；真实菜单焦点与点击可用 `popup-input.exe menu` 配合原生 Wayland 输入验证。
+环境、输出和实际缩放另存报告。真实菜单焦点与点击可用 `popup-input.exe menu` 配合原生 Wayland 输入验证。
 
 ## 跨线程标题栏定位
 
-`run-attached-anchor.py` 检查同线程位置提交与回调重入。`run-frame-move-race.py` 把正文和标题栏放在不同线程，暂停正文线程处理宿主通知，分别检查移动、缩放和延迟创建。四组均通过 `run-suite.py --level development` 选择。
+`run-attached-anchor.py` 检查同线程位置提交与回调重入。`run-frame-move-race.py` 把正文和标题栏放在不同线程，暂停正文线程处理宿主通知，分别检查移动、缩放和延迟创建。通过 `run-suite.py --level development` 选择下列四组。
 
 | 组名 | 检查内容 |
 | --- | --- |
-| `caption-pending-move` | 正文移动请求尚未获 WM 确认时，先更新标题栏。外框移动后、正文消费通知前和消费后，检查原生子窗口的位置 |
+| `caption-pending-move` | 正文移动请求尚未获 WM 确认时，先更新标题栏。外框移动后、正文处理通知前后，检查原生子窗口的位置 |
 | `caption-pending-resize` | 正文调整宽度期间移动外框。标题栏先记录目标宽度，正文提交时才改变原生子窗口宽度 |
 | `caption-create-after-move` | WM 移动外框后、正文处理通知前创建标题栏，核对父窗口、原点和缩放边距 |
 | `caption-drag-style` | 在拖动开始回调中移除 `WS_THICKFRAME`。释放鼠标后确认正文矩形未变、四边边距归零、标题栏仍与正文对齐 |
-
-设计说明见 [共享外框](../../docs/window-management-refactor.md)，实机验收清单见 [REAL-CLIENT.md](../REAL-CLIENT.md)。

@@ -207,6 +207,7 @@ int main(void)
         fd_set reads;
         int fd = ConnectionNumber(display);
         char role[16], operation[16], mask[16];
+        Window owner;
 
         drain();
         FD_ZERO(&reads);
@@ -232,6 +233,11 @@ int main(void)
             event.xclient.data.l[0] = 2;
             XSendEvent(display, root, False, SubstructureNotifyMask | SubstructureRedirectMask, &event);
             if (target == anchor) XSetInputFocus(display, anchor, RevertToPointerRoot, CurrentTime);
+            begin_barrier();
+        }
+        else if (sscanf(command, "focus-owner %lu", &owner) == 1)
+        {
+            XSetInputFocus(display, owner, RevertToPointerRoot, CurrentTime);
             begin_barrier();
         }
         else if (!strcmp(command, "barrier")) begin_barrier();

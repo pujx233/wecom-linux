@@ -166,3 +166,73 @@ index 6e3d35ce580d..42b06c07cbef 100644
  }
  
  /* finds the proxy manager corresponding to a given OXID and OID that has
+diff --git a/dlls/combase/rpc.c b/dlls/combase/rpc.c
+index dc33877825bd..967992f89878 100644
+--- a/dlls/combase/rpc.c
++++ b/dlls/combase/rpc.c
+@@ -30,6 +30,7 @@
+ #include "wine/debug.h"
+ #include "wine/exception.h"
+ 
++#include "dcom.h"
+ #include "combase_private.h"
+ 
+ #include "irpcss.h"
+@@ -1353,6 +1354,25 @@ static inline HRESULT ClientRpcChannelBuffer_IsCorrectApartment(ClientRpcChannel
+     return S_OK;
+ }
+ 
++/* An STA may uninitialize inside a synchronous window message. The sender
++ * can service sent messages while waiting, but cannot pump posted RPCs. */
++static HRESULT queue_sta_call(HWND hwnd, struct dispatch_params *params)
++{
++    BOOL queued;
++    HRESULT hr;
++
++    if (IsEqualIID(&params->iid, &IID_IRundown) &&
++        params->msg->iMethod == FIELD_OFFSET(IRundownVtbl, RemRelease) / sizeof(void *))
++        queued = SendNotifyMessageW(hwnd, DM_EXECUTERPC, 0, (LPARAM)params);
++    else
++        queued = PostMessageW(hwnd, DM_EXECUTERPC, 0, (LPARAM)params);
++    if (queued) return S_OK;
++
++    hr = HRESULT_FROM_WIN32(GetLastError());
++    ERR("STA dispatch failed with error %#lx\n", hr);
++    return hr;
++}
++
+ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER iface, RPCOLEMESSAGE *olemsg, ULONG *pstatus)
+ {
+     ClientRpcChannelBuffer *This = (ClientRpcChannelBuffer *)iface;
+@@ -1416,16 +1436,7 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+ 
+         msg->ProcNum &= ~RPC_FLAGS_VALID_BIT;
+ 
+-        if (!PostMessageW(message_state->target_hwnd, DM_EXECUTERPC, 0,
+-                          (LPARAM)&message_state->params))
+-        {
+-            ERR("PostMessage failed with error %lu\n", GetLastError());
+-
+-            /* Note: message_state->params.iface doesn't have a reference and
+-             * so doesn't need to be released */
+-
+-            hr = HRESULT_FROM_WIN32(GetLastError());
+-        }
++        hr = queue_sta_call(message_state->target_hwnd, &message_state->params);
+     }
+     else
+     {
+@@ -2034,10 +2045,11 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
+ 
+         TRACE("Calling apartment thread %#lx...\n", apt->tid);
+ 
+-        if (PostMessageW(apartment_getwindow(apt), DM_EXECUTERPC, 0, (LPARAM)params))
++        hr = queue_sta_call(apartment_getwindow(apt), params);
++        if (hr == S_OK)
+             WaitForSingleObject(params->handle, INFINITE);
+         else
+-            ERR("PostMessage failed with error %lu\n", GetLastError());
++            params->hr = hr;
+         CloseHandle(params->handle);
+     }
+     else

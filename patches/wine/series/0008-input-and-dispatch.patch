@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
-index f974ccbeb404..f488be7f1287 100644
+index f974ccbeb404..c4fdc8026f1c 100644
 --- a/dlls/win32u/message.c
 +++ b/dlls/win32u/message.c
 @@ -40,6 +40,8 @@
@@ -306,11 +306,12 @@ index f974ccbeb404..f488be7f1287 100644
  
      if (drained || !check_queue_masks( wake_mask, changed_mask ))
      {
-@@ -4079,6 +4226,11 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+@@ -4079,6 +4226,12 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
                  toggle_caret( msg->hwnd );
                  return 0;
  
 +            case SYSTEM_TIMER_IME_POSITION:
++            case SYSTEM_TIMER_TRAY_ORIGIN:
 +                if (NtUserKillSystemTimer( msg->hwnd, msg->wParam ))
 +                    user_driver->pWindowMessage( msg->hwnd, WM_SYSTIMER, msg->wParam, 0 );
 +                return 0;

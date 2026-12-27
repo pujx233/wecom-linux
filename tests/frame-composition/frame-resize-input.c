@@ -41,7 +41,12 @@ static void layout(void)
     HRGN shape;
     GetWindowRect(owner, &rect);
     shape = CreateRoundRectRgn(0, 0, rect.right - rect.left, rect.bottom - rect.top, 24, 24);
-    if (!SetWindowRgn(owner, shape, TRUE)) DeleteObject(shape);
+    if (!shape || !SetWindowRgn(owner, shape, TRUE))
+    {
+        if (shape) DeleteObject(shape);
+        fputs("Failed to apply the rounded body region\n", stderr);
+        ExitProcess(3);
+    }
     if (caption) SetWindowPos(caption, NULL, rect.left, rect.top, rect.right - rect.left, 28,
                               SWP_NOACTIVATE | SWP_NOZORDER);
     if (shadow) SetWindowPos(shadow, NULL, rect.left - 36, rect.top - 36,

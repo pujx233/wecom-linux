@@ -35,7 +35,7 @@ if [[ "${WECOM_STARTUP_PREPARED:-0}" != 1 ]]; then
     >>"$WECOM_PREFIX/wecom-startup.log" 2>&1
 fi
 if [[ -n "${WECOM_IBUS_XIM_HELPER:-}" ]]; then
-  wine_env=(/usr/bin/python3 "$WECOM_IBUS_XIM_HELPER" "${wine_env[@]}")
+  wine_env+=(/usr/bin/python3 "$WECOM_IBUS_XIM_HELPER")
 fi
 if [[ "${WECOM_REUSE_DESKTOP:-0}" != 1 ]]; then
   exec "${wine_env[@]}" "$wine_bin" explorer.exe /desktop 'C:\Program Files (x86)\WXWork\WXWork.exe' "${app_args[@]}"

@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from ui_environment import build_probe, login_windows
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--files', type=Path, required=True)
 parser.add_argument('--qa', type=Path, required=True)
@@ -29,12 +31,8 @@ from screencast import recording
 sys.path.insert(0, str(files / 'template/wecom-compat/scripts'))
 from prefix_processes import State, prefix_state
 
-probe = qa / 'ui-environment.exe'
-probe32 = qa / 'ui-environment32.exe'
-for compiler, binary in (('x86_64-w64-mingw32-gcc', probe), ('i686-w64-mingw32-gcc', probe32)):
-    subprocess.run([compiler, '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
-                    str(Path(__file__).with_name('ui-environment.c')), '-o', str(binary),
-                    '-luser32', '-lgdi32', '-lcomdlg32', '-lshell32'], check=True)
+probe = build_probe(qa)
+probe32 = build_probe(qa, 32)
 prefix = qa / 'data/wecom/prefix'
 report = {'account_used': False, 'real_desktop_used': False, 'cases': []}
 report['desktop_locale'] = {key: os.environ.get(key) for key in ('LANG', 'LC_CTYPE', 'LC_ALL')}
@@ -60,25 +58,8 @@ def stop(env):
     subprocess.run([env['WINESERVER'], '-w'], env=env, check=True, timeout=20)
 
 
-def inspect(env):
-    target = qa / 'inspect.jsonl'
-    with target.open('w') as out, (qa / 'inspect.log').open('a') as err:
-        process = subprocess.Popen([str(files / 'wine/bin/wine'), str(probe), 'inspect'],
-                                   env=client_env(env), stdout=out, stderr=err)
-        assert process.wait(timeout=20) == 0
-    return [json.loads(line) for line in target.read_text().splitlines() if line.startswith('{')]
-
-
-def launch(env, capture, label, dpi, override=None, busy=False, track=False):
-    applied = env.copy()
-    if track:
-        applied['WECOM_TRACK_DESKTOP_DPI'] = '1'
-    else:
-        applied.pop('WECOM_TRACK_DESKTOP_DPI', None)
-    if override is not None:
-        applied['WECOM_DPI'] = override
-    else:
-        applied.pop('WECOM_DPI', None)
+def launch(env, capture, label, dpi, *, override=None, busy=False, manual=False):
+    applied = env if override is None else env | {'WECOM_DPI': override}
     stamp = prefix / '.wecom-display-fonts.json'
     runtime = (files / 'wine-runtime-id').read_text().strip()
     revision = (files / 'application-version').read_text().split()[1]
@@ -90,7 +71,7 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
             assert process.poll() in (None, 0), (label, process.returncode)
             # Starting the inspection process earlier can keep the prefix busy during registry setup.
             if prefix_state(prefix) == State.WECOM:
-                main = [window for window in inspect(env) if window['class'] == 'WeChatLogin']
+                main = login_windows(files, probe, client_env(env))
                 if main:
                     break
             time.sleep(.2)
@@ -104,17 +85,16 @@ def launch(env, capture, label, dpi, override=None, busy=False, track=False):
         assert 'pending_dpi' not in settings and settings['runtime'] == runtime and settings['fonts'], settings
         assert settings['dpi'] == dpi, settings
         assert settings['locale'] == client_env(env)['LC_CTYPE'], settings
-        automatic = override in (None, 'auto') and not settings['manual']
-        gnome_wayland = (env.get('XDG_SESSION_TYPE') == 'wayland' and
-                         'GNOME' in env.get('XDG_CURRENT_DESKTOP', '').split(':'))
-        tracking = '"TrackDesktopDpi"=dword:00000001' in (prefix / 'user.reg').read_text()
-        assert tracking == (track and automatic and gnome_wayland), (label, settings, tracking)
+        assert settings['manual'] is manual, (label, settings)
+        tracking = env.get('WECOM_TRACK_DESKTOP_DPI') == '1' and not manual and override in (None, 'auto')
+        assert f'"TrackDesktopDpi"=dword:{tracking:08x}' in (prefix / 'user.reg').read_text().splitlines(), label
         if busy:
             before = stamp.read_bytes()
             subprocess.run(['python3', str(files / 'configure-prefix.py'), str(files), str(prefix)],
                            env=env | {'WECOM_DPI': '192'}, check=True, timeout=10)
             assert stamp.read_bytes() == before
-            assert next(window for window in inspect(env) if window['class'] == 'WeChatLogin')['dpi'] == dpi
+            current = login_windows(files, probe, client_env(env))
+            assert len(current) == 1 and current[0]['dpi'] == dpi, current
         report['cases'].append({'name': label, 'dpi': dpi, 'main': main[0], 'settings': settings, 'tracking': tracking,
                                 'busy_prefix_unchanged': busy, 'screenshot': str(qa / (label + '.png'))})
     finally:
@@ -146,6 +126,8 @@ for scale in ((2,) if args.track_desktop_dpi else (1, 2)):
     with desktop(qa) as base:
         env = base | {'WINEPREFIX': str(prefix), 'WINESERVER': str(files / 'wine/bin/wineserver'),
                       'WINEDEBUG': '-all', 'XDG_SESSION_TYPE': 'wayland', 'XDG_CURRENT_DESKTOP': 'GNOME'}
+        env.pop('WECOM_DPI', None)
+        env.pop('WECOM_TRACK_DESKTOP_DPI', None)
         with recording(qa, env, f'prefix-scale-{scale}') as capture:
             if scale == 1:
                 launch(env, capture, 'fresh-100-percent', 96, busy=True)
@@ -174,7 +156,9 @@ for scale in ((2,) if args.track_desktop_dpi else (1, 2)):
                     glyphs(env, 'chinese-cjk-after-migration', True)
                     assert hashlib.sha256(private.read_bytes()).hexdigest() == private_digest
             else:
-                launch(env, capture, 'automatic-200-percent', 192, track=args.track_desktop_dpi)
+                if args.track_desktop_dpi:
+                    env['WECOM_TRACK_DESKTOP_DPI'] = '1'
+                launch(env, capture, 'automatic-200-percent', 192)
                 if not args.track_desktop_dpi:
                     launch(env, capture, 'temporary-dpi-override', 120, override='120')
                     launch(env, capture, 'automatic-after-override', 192)
@@ -182,9 +166,12 @@ for scale in ((2,) if args.track_desktop_dpi else (1, 2)):
                     subprocess.run([str(files / 'wine/bin/wine'), 'reg', 'add', key, '/v', 'LogPixels',
                                     '/t', 'REG_DWORD', '/d', '120', '/f'], env=client_env(env), check=True)
                 stop(env)
-                launch(env, capture, 'manual-dpi-preserved', 120, track=args.track_desktop_dpi)
-                launch(env, capture, 'explicit-return-to-auto', 192, override='auto', track=args.track_desktop_dpi)
+                launch(env, capture, 'manual-dpi-preserved', 120, manual=True)
+                if not args.track_desktop_dpi:
+                    launch(env, capture, 'manual-dpi-restart', 120, manual=True)
+                launch(env, capture, 'explicit-return-to-auto', 192, override='auto')
                 if args.track_desktop_dpi:
+                    del env['WECOM_TRACK_DESKTOP_DPI']
                     launch(env, capture, 'tracking-disabled', 192)
                 else:
                     assert hashlib.sha256(private.read_bytes()).hexdigest() == private_digest

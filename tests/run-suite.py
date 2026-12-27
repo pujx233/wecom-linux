@@ -245,9 +245,8 @@ def main():
             ['--bits', bits, '--input-only'], prepare=True)
         add('owner-order-' + bits, 'frame-composition/run-owner-order.py',
             ['--runtime', wine, '--output', output / ('owner-order-' + bits), '--bits', bits])
-    for name, script in [('frame-sync', 'frame-sync'), ('frame-reuse', 'frame-sync-reuse')]:
-        add(name, 'frame-composition/run-' + script + '.py',
-            ['--runtime', wine, '--output', output / name], level='development')
+    add('frame-sync', 'frame-composition/run-frame-sync.py',
+        ['--runtime', wine, '--output', output / 'frame-sync'], level='development')
     add('shape', 'frame-composition/run-shape-clip.py', ['--runtime', wine, '--output', output / 'shape'])
     add('own-dc', 'draw-completion/run-own-dc-caret.py', ['--runtime', wine, '--output', output / 'own-dc'])
     for name, script, env in [
