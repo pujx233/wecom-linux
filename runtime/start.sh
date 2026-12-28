@@ -46,8 +46,12 @@ read -r version revision < "$root/application-version"
 client=$(python3 "$root/prefix-state.py" --startup "$state/prefix" "$revision")
 if [[ "$client" == IDLE ]]; then
   # Repair the idle prefix before the first Wine registry command.
+  prepare_args=(--prefix "$state/prefix" --prune-devices --require-idle)
+  if [[ "${WECOM_PRUNE_DUMPS:-1}" == 1 ]]; then
+    prepare_args+=(--prune-dumps)
+  fi
   python3 "$root/template/wecom-compat/scripts/prepare-startup.py" \
-    --prefix "$state/prefix" --prune-devices --require-idle >>"$state/prefix/wecom-startup.log" 2>&1
+    "${prepare_args[@]}" >>"$state/prefix/wecom-startup.log" 2>&1
   if (( restored_registry )); then
     WINEPREFIX="$state/prefix" WINESERVER="$root/wine/bin/wineserver" WINEDEBUG=-all \
       WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder=' "$root/wine/bin/wine" wineboot --init 9>&-
@@ -76,6 +80,22 @@ if [[ "$client" == IDLE ]]; then
         "$root/wine/bin/wine" reg add 'HKCU\Software\Tencent\WXWork' \
         /v "${setting%%=*}" /t REG_SZ /d "${setting#*=}" /f /reg:32 9>&-
     done
+  fi
+  if [[ -d "$state/prefix/$app" ]]; then
+    if [[ "${WECOM_DISABLE_UPDATER:-0}" == 1 ]]; then
+      while IFS= read -r -d '' upgrader; do
+        mv -f -- "$upgrader" "$upgrader.wecom-disabled"
+      done < <(find "$state/prefix/$app" -type f -iname 'WXWorkUpgrader.exe' -print0 2>/dev/null || true)
+    else
+      while IFS= read -r -d '' upgrader; do
+        target="${upgrader%.wecom-disabled}"
+        if [[ -e "$target" ]]; then
+          rm -f -- "$upgrader"
+        else
+          mv -- "$upgrader" "$target"
+        fi
+      done < <(find "$state/prefix/$app" -type f -iname 'WXWorkUpgrader.exe.wecom-disabled' -print0 2>/dev/null || true)
+    fi
   fi
   python3 "$root/patch-wemail.py" --prefix "$state/prefix"
   settings="$state/prefix/.wecom-display-fonts"
