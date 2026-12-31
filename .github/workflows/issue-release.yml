@@ -1,0 +1,49 @@
+name: Issue release
+run-name: 复测通知 ${{ github.event.release.tag_name || inputs.tag }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 最新正式版标签（例如 v5.0.13.8035-13）
+        type: string
+        required: true
+      send:
+        description: 发送尚未发出的复测通知，未勾选时只预览
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'pujx233/wecom-linux' && vars.ISSUE_TRIAGE_ENABLED == 'true' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const { handleRelease } = require('./.github/scripts/issue-release.cjs')
+            const { release, inputs } = context.payload
+            const tag = release?.tag_name ?? inputs.tag
+            const send = context.eventName === 'release' || inputs.send === 'true'
+            const rows = await handleRelease(github, context.repo, tag, send)
+            await core.summary.addHeading(send ? '复测通知' : '复测通知预览')
+              .addTable([['Issue', '处理结果'], ...rows]).write()

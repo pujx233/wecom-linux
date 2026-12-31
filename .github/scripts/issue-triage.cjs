@@ -1,7 +1,7 @@
 'use strict';
 
 const areas = {
-  '窗口与缩放': /窗口|主界面|标题栏|资料卡|外框|最大化|最小化|工作区|锁屏|缩放|DPI|界面过大|big ui/i,
+  '窗口与缩放': /窗口|主界面|标题栏|资料卡|外框|最大化|最小化|工作区|锁屏|缩放|DPI|界面过大|big ui|预览.{0,16}顶层|快捷键.{0,12}呼出/i,
   '消息提醒': /消息.{0,12}(提醒|通知|闪)|托盘图标|桌面通知|通知横幅/,
   '会议与截图': /会议|截[图屏]|共享屏幕|屏幕共享/,
   '内置邮件': /邮件|WeMail/i,
@@ -12,17 +12,23 @@ const areas = {
   '崩溃与卡死': /崩溃|死锁|活锁|卡死|闪退|会话被注销|crash/i,
 };
 
+const statusColors = {
+  '待补充': 'FBCA04',
+  '待发布': 'BFD4F2',
+  '待复测': 'C2E0C6',
+  '待跟进': 'FFD8B5',
+};
+
 const labelColors = {
+  ...statusColors,
   ...Object.fromEntries(Object.keys(areas).map(name => [name, 'C5DEF5'])),
   '崩溃与卡死': 'FFB3AC',
   '附修复建议': 'BFDADC',
-  '待补充': 'FBCA04',
-  '待复测': 'C2E0C6',
   GNOME: 'D4C5F9', KDE: 'D4C5F9', Xfce: 'D4C5F9',
+  X11: 'D4C5F9', Wayland: 'D4C5F9',
 };
 
-const desktop = /\b(GNOME|KDE|Plasma|Xfce)\b/i;
-const distro = /ubuntu|debian|fedora|\barch|manjaro|nixos|mint|opensuse|deepin|uos|kylin|麒麟|统信/i;
+const desktopNames = { gnome: 'GNOME', plasma: 'KDE', kde: 'KDE', xfce: 'Xfce' };
 
 function formFields(body) {
   const fields = new Map();
@@ -32,19 +38,6 @@ function formFields(body) {
     if (value && value !== '_No response_') fields.set(label.trim(), value);
   }
   return fields;
-}
-
-function needsInfo(title, body, fields) {
-  const text = title + '\n' + body;
-  if (!fields.has('安装包版本') && !/\d+\.\d+\.\d+\.\d{3,}/.test(text)) return true;
-  if (!fields.has('发行版和桌面环境')) {
-    if (!distro.test(text)) return true;
-    if (!desktop.test(text) && !/niri|sway|hyprland|cinnamon|lxqt|dde/i.test(text)) return true;
-  }
-  if (!fields.has('会话类型') && !/wayland|\bx11\b|xorg/i.test(text)) return true;
-  const steps = fields.get('怎么操作会出现问题') ?? (fields.has('安装包版本') ? '' : body);
-  const description = steps.replace(/<img\b[^>]*>|!\[[^\]]*\]\([^)]*\)/gi, '').trim();
-  return /^(rt|如题|同上|见图|如图)?[。.!！]*$/i.test(description);
 }
 
 function eligible(issue) {
@@ -68,25 +61,24 @@ function triage(issue) {
   const bug = !other && (existing.has('bug') || (!request && problem));
   if (bug) labels.add('bug');
 
-  const environment = fields.get('发行版和桌面环境') ?? title + '\n' + body;
-  const match = environment.match(desktop);
-  if (match) {
-    const names = { gnome: 'GNOME', plasma: 'KDE', kde: 'KDE', xfce: 'Xfce' };
-    labels.add(names[match[1].toLowerCase()]);
+  const environment = fields.get('发行版和桌面环境');
+  const text = environment ? environment + '\n' + subject : title + '\n' + body;
+  const desktop = text.match(/\b(GNOME|KDE|Plasma|Xfce)\b/i);
+  if (desktop && !Object.values(desktopNames).some(name => existing.has(name))) {
+    labels.add(desktopNames[desktop[1].toLowerCase()]);
   }
-
-  const solution = !request && /修复方案|解决方案|附补丁/.test(title);
-  if (solution) labels.add('附修复建议');
-  if (bug && !solution && !issue.comments && !existing.has('待复测') && needsInfo(title, body, fields)) {
-    labels.add('待补充');
+  const session = (fields.get('会话类型') ?? text).match(/(?<![\w/-])(X11|Xorg|Wayland)(?![\w-])/i);
+  if (session && !existing.has('X11') && !existing.has('Wayland')) {
+    labels.add(session[1].toLowerCase() === 'wayland' ? 'Wayland' : 'X11');
   }
+  if (!request && /修复方案|解决方案|附补丁/.test(title)) labels.add('附修复建议');
   return { labels: [...labels].filter(name => !existing.has(name)) };
 }
 
 async function ensureLabels(api, repo, labels) {
   const { data } = await api.listLabelsForRepo({ ...repo, per_page: 100 });
   const known = new Set(data.map(label => label.name));
-  for (const name of [...labels, '待复测']) {
+  for (const name of new Set([...labels, ...Object.keys(statusColors)])) {
     if (known.has(name) || !labelColors[name]) continue;
     try {
       await api.createLabel({ ...repo, name, color: labelColors[name] });
@@ -97,40 +89,46 @@ async function ensureLabels(api, repo, labels) {
   }
 }
 
+async function setStatus(api, repo, issue, name) {
+  const target = { ...repo, issue_number: issue.number };
+  const current = issue.labels.map(label => label.name).filter(label => Object.hasOwn(statusColors, label));
+  if (!current.includes(name)) await api.addLabels({ ...target, labels: [name] });
+  for (const previous of current) {
+    if (previous !== name) await api.removeLabel({ ...target, name: previous });
+  }
+}
+
 async function handleIssue(github, context) {
   const api = github.rest.issues;
   const repo = context.repo;
   const target = { ...repo, issue_number: context.issue.number };
   const { data: issue } = await api.get(target);
-  if (!eligible(issue) || issue.user.id !== context.payload.sender.id) return;
-
-  if (context.payload.action !== 'opened') {
-    const waiting = issue.labels.map(label => label.name).filter(name => name === '待补充' || name === '待复测');
-    for (const name of waiting) {
-      if (context.eventName === 'issues') {
-        if (name !== '待补充' || !context.payload.changes?.body) continue;
-        const body = issue.body ?? '';
-        if (needsInfo(issue.title, body, formFields(body))) continue;
-      }
-      await api.removeLabel({ ...target, name });
+  if (!eligible(issue)) return;
+  const { action, label, sender, changes } = context.payload;
+  const labels = new Set(issue.labels.map(item => item.name));
+  const atEvent = new Set(context.payload.issue.labels.map(item => item.name));
+  if (action === 'labeled') {
+    const newer = [...labels].some(name => Object.hasOwn(statusColors, name) && !atEvent.has(name));
+    if (!newer && Object.hasOwn(statusColors, label.name) && labels.has(label.name)) {
+      await setStatus(api, repo, issue, label.name);
     }
     return;
   }
-
-  await applyTriage(api, repo, issue);
+  if (issue.user.id !== sender.id) return;
+  if (action === 'opened') return applyTriage(api, repo, issue);
+  if (labels.has('待发布')) return;
+  // An older queued reply must not acknowledge a request that was made later.
+  const wasWaiting = name => labels.has(name) && atEvent.has(name);
+  const reply = action === 'created' && (wasWaiting('待复测') || wasWaiting('待补充'));
+  const edit = action === 'edited' && changes?.body && wasWaiting('待补充');
+  if (reply || edit) await setStatus(api, repo, issue, '待跟进');
 }
 
 async function applyTriage(api, repo, issue) {
   const { labels } = triage(issue);
   if (!labels.length) return '无变更';
   await ensureLabels(api, repo, labels);
-  const target = { ...repo, issue_number: issue.number };
-  if (labels.includes('待补充')) {
-    // Avoid marking a report as waiting if someone just replied or edited it.
-    const { data: latest } = await api.get(target);
-    if (!eligible(latest) || latest.comments || latest.updated_at !== issue.updated_at) return '跳过';
-  }
-  await api.addLabels({ ...target, labels });
+  await api.addLabels({ ...repo, issue_number: issue.number, labels });
   return '只加标签';
 }
 
@@ -154,7 +152,7 @@ async function handleHistory(github, repo, through) {
   return result;
 }
 
-module.exports = { handleIssue, handleHistory, triage };
+module.exports = { eligible, ensureLabels, handleIssue, handleHistory, setStatus, triage };
 
 // Local replay reads a GitHub REST issue list from stdin and never calls the GitHub client.
 if (require.main === module) {

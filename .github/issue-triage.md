@@ -1,34 +1,62 @@
 # Issue 处理
 
-从[需要跟进的问题](https://github.com/pujx233/wecom-linux/issues?q=is:open+is:issue+-label:待补充+-label:待复测)中优先排查桌面会话退出、企业微信卡死、升级后无法启动等问题。按桌面、会话类型和触发操作核对[已有记录](../docs/issue-review.md)，必要时在[实机清单](../tests/REAL-CLIENT.md)中查找复现步骤。
+先看[需要跟进的问题][inbox]，优先排查桌面会话退出、企业微信卡死、升级后无法启动等故障。
+按桌面、会话和触发操作核对[已有记录](../docs/issue-review.md)与[实机清单](../tests/REAL-CLIENT.md)。
 
-## 分类与跟进
+## 新反馈
 
-| 情况 | 机器人处理 | 维护者跟进 |
+提交者新建 Issue 时，[分类脚本](scripts/issue-triage.cjs)按功能、桌面和会话类型补标签。
+标题已写明操作时，正文只有截图或「如题」也可以正常分类。需要补充信息时，由维护者询问具体缺少的内容。
+
+打开 [Issue similarity][similarity] 中对应编号的运行摘要，查看相似问题。新建或由提交者编辑 Issue 时，
+机器人对比编号更小的开放和已关闭问题，不发表查重评论。相似度高的两条反馈可能发生在不同桌面，
+也可能涉及修复后的回归。合并或关闭前要核对操作、版本和验证范围。
+
+## 状态流转
+
+在 Issue 右侧的 Labels 中选择一个状态。机器人移除其他状态，保留功能和环境标签。
+
+| 状态 | 何时使用 | 后续处理 |
 | --- | --- | --- |
-| 新反馈 | 从标题和表单识别功能、桌面和故障类型，添加对应标签 | 核对是否有相同环境和复现步骤 |
-| 信息不全 | 对缺少环境信息或复现步骤的故障标记 `待补充` | 查看[待补充的问题](https://github.com/pujx233/wecom-linux/issues?q=is:open+is:issue+label:待补充)，按需向提交者询问 |
-| 附带解决方案 | 按标题标记 `附修复建议` | 对照修复前后的表现，验证方案 |
-| 已有修复包 | 不自动关闭 Issue | 贴出版本、下载链接和需要复测的操作，标记 `待复测` |
+| 待补充 | 维护者已提出具体问题 | 提交者回复或编辑正文后转为待跟进 |
+| 待发布 | 维护者希望发版后邀请原作者复测 | 版本匹配且通知成功后转为待复测 |
+| 待复测 | 已提供可用安装包，请提交者复测 | 提交者回复后转为待跟进 |
+| 待跟进 | 有新反馈需要维护者判断 | 核对复测结果，决定继续排查或关闭 |
 
-提交者回复后，机器人移除 `待补充` 和 `待复测`。提交者编辑正文补齐信息时，只移除 `待补充`。
+## 发版与复测
 
-在报告环境或等价环境按原步骤复测通过后，注明版本和结果，再关闭 Issue。只在其他桌面验证过时，写清实际环境和还需复测的步骤。
+1. 给需要通知的开放 Issue 加上 `待发布`。在发布标签对应的 [CHANGELOG.md](../CHANGELOG.md) 中，
+   用 `## 5.0.13.8035-13` 这样的版本标题，每条更新用 `- ` 开头，行末附本仓库的 Issue 链接。
+2. 需要指定复测操作或补充未列入变更日志的环境时，在 GitHub Release 描述中单独写一行，
+   例如 `- 复测 #34 请在 KDE X11 下最小化主窗口，再单击任务栏图标，检查能否恢复。`。这行内容优先于变更日志。
+3. 上传对应版本的 `com.qq.wecom.spark_<版本>_amd64.deb`，发布正式版。`v` 后的版本号须与变更日志一致。
 
-## 本地预览
+[Issue release][release] 只处理最新正式版。只有同时标记 `待发布` 且有本版对应条目的 Issue 才会收到通知。
+评论包含 Release 链接和本次改动或指定的复测操作。同版重跑会检查已发评论。已关闭、已锁定的问题和 PR 均跳过。
 
-在仓库根目录运行以下命令。[分类脚本](scripts/issue-triage.cjs)从标准输入读取 GitHub 返回的列表，忽略 PR，输出拟添加的标签，不写入 GitHub。
+如果发布时安装包还没上传完成，或发布流程未触发通知，可在 **Issue release → Run workflow** 选择
+`main`，填入正式版标签。默认仅预览，勾选发送后才补发。机器人不会自动关闭 Issue。
+
+## 工作流和验证
+
+仓库变量 `ISSUE_TRIAGE_ENABLED` 设为 `true` 时启用上述工作流。更新主分支的机器人脚本或工作流时，
+[Issue triage][triage] 运行单测并初始化状态和会话标签。在该工作流手动填写截止编号，可为历史开放问题补分类，
+不会补发评论或修改跟进状态。
+
+查重在 GitHub Actions 上运行 [BGE 中文模型](https://huggingface.co/BAAI/bge-small-zh-v1.5)。
+[下载脚本](scripts/issue-model.sh)固定 ONNX 版本并校验文件。标题和带复现步骤的标题各占一半权重，
+只展示分数达到 0.72 的前两条候选。手动运行 **Issue similarity** 时填入编号可查看单条，填 0 可回放全部。
+工作流只有读取权限，模型下载或推理失败不影响分类和复测通知。
+
+在仓库根目录运行以下命令检查分类和通知，预览数据按需替换为完整的 GitHub REST Issue 列表。
 
 ```sh
-node --test .github/scripts/issue-triage.test.cjs
+node --test .github/scripts/issue-*.test.cjs
 curl -fsSL 'https://api.github.com/repos/pujx233/wecom-linux/issues?state=all&per_page=100' |
   node .github/scripts/issue-triage.cjs
 ```
 
-## 自动处理与历史反馈
-
-[问题反馈](ISSUE_TEMPLATE/1-bug.yml)和[功能建议](ISSUE_TEMPLATE/2-feature.yml)表单随默认分支生效。分类脚本按字段标题读取正文，改名时需同步检查脚本中的匹配条件。
-
-仓库变量 `ISSUE_TRIAGE_ENABLED` 设为 `true` 后，[Issue triage](workflows/issue-triage.yml) 工作流只管理标签，不发布评论。日常触发只处理当前 Issue。已有评论或标记为 `待复测` 的问题不会再补加 `待补充`。
-
-要补处理历史反馈，在 Actions 中打开 **Issue triage**，选择 `main` 分支，点击 **Run workflow**，填入截止编号。工作流会分页读取该编号及以前的问题，只处理用户提交、仍开放且未锁定的 Issue。重复执行时只补缺少的标签。
+[inbox]: https://github.com/pujx233/wecom-linux/issues?q=is:open+is:issue+-label:待发布+-label:待补充+-label:待复测
+[triage]: https://github.com/pujx233/wecom-linux/actions/workflows/issue-triage.yml
+[similarity]: https://github.com/pujx233/wecom-linux/actions/workflows/issue-similarity.yml
+[release]: https://github.com/pujx233/wecom-linux/actions/workflows/issue-release.yml

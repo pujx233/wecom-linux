@@ -2,7 +2,12 @@ name: Issue triage
 
 on:
   issues:
-    types: [opened, edited]
+    types: [opened, edited, labeled]
+  push:
+    branches: [main]
+    paths:
+      - '.github/scripts/issue-*'
+      - '.github/workflows/issue-*.yml'
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -17,7 +22,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: issue-triage-${{ github.event.issue.number || 'history' }}
+  group: issue-triage-${{ github.event.issue.number || github.event_name }}-${{ github.event.action }}
   cancel-in-progress: false
 
 jobs:
@@ -25,10 +30,13 @@ jobs:
     if: >-
       github.repository == 'pujx233/wecom-linux' &&
       vars.ISSUE_TRIAGE_ENABLED == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event_name != 'workflow_dispatch' && !github.event.issue.pull_request &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event.issue && !github.event.issue.pull_request &&
         github.event.issue.state == 'open' && github.event.issue.user.type == 'User' &&
-        github.event.sender.id == github.event.issue.user.id))
+        ((github.event.action == 'labeled' &&
+          contains(fromJSON('["待补充","待发布","待复测","待跟进"]'), github.event.label.name)) ||
+         (github.event.action != 'labeled' && github.event.sender.id == github.event.issue.user.id))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,11 +44,16 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - name: Test classification, status changes and release notices
+        if: github.event_name == 'push'
+        run: node --test .github/scripts/issue-*.test.cjs
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
-            const { handleIssue, handleHistory } = require('./.github/scripts/issue-triage.cjs')
-            if (context.eventName === 'workflow_dispatch') {
+            const { handleIssue, handleHistory, ensureLabels } = require('./.github/scripts/issue-triage.cjs')
+            if (context.eventName === 'push') {
+              await ensureLabels(github.rest.issues, context.repo, ['X11', 'Wayland'])
+            } else if (context.eventName === 'workflow_dispatch') {
               const result = await handleHistory(github, context.repo, Number(context.payload.inputs.through))
               await core.summary.addHeading('历史 issue 处理结果').addTable([
                 ['处理方式', 'Issue'],
