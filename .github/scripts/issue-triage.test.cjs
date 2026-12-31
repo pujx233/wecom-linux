@@ -19,54 +19,41 @@ const filled = [
 
 test('a complete report only gets relevant labels, preserving existing ones', () => {
   const issue = report('内置邮件关窗卡死', { body: filled, labels: [{ name: 'bug' }, { name: 'help wanted' }] });
-  const { labels, reply } = triage(issue, []);
-  assert.equal(reply, '');
+  const { labels } = triage(issue);
   assert.ok(['内置邮件', '崩溃与卡死', 'KDE'].every(label => labels.includes(label)));
-  assert.ok(!labels.includes('bug') && !labels.includes('help wanted'));
+  assert.ok(!labels.includes('bug') && !labels.includes('help wanted') && !labels.includes('待补充'));
 });
 
-test('a sparse taskbar report references only older open issues with the same symptom', () => {
-  const issue = report('GNOME 任务栏新消息不闪烁');
-  const similar = report('Xfce 任务栏来消息不会闪动提醒，状态栏有提醒', { number: 10 });
-  const history = [
-    issue, similar, report('新消息不弹出 Plasma 通知', { number: 11 }),
-    report('托盘图标闪烁时出现黑色方块', { number: 12 }),
-    { ...similar, number: 15, state: 'closed' }, { ...similar, number: 16, pull_request: {} },
-    { ...similar, number: 17, labels: [{ name: 'enhancement' }] }, { ...similar, number: 51 },
-  ];
-  const { labels, reply } = triage(issue, history);
-  assert.ok(['GNOME', '消息提醒', '待补充'].every(name => labels.includes(name)));
-  assert.deepEqual(reply.match(/#\d+/g), ['#10']);
-  assert.match(reply, /安装包版本/);
-  assert.doesNotMatch(reply, /桌面环境/);
-  assert.doesNotMatch(triage(similar, []).reply, /托盘图标是否会闪/);
+test('reports with only a screenshot or RT keep the waiting label', () => {
+  for (const steps of ['<img src="test.png">', 'RT']) {
+    const body = filled.replace('关掉邮件写信窗口后，主界面卡死。', steps);
+    const { labels } = triage(report('快捷键无法呼出主界面', { body }));
+    assert.ok(labels.includes('待补充') && labels.includes('KDE'));
+  }
 });
 
-test('plain reports request only missing details, without repeating untrusted text', () => {
-  const issue = report('锁屏后有两个窗口 @someone', { body: 'NixOS 27.05 KDE Wayland，锁屏恢复后出现两个窗口。' });
-  const { reply } = triage(issue, []);
-  assert.match(reply, /安装包版本/);
-  assert.doesNotMatch(reply, /@someone|会话类型|桌面环境|发行版/);
-  assert.match(triage(report('打开微盘闪烁', { body: null }), []).reply, /操作/);
-  const xfce = triage(report('Xfce 资料卡一直闪烁，GNOME 下不会'), []);
+test('plain reports retain desktop and missing information labels', () => {
+  const issue = report('锁屏后有两个窗口', { body: 'NixOS 27.05 KDE Wayland，锁屏恢复后出现两个窗口。' });
+  assert.ok(triage(issue).labels.includes('待补充'));
+  assert.ok(triage(report('打开微盘闪烁', { body: null })).labels.includes('待补充'));
+  const xfce = triage(report('Xfce 资料卡一直闪烁，GNOME 下不会'));
   assert.ok(xfce.labels.includes('Xfce') && !xfce.labels.includes('GNOME'));
 });
 
-test('no boilerplate on discussions, proposed fixes or feature requests', () => {
-  const solution = triage(report('共享屏幕黑屏的修复方案'), []);
-  assert.equal(solution.reply, '');
-  assert.ok(solution.labels.includes('附修复建议'));
-  assert.equal(triage(report('窗口消失', { comments: 1 }), []).reply, '');
+test('discussions, proposed fixes and feature requests do not get a waiting label', () => {
+  const solution = triage(report('共享屏幕黑屏的修复方案'));
+  assert.ok(solution.labels.includes('附修复建议') && !solution.labels.includes('待补充'));
+  assert.ok(!triage(report('窗口消失', { comments: 1 })).labels.includes('待补充'));
   for (const name of ['enhancement', 'question', 'documentation', '待复测']) {
-    const { reply, labels } = triage(report('窗口布局', { labels: [{ name }] }), []);
-    assert.equal(reply, '');
+    const { labels } = triage(report('窗口布局', { labels: [{ name }] }));
+    assert.ok(!labels.includes('待补充'));
     if (name !== '待复测') assert.ok(!labels.includes('bug'));
   }
 });
 
 test('ignore pull requests, bots, locked and closed reports', () => {
   for (const extra of [{ pull_request: {} }, { user: { type: 'Bot' } }, { locked: true }, { state: 'closed' }]) {
-    assert.deepEqual(triage(report('窗口异常', extra), []), { labels: [], reply: '' });
+    assert.deepEqual(triage(report('窗口异常', extra)), { labels: [] });
   }
 });
 
@@ -82,10 +69,7 @@ function simulate(issue) {
       issue.labels.push(...labels.map(name => ({ name })));
     },
     removeLabel: async ({ name }) => calls.push(['remove', name]),
-    createComment: async ({ body }) => {
-      calls.push(['reply', body]);
-      issue.comments++;
-    },
+    createComment: () => assert.fail('Issue triage must never post comments'),
   };
   const run = (action, sender = 1) => handleIssue({ rest: { issues: api } }, {
     eventName: action === 'created' ? 'issue_comment' : 'issues',
@@ -107,23 +91,25 @@ test('manual history respects the cutoff, skips closed issues and PRs, and is sa
   const repo = { owner: 'test', repo: 'issues' };
   await assert.rejects(handleHistory(github, repo, 0));
   assert.deepEqual(await handleHistory(github, repo, 50), {
-    '已回复': [50], '只加标签': [], '无变更': [], '跳过': [49, 47],
+    '只加标签': [50], '无变更': [], '跳过': [49, 47],
   });
   const count = calls.length;
   assert.deepEqual((await handleHistory(github, repo, 50))['无变更'], [50]);
   assert.equal(calls.length, count);
 });
 
-test('re-running an opening event adds labels and replies only once', async () => {
-  const { calls, run } = simulate(report('任务栏新消息无提醒'));
+test('opening an issue adds labels once without posting comments or looking up similar issues', async () => {
+  const { api, calls, run } = simulate(report('GNOME 任务栏新消息无提醒'));
+  api.listForRepo = assert.fail;
   await run('opened');
   await run('opened');
-  assert.equal(calls.filter(([kind]) => kind === 'reply').length, 1);
-  assert.equal(calls.filter(([kind]) => kind === 'add').length, 1);
+  const added = calls.filter(([kind]) => kind === 'add');
+  assert.equal(added.length, 1);
+  assert.ok(['GNOME', '消息提醒', '待补充'].every(name => added[0].includes(name)));
   assert.ok(!calls.some(([kind, name]) => kind === 'create' && name === 'bug'));
 });
 
-test('skip a pending reply if someone has already responded during classification', async () => {
+test('skip the waiting label if someone has already responded during classification', async () => {
   const issue = report('窗口卡死', { labels: [{ name: 'bug' }] });
   const api = {
     get: async () => ({ data: { ...issue } }),
@@ -151,7 +137,7 @@ test('an author reply returns a waiting issue to the maintainer without another 
   }
 });
 
-test('a partial body edit keeps the request open until the missing information is supplied', async () => {
+test('a partial body edit keeps the waiting label until the missing information is supplied', async () => {
   const issue = report('内置邮件卡死', { labels: [{ name: '待补充' }] });
   const { calls, run } = simulate(issue);
   await run('edited');

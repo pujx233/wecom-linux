@@ -34,63 +34,30 @@ function formFields(body) {
   return fields;
 }
 
-// Only match specific symptoms. Desktop names and broad area labels alone are too ambiguous.
-function symptom(title) {
-  if (/任务栏/.test(title) && /消息/.test(title) && /不[会再]?闪|无提醒|没有?提醒/.test(title)) {
-    return 'taskbar-alert';
-  }
-  if (/托盘/.test(title) && /黑块|黑色方块/.test(title)) return 'tray-black';
-  if (/共享屏幕|屏幕共享/.test(title) && /黑屏/.test(title)) return 'share-black';
-  if (/截[图屏]/.test(title) && /黑屏/.test(title)) return 'capture-black';
-  if (/切换工作区/.test(title) && /最小化/.test(title)) return 'workspace-minimize';
-  if (/锁屏/.test(title) && /[两2]个窗口/.test(title)) return 'lock-duplicate';
-  return null;
-}
-
-function missingInfo(title, body, fields) {
+function needsInfo(title, body, fields) {
   const text = title + '\n' + body;
-  const needs = [];
-  if (!fields.has('安装包版本') && !/\d+\.\d+\.\d+\.\d{3,}/.test(text)) {
-    needs.push('安装包版本（DEB 用户可运行 `dpkg-query -W com.qq.wecom.spark` 查看）');
-  }
+  if (!fields.has('安装包版本') && !/\d+\.\d+\.\d+\.\d{3,}/.test(text)) return true;
   if (!fields.has('发行版和桌面环境')) {
-    if (!distro.test(text)) needs.push('发行版和版本号');
-    if (!desktop.test(text) && !/niri|sway|hyprland|cinnamon|lxqt|dde/i.test(text)) needs.push('桌面环境');
+    if (!distro.test(text)) return true;
+    if (!desktop.test(text) && !/niri|sway|hyprland|cinnamon|lxqt|dde/i.test(text)) return true;
   }
-  if (!fields.has('会话类型') && !/wayland|\bx11\b|xorg/i.test(text)) {
-    needs.push('会话类型（Wayland 或 X11）');
-  }
+  if (!fields.has('会话类型') && !/wayland|\bx11\b|xorg/i.test(text)) return true;
   const steps = fields.get('怎么操作会出现问题') ?? (fields.has('安装包版本') ? '' : body);
   const description = steps.replace(/<img\b[^>]*>|!\[[^\]]*\]\([^)]*\)/gi, '').trim();
-  if (/^(rt|如题|同上|见图|如图)?[。.!！]*$/i.test(description)) {
-    if (symptom(title) === 'taskbar-alert') {
-      needs.push(/托盘|状态栏/.test(title) ? '收到消息时主窗口是最小化了，还是被其他窗口挡住了' :
-        '收到消息时主窗口的状态，以及托盘图标是否会闪');
-    } else if (/任务栏|最小化|切到其他窗口/.test(title)) {
-      needs.push('用 Alt+Tab 能否正常切换企业微信和其他窗口');
-    } else if (/资料卡|悬停/.test(title)) {
-      needs.push('移开鼠标后资料卡是否还会闪烁');
-    } else if (/偶发|有时|不是每次|经常/.test(title)) {
-      needs.push('最近一次出现问题时的操作步骤');
-    } else {
-      needs.push('出现问题前的操作，以及每次操作是否都会出现这个现象');
-    }
-  }
-  return needs;
+  return /^(rt|如题|同上|见图|如图)?[。.!！]*$/i.test(description);
 }
 
 function eligible(issue) {
   return !issue.pull_request && !issue.locked && issue.state === 'open' && issue.user.type === 'User';
 }
 
-function triage(issue, history) {
-  if (!eligible(issue)) return { labels: [], reply: '' };
-  const { title, number } = issue;
+function triage(issue) {
+  if (!eligible(issue)) return { labels: [] };
+  const { title } = issue;
   const body = issue.body ?? '';
   const fields = formFields(body);
   const existing = new Set(issue.labels.map(label => label.name));
   const labels = new Set();
-  const messages = [];
   const subject = title + '\n' + (fields.get('怎么操作会出现问题') ?? fields.get('希望怎么改') ?? '');
   for (const [area, pattern] of Object.entries(areas)) {
     if (pattern.test(subject)) labels.add(area);
@@ -110,25 +77,10 @@ function triage(issue, history) {
 
   const solution = !request && /修复方案|解决方案|附补丁/.test(title);
   if (solution) labels.add('附修复建议');
-  if (bug && !solution && !issue.comments && !existing.has('待复测')) {
-    const needs = missingInfo(title, body, fields);
-    if (needs.length) {
-      labels.add('待补充');
-      messages.push(needs.length === 1 ? '麻烦补充一下' + needs[0] + '。' :
-        '方便补充下面几项吗？这样可以按相同环境复现。\n\n' + needs.map(item => '- ' + item).join('\n'));
-    }
-    const key = symptom(title);
-    if (key) {
-      const related = history.filter(item => item.number < number && eligible(item) &&
-        !item.labels.some(label => label.name === 'enhancement') && symptom(item.title) === key)
-        .sort((a, b) => b.number - a.number).slice(0, 2);
-      if (related.length) {
-        const links = related.map(item => '#' + item.number).join('、');
-        messages.push(links + ' 也提到了类似现象。如果触发条件不同，可以在这里补充差异。');
-      }
-    }
+  if (bug && !solution && !issue.comments && !existing.has('待复测') && needsInfo(title, body, fields)) {
+    labels.add('待补充');
   }
-  return { labels: [...labels].filter(name => !existing.has(name)), reply: messages.join('\n\n') };
+  return { labels: [...labels].filter(name => !existing.has(name)) };
 }
 
 async function ensureLabels(api, repo, labels) {
@@ -158,31 +110,28 @@ async function handleIssue(github, context) {
       if (context.eventName === 'issues') {
         if (name !== '待补充' || !context.payload.changes?.body) continue;
         const body = issue.body ?? '';
-        if (missingInfo(issue.title, body, formFields(body)).length) continue;
+        if (needsInfo(issue.title, body, formFields(body))) continue;
       }
       await api.removeLabel({ ...target, name });
     }
     return;
   }
 
-  const history = symptom(issue.title) && !issue.comments ?
-    (await api.listForRepo({ ...repo, state: 'open', sort: 'created', direction: 'desc', per_page: 100 })).data : [];
-  await applyTriage(api, repo, issue, history);
+  await applyTriage(api, repo, issue);
 }
 
-async function applyTriage(api, repo, issue, history) {
+async function applyTriage(api, repo, issue) {
+  const { labels } = triage(issue);
+  if (!labels.length) return '无变更';
+  await ensureLabels(api, repo, labels);
   const target = { ...repo, issue_number: issue.number };
-  const { labels, reply } = triage(issue, history);
-  if (labels.length) await ensureLabels(api, repo, labels);
-  if (reply) {
-    // A maintainer or reporter may have intervened while labels were being prepared.
+  if (labels.includes('待补充')) {
+    // Avoid marking a report as waiting if someone just replied or edited it.
     const { data: latest } = await api.get(target);
     if (!eligible(latest) || latest.comments || latest.updated_at !== issue.updated_at) return '跳过';
   }
-  if (labels.length) await api.addLabels({ ...target, labels });
-  if (reply) await api.createComment({ ...target, body: reply });
-  if (reply) return '已回复';
-  return labels.length ? '只加标签' : '无变更';
+  await api.addLabels({ ...target, labels });
+  return '只加标签';
 }
 
 async function handleHistory(github, repo, through) {
@@ -192,13 +141,12 @@ async function handleHistory(github, repo, through) {
     ...repo, state: 'all', sort: 'created', direction: 'desc', per_page: 100,
   });
   const issues = all.filter(item => !item.pull_request && item.number <= through);
-  const history = issues.filter(eligible).slice(0, 100);
-  const result = { '已回复': [], '只加标签': [], '无变更': [], '跳过': [] };
+  const result = { '只加标签': [], '无变更': [], '跳过': [] };
   for (const item of issues) {
     let action = '跳过';
     if (eligible(item)) {
       const { data: issue } = await api.get({ ...repo, issue_number: item.number });
-      if (eligible(issue)) action = await applyTriage(api, repo, issue, history);
+      if (eligible(issue)) action = await applyTriage(api, repo, issue);
     }
     result[action].push(item.number);
     console.log('#' + item.number, action);
@@ -212,7 +160,7 @@ module.exports = { handleIssue, handleHistory, triage };
 if (require.main === module) {
   const issues = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
   const preview = issues.filter(issue => !issue.pull_request).map(issue => ({
-    number: issue.number, state: issue.state, ...triage(issue, issues),
+    number: issue.number, state: issue.state, ...triage(issue),
   }));
   console.log(JSON.stringify(preview, null, 2));
 }
