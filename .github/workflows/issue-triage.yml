@@ -21,10 +21,6 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: issue-triage-${{ github.event.issue.number || github.event_name }}-${{ github.event.action }}
-  cancel-in-progress: false
-
 jobs:
   triage:
     if: >-
@@ -33,10 +29,15 @@ jobs:
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event.issue && !github.event.issue.pull_request &&
-        github.event.issue.state == 'open' && github.event.issue.user.type == 'User' &&
+        github.event.issue.state == 'open' && !github.event.issue.locked && github.event.issue.user.type == 'User' &&
         ((github.event.action == 'labeled' &&
           contains(fromJSON('["待补充","待发布","待复测","待跟进"]'), github.event.label.name)) ||
-         (github.event.action != 'labeled' && github.event.sender.id == github.event.issue.user.id))))
+         (github.event.action == 'edited' && (github.event.changes.title || github.event.changes.body)) ||
+         (github.event.action == 'opened' || github.event.action == 'created') &&
+          github.event.sender.id == github.event.issue.user.id)))
+    concurrency:
+      group: wecom-issue-writes
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -52,7 +53,7 @@ jobs:
           script: |
             const { handleIssue, handleHistory, ensureLabels } = require('./.github/scripts/issue-triage.cjs')
             if (context.eventName === 'push') {
-              await ensureLabels(github.rest.issues, context.repo, ['X11', 'Wayland'])
+              await ensureLabels(github.rest.issues, context.repo, ['X11', 'Wayland', '相似候选'])
             } else if (context.eventName === 'workflow_dispatch') {
               const result = await handleHistory(github, context.repo, Number(context.payload.inputs.through))
               await core.summary.addHeading('历史 issue 处理结果').addTable([

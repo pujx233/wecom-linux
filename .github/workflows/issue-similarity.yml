@@ -1,5 +1,7 @@
 name: Issue similarity
-run-name: 相似问题 ${{ github.event.issue.number && format('#{0}', github.event.issue.number) || '历史回放' }}
+run-name: >-
+  相似问题 ${{ (github.event.issue.number || inputs.number) &&
+  format('#{0}', github.event.issue.number || inputs.number) || '历史回放' }}
 
 on:
   issues:
@@ -21,17 +23,19 @@ permissions:
   contents: read
   issues: read
 
-concurrency:
-  group: issue-similarity-${{ github.event.issue.number || github.event_name }}
-  cancel-in-progress: true
-
 jobs:
   compare:
     if: >-
       github.repository == 'pujx233/wecom-linux' && vars.ISSUE_TRIAGE_ENABLED == 'true' &&
       (github.event_name != 'issues' ||
        (github.event.issue.state == 'open' && !github.event.issue.locked &&
-        github.event.issue.user.type == 'User' && github.event.sender.id == github.event.issue.user.id))
+        github.event.issue.user.type == 'User' &&
+        (github.event.action == 'opened' || github.event.changes.title || github.event.changes.body)))
+    concurrency:
+      group: issue-similarity-${{ github.event_name }}-${{ github.event.issue.number || inputs.number || 0 }}
+      cancel-in-progress: true
+    outputs:
+      matched: ${{ steps.search.outputs.matched }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -39,6 +43,13 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - name: Cache model and Python downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            model
+            ~/.cache/pip
+          key: issue-model-${{ runner.os }}-${{ hashFiles('.github/scripts/issue-model.*') }}
       - name: Read open and closed issues
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
@@ -46,16 +57,45 @@ jobs:
             const all = await github.paginate(github.rest.issues.listForRepo, {
               ...context.repo, state: 'all', per_page: 100
             })
-            const reports = all.filter(i => !i.pull_request)
+            const current = context.payload.issue
+            const reports = all.filter(i => !i.pull_request && i.number !== current?.number)
               .map(({number, title, body, state}) => ({number, title, body, state}))
+            if (current) reports.push(current)
             require('node:fs').writeFileSync('issues.json', JSON.stringify(reports))
       - name: Compare with earlier reports
+        id: search
         env:
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.number || 0 }}
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --only-binary :all: -r .github/scripts/issue-model.txt
           bash .github/scripts/issue-model.sh model
-          .venv/bin/python .github/scripts/issue-similarity.test.py
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            .venv/bin/python .github/scripts/issue-similarity.test.py
+          fi
           .venv/bin/python .github/scripts/issue-similarity.py --model model --issue "$ISSUE_NUMBER" \
-            < issues.json >> "$GITHUB_STEP_SUMMARY"
+            --output "$GITHUB_OUTPUT" < issues.json >> "$GITHUB_STEP_SUMMARY"
+
+  label:
+    needs: compare
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: wecom-issue-writes
+      queue: max
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          MATCHED: ${{ needs.compare.outputs.matched }}
+        with:
+          script: |
+            const { markSimilarity } = require('./.github/scripts/issue-triage.cjs')
+            await markSimilarity(github, context, process.env.MATCHED)

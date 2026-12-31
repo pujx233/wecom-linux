@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { ensureLabels, handleIssue, handleHistory, setStatus, triage } = require('./issue-triage.cjs');
+const { ensureLabels, handleIssue, handleHistory, markSimilarity, setStatus, triage } = require('./issue-triage.cjs');
 
 const repo = { owner: 'test', repo: 'issues' };
 
@@ -78,11 +78,19 @@ test('ignore pull requests, bots, locked and closed reports', () => {
   }
 });
 
-function simulate(issue) {
+const bot = 'github-actions[bot]';
+
+function labeled(name, id, login = 'maintainer') {
+  return { id, actor: { login }, event: 'labeled', label: { name }, created_at: '2026-12-31T00:00:0' + id + 'Z' };
+}
+
+function simulate(issue, events = [], comments = []) {
   const calls = [];
   const api = {
     get: async () => ({ data: issue }),
-    listForRepo: async () => ({ data: [issue] }),
+    listForRepo: () => [issue],
+    listEvents: () => events,
+    listComments: () => comments,
     listLabelsForRepo: async () => ({ data: [{ name: 'bug' }] }),
     createLabel: async ({ name }) => calls.push(['create', name]),
     addLabels: async ({ labels }) => {
@@ -95,19 +103,45 @@ function simulate(issue) {
     },
     createComment: () => assert.fail('Issue triage must never post comments'),
   };
-  const run = (action, sender = 1, extra = {}) => handleIssue({ rest: { issues: api } }, {
+  const github = { rest: { issues: api }, paginate: (fn, args) => fn(args) };
+  const run = (action, sender = 1, extra = {}) => handleIssue(github, {
     eventName: action === 'created' ? 'issue_comment' : 'issues',
     issue, repo, payload: { issue, action, sender: { id: sender }, ...extra },
   });
-  return { api, calls, run };
+  return { api, calls, run, github };
 }
+
+test('similarity only toggles the bot label for the version of the report it compared', async () => {
+  const issue = report('主窗口无法还原', { labels: [{ name: '待发布' }] });
+  const events = [];
+  const { github, calls } = simulate(issue, events);
+  const context = { eventName: 'issues', repo, payload: { issue: { ...issue } } };
+  await markSimilarity(github, { ...context, eventName: 'workflow_dispatch' }, 'true');
+  await markSimilarity(github, context, '');
+  await markSimilarity(github, context, 'true');
+  events.push(labeled('相似候选', 1, bot));
+  await markSimilarity(github, context, 'true');
+  issue.body = '补充另一个问题';
+  await markSimilarity(github, context, 'false');
+  assert.deepEqual(calls, [['add', '相似候选']]);
+  context.payload.issue.body = issue.body;
+  await markSimilarity(github, context, 'false');
+  assert.deepEqual(calls[1], ['remove', '相似候选']);
+  assert.deepEqual(issue.labels, [{ name: '待发布' }]);
+  events.push({ ...labeled('相似候选', 2), event: 'unlabeled' });
+  await markSimilarity(github, context, 'true');
+  events.push(labeled('相似候选', 3));
+  issue.labels.push({ name: '相似候选' });
+  await markSimilarity(github, context, 'false');
+  assert.equal(calls.length, 2);
+});
 
 test('manual history respects the cutoff, skips closed issues and PRs, and is safe to rerun', async () => {
   const issue = report('Xfce 任务栏新消息不会闪', { labels: [{ name: '待发布' }] });
   const { api, calls } = simulate(issue);
   const github = {
     rest: { issues: api },
-    paginate: async () => [
+    paginate: async fn => fn === api.listEvents ? [] : [
       { ...issue, number: 51 }, issue, { ...issue, number: 49, state: 'closed' },
       { ...issue, number: 48, pull_request: {} }, { ...issue, number: 47, locked: true },
     ],
@@ -142,9 +176,19 @@ test('initialize all manual status labels once, without any issue', async () => 
   assert.equal(calls.length, 4);
 });
 
+test('initialize the similarity label without treating it as a category or status', async () => {
+  const { api } = simulate();
+  const created = [];
+  api.createLabel = args => created.push(args);
+  await ensureLabels(api, repo, ['相似候选']);
+  const suggestion = created.find(c => c.name === '相似候选');
+  assert.equal(suggestion.description, 'Actions → Issue similarity 查看相似现象，不自动判重');
+});
+
 test('a maintainer label replaces all other statuses and leaves custom labels alone', async () => {
   const issue = report('窗口异常', { labels: ['待补充', '待发布', '待复测', '待跟进', '私有分类'].map(name => ({ name })) });
-  const { calls, run } = simulate(issue);
+  const events = ['待补充', '待复测', '待跟进', '待发布'].map((name, id) => labeled(name, id));
+  const { calls, run } = simulate(issue, events);
   await run('labeled', 2, { label: { name: '私有分类' } });
   assert.deepEqual(calls, []);
   await run('labeled', 2, { label: { name: '待发布' } });
@@ -173,8 +217,20 @@ test('an author reply returns a waiting issue to the maintainer without another 
   }
 });
 
+test('interrupted retest cleanup remains discoverable by release retries', async () => {
+  const issue = report('反馈', { labels: [{ name: '待发布' }, { name: '待复测' }] });
+  const { api } = simulate(issue);
+  const remove = api.removeLabel;
+  api.removeLabel = args => args.name === '待复测' ? Promise.reject(new Error('interrupted')) : remove(args);
+  await assert.rejects(setStatus(api, repo, issue, '待跟进'), /interrupted/);
+  assert.ok(issue.labels.some(label => label.name === '待发布'));
+  api.removeLabel = remove;
+  await setStatus(api, repo, issue, '待跟进');
+  assert.deepEqual(issue.labels, [{ name: '待跟进' }]);
+});
+
 test('only an author body edit moves a request for information to follow-up', async () => {
-  const issue = report('内置邮件卡死', { labels: [{ name: '待补充' }] });
+  const issue = report('反馈', { labels: [{ name: '待补充' }] });
   const { calls, run } = simulate(issue);
   await run('edited', 1, { changes: { title: {} } });
   await run('edited', 2, { changes: { body: {} } });
@@ -185,7 +241,7 @@ test('only an author body edit moves a request for information to follow-up', as
 
 test('author activity preserves pending releases and body edits do not mean a retest', async () => {
   for (const name of ['待发布', '待复测', '待跟进', 'bug']) {
-    const { calls, run } = simulate(report('窗口卡死', { labels: [{ name }] }));
+    const { calls, run } = simulate(report('反馈', { labels: [{ name }] }));
     await run('edited', 1, { changes: { body: {} } });
     if (name !== '待复测') await run('created');
     assert.deepEqual(calls, []);
@@ -193,10 +249,80 @@ test('author activity preserves pending releases and body edits do not mean a re
 });
 
 test('delayed author and label events cannot override a newer request', async () => {
-  const { calls, run } = simulate(report('窗口', { labels: [{ name: '待复测' }, { name: '待发布' }] }));
+  const issue = report('窗口', { labels: [{ name: '待复测' }, { name: '待发布' }] });
+  const { calls, run } = simulate(issue, [labeled('待复测', 1), labeled('待发布', 2)]);
   await run('labeled', 2, { label: { name: '待复测' }, issue: { labels: [{ name: '待复测' }] } });
   assert.deepEqual(calls, []);
   const waiting = simulate(report('窗口', { labels: [{ name: '待复测' }] }));
   await waiting.run('created', 1, { issue: { labels: [] } });
   assert.deepEqual(waiting.calls, []);
+});
+
+test('a new request supersedes the old one even before its label job runs', async () => {
+  const issue = report('反馈', { labels: [{ name: '待复测' }, { name: '待补充' }] });
+  const old = { labels: [{ name: '待补充' }], updated_at: '2026-12-31T00:00:02Z' };
+  const comment = { id: 10, created_at: old.updated_at };
+  const { calls, run } = simulate(issue, [labeled('待复测', 3), labeled('待补充', 1)]);
+  await run('created', 1, { issue: old, comment });
+  await run('edited', 1, { issue: old, changes: { body: {} } });
+  await run('labeled', 2, { label: { name: '待补充' } });
+  assert.deepEqual(calls, []);
+  await run('labeled', 2, { label: { name: '待复测' } });
+  assert.deepEqual(calls, [['remove', '待补充']]);
+  const reselected = simulate(issue, [labeled('待复测', 3)]);
+  await reselected.run('created', 1, { comment });
+  assert.deepEqual(reselected.calls, []);
+});
+
+test('a reply between the retest invitation and label change still counts', async () => {
+  const notice = { id: 20, user: { login: bot }, created_at: '2026-12-31T00:00:02Z',
+    body: '<!-- wecom-retest:v5.0.13.8035-13 -->' };
+  const waiting = { labels: [{ name: '待发布' }] };
+  const reply = { id: 21, created_at: notice.created_at };
+  for (const names of [['待发布'], ['待发布', '待复测'], ['待复测']]) {
+    const issue = report('反馈', { labels: names.map(name => ({ name })) });
+    const events = [labeled('待发布', 1), labeled('待复测', 3, bot)];
+    const { run, calls } = simulate(issue, events, [notice]);
+    await run('created', 1, { issue: waiting, comment: { ...reply, id: 19 } });
+    assert.deepEqual(calls, []);
+    await run('created', 1, { issue: waiting, comment: reply });
+    assert.deepEqual(issue.labels, [{ name: '待跟进' }]);
+  }
+  const selected = simulate(report('反馈', waiting), [labeled('待发布', 4)], [notice]);
+  await selected.run('created', 1, { comment: { ...reply, created_at: '2026-12-31T00:00:05Z' } });
+  assert.deepEqual(selected.calls, []);
+});
+
+test('edit replaces only obsolete bot categories and respects manual changes and other workflows', async () => {
+  const names = ['bug', 'GNOME', 'X11', '文件与微盘', '输入法', '相似候选', '待发布'];
+  const issue = report('内置邮件卡死', { body: filled, labels: names.map(name => ({ name })) });
+  const events = names.map((name, i) => labeled(name, i, bot));
+  events.push(labeled('GNOME', 7), { ...labeled('崩溃与卡死', 8), event: 'unlabeled' });
+  const { run } = simulate(issue, events);
+  await run('edited', 2, { changes: { title: {} } });
+  assert.deepEqual(issue.labels.map(l => l.name), ['bug', 'GNOME', '相似候选', '待发布', '窗口与缩放', '内置邮件', 'Wayland']);
+});
+
+test('editing a report keeps a supported automatic environment alongside another manually reported one', async () => {
+  const names = ['KDE', 'GNOME', 'Wayland', 'X11'];
+  const issue = report('KDE Wayland 问题', { labels: names.map(name => ({ name })) });
+  const { run, calls } = simulate(issue, [labeled('KDE', 1, bot), labeled('Wayland', 2, bot)]);
+  await run('edited', 2, { changes: { body: {} } });
+  assert.deepEqual(calls, []);
+});
+
+test('history only adds classifications and never restores a manually removed label', async () => {
+  const issue = report('窗口消失', { labels: [{ name: '内置邮件' }] });
+  const { github } = simulate(issue, [labeled('内置邮件', 1, bot), { ...labeled('窗口与缩放', 2), event: 'unlabeled' }]);
+  await handleHistory(github, repo, issue.number);
+  assert.deepEqual(issue.labels.map(l => l.name), ['内置邮件', 'bug']);
+});
+
+test('an edit to a feature request only retracts a bug label applied by the bot', async () => {
+  for (const actor of [bot, 'author', 'maintainer']) {
+    const issue = report('建议增加导出功能', { labels: [{ name: 'bug' }] });
+    const { run } = simulate(issue, [labeled('bug', 1, actor)]);
+    await run('edited', 1, { changes: { title: {} } });
+    assert.deepEqual(issue.labels, actor === bot ? [] : [{ name: 'bug' }]);
+  }
 });

@@ -19,8 +19,8 @@ const statusColors = {
   '待跟进': 'FFD8B5',
 };
 
-const labelColors = {
-  ...statusColors,
+const categoryColors = {
+  bug: 'D73A4A',
   ...Object.fromEntries(Object.keys(areas).map(name => [name, 'C5DEF5'])),
   '崩溃与卡死': 'FFB3AC',
   '附修复建议': 'BFDADC',
@@ -28,11 +28,13 @@ const labelColors = {
   X11: 'D4C5F9', Wayland: 'D4C5F9',
 };
 
+const labelColors = { ...categoryColors, ...statusColors, '相似候选': 'BFDADC' };
 const desktopNames = { gnome: 'GNOME', plasma: 'KDE', kde: 'KDE', xfce: 'Xfce' };
+const bot = 'github-actions[bot]';
 
 function formFields(body) {
   const fields = new Map();
-  for (const section of body.split(/^### /m).slice(1)) {
+  for (const section of (body ?? '').split(/^### /m).slice(1)) {
     const [label, ...lines] = section.split(/\r?\n/);
     const value = lines.join('\n').trim();
     if (value && value !== '_No response_') fields.set(label.trim(), value);
@@ -44,7 +46,7 @@ function eligible(issue) {
   return !issue.pull_request && !issue.locked && issue.state === 'open' && issue.user.type === 'User';
 }
 
-function triage(issue) {
+function triage(issue, automatic = new Set()) {
   if (!eligible(issue)) return { labels: [] };
   const { title } = issue;
   const body = issue.body ?? '';
@@ -64,12 +66,16 @@ function triage(issue) {
   const environment = fields.get('发行版和桌面环境');
   const text = environment ? environment + '\n' + subject : title + '\n' + body;
   const desktop = text.match(/\b(GNOME|KDE|Plasma|Xfce)\b/i);
-  if (desktop && !Object.values(desktopNames).some(name => existing.has(name))) {
-    labels.add(desktopNames[desktop[1].toLowerCase()]);
+  const desktopName = desktop && desktopNames[desktop[1].toLowerCase()];
+  // An extra manual environment may describe a second reporter. Keep an existing
+  // automatic tag while the original report still supports it.
+  if (desktopName && (automatic.has(desktopName) || !Object.values(desktopNames).some(name => existing.has(name)))) {
+    labels.add(desktopName);
   }
   const session = (fields.get('会话类型') ?? text).match(/(?<![\w/-])(X11|Xorg|Wayland)(?![\w-])/i);
-  if (session && !existing.has('X11') && !existing.has('Wayland')) {
-    labels.add(session[1].toLowerCase() === 'wayland' ? 'Wayland' : 'X11');
+  const sessionName = session && (session[1].toLowerCase() === 'wayland' ? 'Wayland' : 'X11');
+  if (sessionName && (automatic.has(sessionName) || (!existing.has('X11') && !existing.has('Wayland')))) {
+    labels.add(sessionName);
   }
   if (!request && /修复方案|解决方案|附补丁/.test(title)) labels.add('附修复建议');
   return { labels: [...labels].filter(name => !existing.has(name)) };
@@ -81,7 +87,8 @@ async function ensureLabels(api, repo, labels) {
   for (const name of new Set([...labels, ...Object.keys(statusColors)])) {
     if (known.has(name) || !labelColors[name]) continue;
     try {
-      await api.createLabel({ ...repo, name, color: labelColors[name] });
+      const description = name === '相似候选' ? 'Actions → Issue similarity 查看相似现象，不自动判重' : undefined;
+      await api.createLabel({ ...repo, name, color: labelColors[name], description });
     } catch (error) {
       // Two new issues can request the same label concurrently.
       if (!error.response?.data?.errors?.some(item => item.code === 'already_exists')) throw error;
@@ -89,47 +96,105 @@ async function ensureLabels(api, repo, labels) {
   }
 }
 
+function statuses(issue) {
+  return issue.labels.map(label => label.name).filter(name => Object.hasOwn(statusColors, name));
+}
+
 async function setStatus(api, repo, issue, name) {
   const target = { ...repo, issue_number: issue.number };
-  const current = issue.labels.map(label => label.name).filter(label => Object.hasOwn(statusColors, label));
+  const current = statuses(issue);
   if (!current.includes(name)) await api.addLabels({ ...target, labels: [name] });
-  for (const previous of current) {
+  // Keep the issue discoverable by a release retry until every other status has been removed.
+  for (const previous of current.sort((a, b) => Number(a === '待发布') - Number(b === '待发布'))) {
     if (previous !== name) await api.removeLabel({ ...target, name: previous });
   }
+}
+
+async function labelEvents(github, target) {
+  const events = await github.paginate(github.rest.issues.listEvents, { ...target, per_page: 100 });
+  return events.filter(e => e.event === 'labeled' || e.event === 'unlabeled').sort((a, b) => a.id - b.id);
+}
+
+// An author may reply after the notification was posted but before the bot changed the label.
+async function repliedToNotice(github, target, comment, events) {
+  const pending = events.findLast(e => e.event === 'labeled' && e.label.name === '待发布');
+  if (!pending || pending.created_at > comment.created_at) return false;
+  const comments = await github.paginate(github.rest.issues.listComments, { ...target, per_page: 100 });
+  const sent = comments.findLast(c => c.user?.login === bot && c.body?.includes('<!-- wecom-retest:'));
+  return sent && sent.created_at > pending.created_at && sent.id < comment.id;
 }
 
 async function handleIssue(github, context) {
   const api = github.rest.issues;
   const repo = context.repo;
   const target = { ...repo, issue_number: context.issue.number };
+  const { action, label, sender, changes, comment, issue: original } = context.payload;
+  if (action === 'labeled' && !Object.hasOwn(statusColors, label.name)) return;
+  const events = await labelEvents(github, target);
   const { data: issue } = await api.get(target);
   if (!eligible(issue)) return;
-  const { action, label, sender, changes } = context.payload;
-  const labels = new Set(issue.labels.map(item => item.name));
-  const atEvent = new Set(context.payload.issue.labels.map(item => item.name));
+  if (action === 'opened') return applyTriage(api, repo, issue, events);
+
+  const current = statuses(issue);
+  const active = events.filter(e => e.event === 'labeled' && current.includes(e.label.name));
+  // A label added after we read the events may supersede every status we know about.
+  const latest = current.every(name => active.some(e => e.label.name === name)) ? active.at(-1) : undefined;
+  const status = current.length === 1 ? current[0] : latest?.label.name;
   if (action === 'labeled') {
-    const newer = [...labels].some(name => Object.hasOwn(statusColors, name) && !atEvent.has(name));
-    if (!newer && Object.hasOwn(statusColors, label.name) && labels.has(label.name)) {
-      await setStatus(api, repo, issue, label.name);
-    }
+    if (status === label.name) await setStatus(api, repo, issue, status);
     return;
   }
-  if (issue.user.id !== sender.id) return;
-  if (action === 'opened') return applyTriage(api, repo, issue);
-  if (labels.has('待发布')) return;
-  // An older queued reply must not acknowledge a request that was made later.
-  const wasWaiting = name => labels.has(name) && atEvent.has(name);
-  const reply = action === 'created' && (wasWaiting('待复测') || wasWaiting('待补充'));
-  const edit = action === 'edited' && changes?.body && wasWaiting('待补充');
-  if (reply || edit) await setStatus(api, repo, issue, '待跟进');
+  if (sender.id === issue.user.id && (action === 'created' || changes?.body)) {
+    const atEvent = statuses(original);
+    const waiting = status === '待补充' || (status === '待复测' && action === 'created');
+    const afterRequest = !latest || latest.created_at <= (comment?.created_at ?? original.updated_at);
+    const publishing = status === '待发布' || (status === '待复测' && latest?.actor?.login === bot);
+    if ((waiting && atEvent.includes(status) && afterRequest) ||
+        (comment && atEvent.includes('待发布') && publishing && await repliedToNotice(github, target, comment, events))) {
+      await setStatus(api, repo, issue, '待跟进');
+    }
+  }
+  if (action === 'edited' && (changes?.title || changes?.body)) return applyTriage(api, repo, issue, events, true);
 }
 
-async function applyTriage(api, repo, issue) {
-  const { labels } = triage(issue);
-  if (!labels.length) return '无变更';
-  await ensureLabels(api, repo, labels);
-  await api.addLabels({ ...repo, issue_number: issue.number, labels });
-  return '只加标签';
+async function applyTriage(api, repo, issue, events, reclassify = false) {
+  // Recompute only our own classifications. An explicit removal also counts as a maintainer decision.
+  const last = new Map(events.map(e => [e.label.name, e]));
+  const automatic = new Set(issue.labels.map(label => label.name).filter(name => {
+    if (!reclassify || !Object.hasOwn(categoryColors, name)) return false;
+    const event = last.get(name);
+    return event?.event === 'labeled' && event.actor?.login === bot;
+  }));
+  const manual = issue.labels.filter(label => !automatic.has(label.name));
+  const wanted = triage({ ...issue, labels: manual }, automatic).labels;
+  const labels = wanted.filter(name => {
+    const event = last.get(name);
+    return !automatic.has(name) && (event?.event !== 'unlabeled' || event.actor?.login === bot);
+  });
+  const target = { ...repo, issue_number: issue.number };
+  if (labels.length) {
+    await ensureLabels(api, repo, labels);
+    await api.addLabels({ ...target, labels });
+  }
+  const obsolete = [...automatic].filter(name => !wanted.includes(name));
+  for (const name of obsolete) await api.removeLabel({ ...target, name });
+  if (obsolete.length) return '重新分类';
+  return labels.length ? '只加标签' : '无变更';
+}
+
+async function markSimilarity(github, context, matched) {
+  if (context.eventName !== 'issues' || !['true', 'false'].includes(matched)) return;
+  const original = context.payload.issue;
+  const name = '相似候选';
+  const api = github.rest.issues;
+  const target = { ...context.repo, issue_number: original.number };
+  const last = (await labelEvents(github, target)).findLast(e => e.label.name === name);
+  const { data: issue } = await api.get(target);
+  if (!eligible(issue) || issue.title !== original.title || (issue.body ?? '') !== (original.body ?? '')) return;
+  if (last && last.actor?.login !== bot) return;
+  const marked = issue.labels.some(label => label.name === name);
+  if (matched === 'true' && !marked) await api.addLabels({ ...target, labels: [name] });
+  if (matched === 'false' && marked && last?.event === 'labeled') await api.removeLabel({ ...target, name });
 }
 
 async function handleHistory(github, repo, through) {
@@ -143,8 +208,10 @@ async function handleHistory(github, repo, through) {
   for (const item of issues) {
     let action = '跳过';
     if (eligible(item)) {
-      const { data: issue } = await api.get({ ...repo, issue_number: item.number });
-      if (eligible(issue)) action = await applyTriage(api, repo, issue);
+      const target = { ...repo, issue_number: item.number };
+      const events = await labelEvents(github, target);
+      const { data: issue } = await api.get(target);
+      if (eligible(issue)) action = await applyTriage(api, repo, issue, events);
     }
     result[action].push(item.number);
     console.log('#' + item.number, action);
@@ -152,7 +219,10 @@ async function handleHistory(github, repo, through) {
   return result;
 }
 
-module.exports = { eligible, ensureLabels, handleIssue, handleHistory, setStatus, triage };
+module.exports = {
+  eligible, ensureLabels, formFields, handleIssue, handleHistory, labelEvents, markSimilarity,
+  setStatus, statuses, triage,
+};
 
 // Local replay reads a GitHub REST issue list from stdin and never calls the GitHub client.
 if (require.main === module) {
