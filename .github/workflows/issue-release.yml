@@ -1,7 +1,12 @@
 name: Issue release
-run-name: 复测通知 ${{ github.event.release.tag_name || inputs.tag }}
+run-name: 复测通知 ${{ github.event.release.tag_name || inputs.tag || 'preview' }}
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/scripts/issue-release*.cjs'
+      - '.github/workflows/issue-release.yml'
   release:
     types: [published]
   workflow_dispatch:
@@ -20,14 +25,15 @@ permissions:
   issues: write
 
 concurrency:
-  group: issue-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: issue-release-${{ github.event.release.tag_name || inputs.tag || 'preview' }}
   cancel-in-progress: false
 
 jobs:
   notify:
     if: >-
       github.repository == 'pujx233/wecom-linux' && vars.ISSUE_TRIAGE_ENABLED == 'true' &&
-      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'push' ||
+       (github.event_name == 'release' && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -42,8 +48,15 @@ jobs:
           script: |
             const { handleRelease } = require('./.github/scripts/issue-release.cjs')
             const { release, inputs } = context.payload
-            const tag = release?.tag_name ?? inputs.tag
-            const send = context.eventName === 'release' || inputs.send === 'true'
-            const rows = await handleRelease(github, context.repo, tag, send)
-            await core.summary.addHeading(send ? '复测通知' : '复测通知预览')
-              .addTable([['Issue', '处理结果'], ...rows]).write()
+            const tag = release?.tag_name ?? inputs?.tag
+            const published = context.eventName === 'release'
+            const send = published || (context.eventName === 'workflow_dispatch' && inputs.send === 'true')
+            const wait = published ? ms => new Promise(resolve => setTimeout(resolve, ms)) : undefined
+            const result = await handleRelease(github, context.repo, tag, send, wait)
+            const summary = core.summary.addHeading(result.tag + (send ? ' 复测通知' : ' 复测通知预览'))
+            const rows = result.rows.map(([id, status, text]) => [
+              id, status, text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+            ])
+            if (rows.length) summary.addTable([['Issue', '处理结果', '复测内容'], ...rows])
+            else summary.addRaw('没有待发布的开放 Issue。')
+            await summary.write()

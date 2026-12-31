@@ -52,17 +52,22 @@ async function notify(github, repo, issue, release, description, send) {
   return sent ? '已通知，补齐状态' : '已通知';
 }
 
-async function handleRelease(github, repo, tag, send) {
+async function handleRelease(github, repo, tag, send, wait) {
   const { repos, issues } = github.rest;
+  let { data: release } = await repos.getLatestRelease(repo);
+  if (!send && !tag) tag = release.tag_name;
   if (!/^v\d+\.\d+\.\d+\.\d+-\d+$/.test(tag)) throw new Error('请选择正式版标签');
-  const { data: release } = await repos.getLatestRelease(repo);
-  if (release.tag_name !== tag || release.draft || release.prerelease || !release.published_at) {
-    throw new Error('只处理最新的已发布正式版');
-  }
   const version = tag.slice(1);
   const filename = 'com.qq.wecom.spark_' + version + '_amd64.deb';
-  if (!release.assets.some(a => a.name === filename && a.state === 'uploaded' && a.size > 0)) {
-    throw new Error('请等 ' + filename + ' 上传完成后重新运行');
+  // Release publication can precede the upload of a large DEB. Only a release event waits.
+  for (let attempt = 0; ; attempt++) {
+    if (release.tag_name !== tag || release.draft || release.prerelease || !release.published_at) {
+      throw new Error('只处理最新的已发布正式版');
+    }
+    if (release.assets.some(a => a.name === filename && a.state === 'uploaded' && a.size > 0)) break;
+    if (!wait || attempt === 10) throw new Error('请等 ' + filename + ' 上传完成后重新运行');
+    await wait(30000);
+    release = (await repos.getLatestRelease(repo)).data;
   }
   const { data } = await repos.getContent({ ...repo, path: 'CHANGELOG.md', ref: tag });
   const items = releaseItems(Buffer.from(data.content, 'base64').toString(), version, release.body);
@@ -73,9 +78,10 @@ async function handleRelease(github, repo, tag, send) {
   for (const issue of waiting.filter(pending)) {
     const description = items.get(issue.number);
     const result = description ? await notify(github, repo, issue, release, description, send) : '无对应条目';
-    results.push(['#' + issue.number, result]);
+    results.push(['#' + issue.number, result, description || '']);
   }
-  return results;
+  console.log(tag, '关联条目', items.size, '待发布', results.length, send ? '发送' : '只读预览');
+  return { tag, rows: results };
 }
 
 module.exports = { handleRelease, releaseItems };

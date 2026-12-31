@@ -38,7 +38,8 @@ function setup() {
     removeLabel: ({ name }) => { issue.labels = issue.labels.filter(label => label.name !== name); },
   };
   const github = { rest: { repos, issues }, paginate: (fn, args) => fn(args) };
-  return { issue, release, issues, asset, comments, run: send => handleRelease(github, repo, tag, send) };
+  const run = async (send, wait) => (await handleRelease(github, repo, tag, send, wait)).rows;
+  return { issue, release, issues, asset, comments, run, github };
 }
 
 test('only the selected version and explicit retest lines count', () => {
@@ -49,9 +50,9 @@ test('only the selected version and explicit retest lines count', () => {
 
 test('a preview changes nothing, a published fix notifies once and retains area labels', async () => {
   const { run, comments, issue, release } = setup();
-  assert.deepEqual(await run(false), [['#40', '预览']]);
+  assert.deepEqual(await run(false), [['#40', '预览', '修复圆角黑块。']]);
   assert.equal(comments.length, 0);
-  assert.deepEqual(await run(true), [['#40', '已通知']]);
+  assert.deepEqual(await run(true), [['#40', '已通知', '修复圆角黑块。']]);
   await run(true);
   assert.equal(comments.length, 1);
   assert.ok(comments[0].body.includes(release.html_url));
@@ -106,5 +107,28 @@ test('a retry preserves a pending fix for the next release', async () => {
   issues.listEvents = () => [{ event: 'labeled', label: { name: '待发布' }, created_at: '2026-12-28T00:00:00Z' }];
   await run(true);
   assert.deepEqual(issue.labels, [{ name: '待发布' }]);
+  assert.equal(comments.length, 1);
+});
+
+test('updating the workflow only previews the latest release', async () => {
+  const { github, comments, issue } = setup();
+  const preview = await handleRelease(github, repo, undefined, false);
+  assert.equal(preview.tag, tag);
+  assert.equal(preview.rows[0][2], '修复圆角黑块。');
+  assert.equal(comments.length, 0);
+  assert.equal(issue.labels[0].name, '待发布');
+  await assert.rejects(handleRelease(github, repo, undefined, true), /正式版/);
+});
+
+test('a delayed upload is rechecked and a newer release cancels the old invitation', async () => {
+  const { run, asset, release, comments } = setup();
+  asset.state = 'new';
+  await run(true, () => {
+    assert.equal(comments.length, 0);
+    asset.state = 'uploaded';
+  });
+  assert.equal(comments.length, 1);
+  asset.state = 'new';
+  await assert.rejects(run(true, () => { release.tag_name = tag + '1'; }), /正式版/);
   assert.equal(comments.length, 1);
 });
