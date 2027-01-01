@@ -140,6 +140,8 @@ WINE_NATIVE_FILE_DIALOGS=0 /opt/apps/com.qq.wecom.spark/files/start.sh
 | `WECOM_SHARED_CEF_IMAGE` | `1` | 设为 `0` 关闭 `libcef.dll` 的共享只读缓存 |
 | `WECOM_SHARED_PE_IMAGE` | `1` | 设为 `0` 关闭其他 PE 文件的共享只读缓存，不影响 `libcef.dll` |
 | `WECOM_CEF_IME_FIX` | `1` | 设为 `0` 关闭 CEF 的 IMM32 输入法适配 |
+| `WECOM_DISABLE_UPDATER` | `0` | 设为 `1` 禁用应用内自动更新程序（`WXWorkUpgrader.exe`），由 DEB 升级控制版本；设为 `0` 或移除后重启恢复 |
+| `WECOM_PRUNE_DUMPS` | `1` | 启动前清理转储目录下的旧 `.dmp`/`.mdmp`（保留最近 10 个、7 天内、50 MiB 内），不影响聊天和账号数据；设为 `0` 关闭 |
 
 ### 系统依赖
 

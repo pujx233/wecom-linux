@@ -598,6 +598,37 @@ def check_upgrades(root, files, manifest):
         assert settings == {'Version': '5.0.test', 'WeMeetDir': r'C:\Program Files (x86)\WXWork\5.0.test\WeMeet'}
         report.append({'case': 'upgrade-after-legacy-downgrade', 'passed': True})
 
+        # Optional updater disabling uses a dedicated suffix and survives application resync.
+        app_dir = prefix / app.parent
+        upgrader = app_dir / 'WXWorkUpgrader/WXWorkUpgrader.exe'
+        tpl_upgrader = update / 'template' / app.parent / 'WXWorkUpgrader/WXWorkUpgrader.exe'
+        tpl_upgrader.parent.mkdir(parents=True, exist_ok=True)
+        tpl_upgrader.write_bytes(b'packaged-upgrader')
+        user_disabled = app_dir / 'custom.exe.disabled'
+        user_disabled.write_bytes(b'user-managed')
+        upgrader.parent.mkdir(parents=True, exist_ok=True)
+        upgrader.write_bytes(b'old-upgrader')
+        (update / 'application-version').write_text('5.0.test updater-revision\n')
+        (update / 'template/wecom-compat/configs/application.sha256').write_text('test-app-v2 test-mail\n')
+        prepares = data / 'prepares'
+        prepares.write_text('')
+        subprocess.run(['bash', update / 'start.sh'],
+                       env=env | {'WECOM_DISABLE_UPDATER': '1', 'WECOM_PRUNE_DUMPS': '0'},
+                       check=True, capture_output=True, timeout=12)
+        assert not upgrader.exists()
+        assert (upgrader.with_name('WXWorkUpgrader.exe.wecom-disabled')).read_bytes() == b'packaged-upgrader'
+        assert user_disabled.read_bytes() == b'user-managed'
+        prepare_args = json.loads(prepares.read_text().splitlines()[-1])
+        assert '--prune-dumps' not in prepare_args
+        subprocess.run(['bash', update / 'start.sh'],
+                       env=env | {'WECOM_DISABLE_UPDATER': '0'},
+                       check=True, capture_output=True, timeout=12)
+        assert upgrader.read_bytes() == b'packaged-upgrader'
+        assert not upgrader.with_name('WXWorkUpgrader.exe.wecom-disabled').exists()
+        prepare_args = json.loads(prepares.read_text().splitlines()[-1])
+        assert '--prune-dumps' in prepare_args
+        report.append({'case': 'optional-updater-disable-and-dump-flag', 'passed': True})
+
     runtime_only_upgrade()
     for failure in ('reg-add', 'second-dll'):
         for retry in (False, True):
@@ -747,6 +778,34 @@ def check_prefix_state(root, files, scripts, server):
         raise AssertionError('Setup continued after a client appeared')
     assert lock.read_bytes() == bytes(12)
     report.append({'case': 'client-arrived-before-repair', 'passed': True})
+
+    # Verify dump pruning stays strictly inside whitelisted AppData dump directories.
+    dump_prefix = root / 'dump-prune'
+    caton = dump_prefix / 'drive_c/users/tester/AppData/Roaming/Tencent/WXWork/Log/caton_dump3/WeMail'
+    chat = dump_prefix / 'drive_c/users/tester/Documents/WXWork/12345'
+    caton.mkdir(parents=True)
+    chat.mkdir(parents=True)
+    now = 1_800_000_000
+    (chat / 'msg.db').write_bytes(b'chat')
+    (chat / 'keep.dmp').write_bytes(b'chat-dump')
+    (caton / 'notes.txt').write_bytes(b'notes')
+    dumps = []
+    for idx, (age_days, size) in enumerate(((1, 100), (2, 120), (3, 150), (10, 80)), start=1):
+        path = caton / f'sample-{idx}.dmp'
+        path.write_bytes(b'x' * size)
+        stamp = now - age_days * 86400
+        os.utime(path, (stamp, stamp))
+        dumps.append(path)
+    symlink_dump = caton / 'outside.dmp'
+    symlink_dump.symlink_to(chat / 'keep.dmp')
+    prune_dumps = runpy.run_path(str(scripts / 'prepare-startup-real.py'))['prune_dumps']
+    removed, freed, kept = prune_dumps(dump_prefix, keep=3, max_days=7, max_bytes=250, now=now)
+    assert (removed, freed, kept) == (2, 230, 2), (removed, freed, kept)
+    assert dumps[0].exists() and dumps[1].exists()
+    assert not dumps[2].exists() and not dumps[3].exists()
+    assert (caton / 'notes.txt').exists() and (chat / 'msg.db').exists()
+    assert (chat / 'keep.dmp').exists() and symlink_dump.is_symlink()
+    report.append({'case': 'prune-dumps-whitelist-and-limits', 'passed': True})
 
 
 qa = Path(os.environ.get('WECOM_QA_ROOT', repo / '.local-build/launcher-tests'))
